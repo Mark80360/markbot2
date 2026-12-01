@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "markbot"
-version = "0.1.0"
+version = "0.1.1"
 description = "MarkBot2: 1+N personal assistant agent with permissioned extensions and a self-improving learning layer"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 office = ["openpyxl>=3.1,<4"]
 channels = ["lark-oapi>=1.8,<2"]
+weixin = ["cryptography>=42,<48"]
 cron = ["croniter>=2,<7"]
 mcp = ["mcp>=1.0,<2"]
 browser = ["playwright>=1.45,<2"]
@@ -58,6 +59,7 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.ruff.lint.per-file-ignores]
 # 渠道入口在补齐 sys.path 之后才能导入同级模块
 "channels/feishu/channel.py" = ["E402"]
+"channels/weixin/channel.py" = ["E402"]
 
 [tool.pyright]
 include = ["src"]

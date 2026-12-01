@@ -3,7 +3,8 @@
 职责：
 - ``POST /chat``（含 NDJSON 流式）、``POST /confirm``、``GET /health``；
 - 异步任务 ``POST /tasks``、``GET /tasks/<id>[/events]``、``POST /tasks/<id>/cancel|detach``、
-  会话控制 ``POST /sessions/<id>/cancel``、``GET /sessions/<id>/status``（ADR 0010）；
+  会话控制 ``POST /sessions/<id>/cancel``、``GET /sessions/<id>/status``、
+  统一命令 ``POST /commands``（ADR 0010、0017）；
 - 后台组件受 :class:`Supervisor` 守护，崩溃自动重启；SIGTERM 时优雅停机；
 - 本机令牌鉴权、回调地址白名单、运行时授权清洗（ADR 0004）；
 - 后台线程：运行时热重载、定时任务调度、记忆整理、空闲归档；
@@ -39,6 +40,7 @@ from markbot.kernel.config import markbot_home
 from markbot.kernel.session import new_session_id
 from markbot.kernel.turn import RunGate, session_scope
 from markbot.memory.consolidator import Consolidator
+from markbot.server.commands import SessionCommands
 from markbot.server.supervisor import Supervisor, sd_notify
 from markbot.server.tasks import TaskManager
 
@@ -494,6 +496,8 @@ def run_server(
         )
 
     tasks = TaskManager(kernel.home, task_runner, token=auth_token, cancel=kernel.cancel)
+    # 统一命令层：/stop、/status、/btw 等会话控制由这里实现，渠道只负责转发
+    commands = SessionCommands(kernel, tasks)
     alerts = _Alerts(auth_token, tasks._post_notify)
     supervisor = Supervisor(
         on_crash=lambda name, reason: alerts.send(
@@ -693,6 +697,8 @@ def run_server(
                     self._confirm()
                 elif parts == ["chat"]:
                     self._chat()
+                elif parts == ["commands"]:
+                    self._command(commands)
                 elif parts == ["tasks"]:
                     self._submit_task()
                 elif len(parts) == 3 and parts[0] == "tasks" and parts[2] in {"cancel", "detach"}:
@@ -734,6 +740,36 @@ def run_server(
             ok = _resolve_confirm(token, bool(data.get("approved")))
             logger.info("/confirm token=%s approved=%s ok=%s", token[:8], data.get("approved"), ok)
             self._json(200 if ok else 404, {"ok": ok})
+
+        def _command(self, service: SessionCommands) -> None:
+            """统一命令入口：``{"text": "/btw ..."}`` 或 ``{"command": "btw", "args": "..."}``。"""
+            data = self._read_json()
+            if not isinstance(data, dict):
+                self._json(400, {"error": "invalid json"})
+                return
+            session_id = str(data.get("session_id") or "").strip() or None
+            line = str(data.get("text") or "").strip()
+            if line:
+                result = service.execute_line(line, session_id=session_id)
+            else:
+                result = service.execute(
+                    str(data.get("command") or ""), str(data.get("args") or ""),
+                    session_id=session_id,
+                )
+            if result is None:
+                self._json(404, {"error": "unknown command"})
+                return
+            logger.info(
+                "命令 %s session=%s ok=%s status=%s",
+                line or data.get("command"),
+                session_id or "-",
+                result.ok,
+                result.status,
+            )
+            payload: dict[str, Any] = {"ok": result.ok, "text": result.text}
+            if result.data:
+                payload["data"] = result.data
+            self._json(result.status, payload)
 
         def _parse(self) -> dict[str, Any] | None:
             request, error = parse_chat_request(self._read_json())

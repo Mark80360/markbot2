@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import queue
 import re
 import threading
 import time
@@ -18,7 +19,14 @@ from markbot.kernel.context import ContextBuilder, environment_block, project_br
 from markbot.kernel.daily_log import DailyLog
 from markbot.kernel.events import EventBus
 from markbot.kernel.execution import LocalExecution
-from markbot.kernel.loop import AgentLoop, LoopConfig, TurnResult, add_turn_usage
+from markbot.kernel.loop import (
+    AgentLoop,
+    LoopConfig,
+    TurnResult,
+    add_turn_usage,
+    drain_injections,
+    format_injection,
+)
 from markbot.kernel.permissions import PermissionPolicy
 from markbot.kernel.providers import Provider, ProviderError, build_provider, build_role_providers
 from markbot.kernel.registry import RuntimeAssembler
@@ -51,6 +59,8 @@ _MISSING = object()
 # 常驻内存的会话上限。渠道/定时任务的会话由 session_id 寻址、可随时从归档恢复，
 # 超出上限时按最近活动时间淘汰（淘汰前补一次快照），避免长驻进程内存只增不减。
 MAX_RESIDENT_SESSIONS = 32
+# 单条插话上限：插话会进入会话上下文，过长的内容应作为新消息发送。
+MAX_INJECT_CHARS = 4000
 
 
 _SUMMARY_ITEMS = 20
@@ -146,6 +156,8 @@ class Kernel:
         self._skip_notified: set[str] = set()
         # 在途回合的事件循环与任务（每个回合跑在各自线程的 asyncio.run 里），供 cancel() 跨线程取消
         self._turn_tasks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
+        # 在途回合的插话队列（线程安全）：HTTP 线程写入，AgentLoop 在安全点消费
+        self._injections: dict[str, queue.Queue[str]] = {}
         # 绑定项目时按工作区缓存 (policy, env)（ADR 0013）
         self._scopes: dict[str, tuple[PermissionPolicy, LocalExecution]] = {}
         self._sub_counter = 0
@@ -613,6 +625,7 @@ class Kernel:
                 )
         if new_session and end_previous and self.session is not None:
             await self.end_session(archive=archive)
+        injections: queue.Queue[str] = queue.Queue()
         with self._state_lock:
             session, fresh = self._pick_session(
                 request,
@@ -621,14 +634,20 @@ class Kernel:
                 persist_events=archive,
             )
             self._running[session.id] = self._running.get(session.id, 0) + 1
+            self._injections[session.id] = injections
             task = asyncio.current_task()
             if task is not None:
                 self._turn_tasks[session.id] = (asyncio.get_running_loop(), task)
                 self._turn_started[session.id] = time.time()
         try:
-            return await self._drive(session, fresh, request, archive, metadata, on_delta, on_event)
+            return await self._drive(
+                session, fresh, request, archive, metadata, on_delta, on_event,
+                injections=injections,
+            )
         finally:
             with self._state_lock:
+                if self._injections.get(session.id) is injections:
+                    self._injections.pop(session.id, None)
                 left = self._running.get(session.id, 1) - 1
                 if left <= 0:
                     self._running.pop(session.id, None)
@@ -647,6 +666,8 @@ class Kernel:
         metadata: dict[str, Any] | None,
         on_delta: Callable[[str], None] | None,
         on_event: Callable[[Any], None] | None,
+        *,
+        injections: queue.Queue[str] | None = None,
     ) -> TurnResult:
         # 工具（如记忆写入）需要把关键动作写进运行日志；日志按会话归属
         session.logs = self.logs
@@ -666,8 +687,24 @@ class Kernel:
                 previous[key] = session.metadata.get(key, _MISSING)
             session.metadata.update(metadata)
         try:
-            result = await self.loop.run(session, on_delta=on_delta)
+            result = await self.loop.run(session, on_delta=on_delta, injections=injections)
         finally:
+            # 先关闭本回合的插话入口，再处理没被模型消费的插话：之后到达的 /btw
+            # 会看到会话已不再可插话，而不是写进一个已经结束的回合。
+            with self._state_lock:
+                if self._injections.get(session.id) is injections:
+                    self._injections.pop(session.id, None)
+            leftover = drain_injections(injections)
+            for text in leftover:
+                # 竞态兜底：不丢用户输入；这条消息会作为下一轮对话的一部分被模型看到。
+                session.append_user(format_injection(text))
+            if leftover:
+                self.logs.runtime_log(
+                    "WARN",
+                    "插话未在本回合生效，已写入会话",
+                    session=session.id,
+                    count=len(leftover),
+                )
             if unsubscribe is not None:
                 unsubscribe()
             session.metadata.pop("_active_skills", None)
@@ -773,11 +810,39 @@ class Kernel:
             f"需要时在终端运行 `{commands}` 启用，或运行 `markbot doctor` 查看详情。）"
         )
 
+    def inject(self, session_id: str, text: str) -> tuple[bool, str]:
+        """向正在执行的回合插入一条补充要求（线程安全）。
+
+        返回 ``(是否受理, 原因)``。插话只进入队列，由 :class:`AgentLoop` 在安全点
+        （上一条 assistant 的 tool 结果全部写回之后、或模型准备结束回合之前）写入会话，
+        因此不会破坏 ``tool_calls`` / ``tool`` 的 1:1 配对。
+
+        任务不存在、还没拿到会话锁（queued）或已经结束时返回 ``(False, "not_running")``；
+        没有插话入口（例如子代理、CLI 直连）也按不可插话处理。
+        """
+        text = (text or "").strip()
+        if not text:
+            return False, "empty"
+        if len(text) > MAX_INJECT_CHARS:
+            return False, "too_long"
+        with self._state_lock:
+            target = self._injections.get(session_id)
+            session = self._sessions.get(session_id)
+            if (
+                target is None
+                or session_id not in self._running
+                or getattr(session, "cancel_requested", False)
+            ):
+                return False, "not_running"
+            target.put_nowait(text)
+        self.logs.runtime_log("INFO", "插话已排队", session=session_id, chars=len(text))
+        return True, "queued"
+
     def cancel(self, session_id: str) -> bool:
         """取消会话的在途回合（线程安全）；没有在途回合返回 False。
 
         回合会补齐被中断工具的结果（调用/结果配对不被破坏）、杀掉子进程，
-        以 ``stopped_reason="cancelled"`` 结束并照常归档。
+        以 ``stopped_reason="cancelled"`` 结束并照常归档。尚未消费的插话一并丢弃。
         """
         with self._state_lock:
             entry = self._turn_tasks.get(session_id)
@@ -787,6 +852,9 @@ class Kernel:
             loop, task = entry
             if session is not None:
                 session.cancel_requested = True
+            target = self._injections.get(session_id)
+            if target is not None:
+                drain_injections(target)
             self._cancelled_tasks.add(id(task))
         try:
             loop.call_soon_threadsafe(task.cancel)

@@ -7,6 +7,7 @@ import contextvars
 import inspect
 import json
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -166,6 +167,30 @@ VERIFY_REMINDER = (
     "如果确实无法或不需要验证，直接说明原因后结束。"
 )
 
+INJECTION_PREFIX = "[用户插话]"
+INJECTION_HINT = (
+    "（用户在你执行任务的过程中补充了要求。请在当前进度上一并考虑，"
+    "不要忽略，也不要不必要地重做已经完成的部分。）"
+)
+
+
+def format_injection(text: str) -> str:
+    """把用户插话包装成一条明确的 user 消息，模型能看出它不是新回合。"""
+    return f"{INJECTION_PREFIX} {text.strip()}\n{INJECTION_HINT}"
+
+
+def drain_injections(injections: Any) -> list[str]:
+    """取出队列里的全部插话；``None`` 表示本回合没有注册插话队列。"""
+    if injections is None:
+        return []
+    items: list[str] = []
+    while True:
+        try:
+            items.append(injections.get_nowait())
+        except queue.Empty:
+            break
+    return items
+
 
 _NON_CODE = frozenset(
     {".md", ".markdown", ".txt", ".rst", ".log", ".csv", ".json", ".yaml", ".yml", ".toml",
@@ -298,7 +323,7 @@ class AgentLoop:
         """本回合的 UI（TurnContext）优先；没有时用构造时注入的默认 UI。"""
         return turn_ui(self._ui)
 
-    async def run(self, session, on_delta: Any = None) -> TurnResult:
+    async def run(self, session, on_delta: Any = None, injections: Any = None) -> TurnResult:
         await self._events.emit(EventName.TURN_START, session=session)
         self._log("INFO", "回合开始", session=session.id)
         if self._logs:
@@ -331,6 +356,9 @@ class AgentLoop:
             while steps < self._cfg.max_steps:
                 steps += 1
                 session.steps = steps
+                # 只有在上一条 assistant 的 tool 结果全部写回后才消费插话，
+                # 因此不会把 user 消息插进 tool_calls 与 tool 结果之间。
+                self._apply_injections(session, injections)
                 payload = await self._context.build(session, self._tools.schemas())
                 payload = await self._maybe_compact(session, payload)
                 self._observe_context(session, payload)
@@ -380,6 +408,23 @@ class AgentLoop:
                     self._status("提醒：改动尚未验证，继续运行测试/检查")
                     continue
                 if not reply.tool_calls:
+                    # 模型准备结束：先看有没有在流式输出期间到达的插话。
+                    # 有的话把这次答复写回会话，再追加用户要求继续一步，而不是直接结束。
+                    # 已经是最后一步时不再消费，留给回合收尾写入会话，避免丢掉这次答复。
+                    pending = (
+                        drain_injections(injections)
+                        if steps < self._cfg.max_steps
+                        else []
+                    )
+                    if pending:
+                        session.append_assistant(reply.text)
+                        self._append_injections(session, pending)
+                        self._log(
+                            "INFO", "结束前收到用户插话，继续回合", session=session.id,
+                            count=len(pending),
+                        )
+                        self._status("收到用户插话，继续处理")
+                        continue
                     session.append_assistant(reply.text)
                     text = reply.text.strip()
                     if notes:
@@ -548,6 +593,21 @@ class AgentLoop:
         status = getattr(self._current_ui(), "status", None)
         if callable(status):
             status(message)
+
+    def _apply_injections(self, session: Any, injections: Any) -> int:
+        """安全点消费插话：返回本次写入会话的条数。"""
+        items = drain_injections(injections)
+        if not items:
+            return 0
+        self._append_injections(session, items)
+        self._log("INFO", "应用用户插话", session=session.id, count=len(items))
+        self._status("收到用户插话，继续处理")
+        return len(items)
+
+    @staticmethod
+    def _append_injections(session: Any, items: list[str]) -> None:
+        for text in items:
+            session.append_user(format_injection(text))
 
     async def _maybe_compact(
         self, session: Any, payload: dict[str, Any]
@@ -1011,9 +1071,13 @@ class AgentLoop:
 
 __all__ = [
     "AgentLoop",
+    "INJECTION_HINT",
+    "INJECTION_PREFIX",
     "LoopConfig",
     "TurnResult",
     "add_turn_usage",
     "confirm_preview",
+    "drain_injections",
+    "format_injection",
     "run_sync_handler",
 ]

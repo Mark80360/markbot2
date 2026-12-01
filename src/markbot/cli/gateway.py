@@ -1,4 +1,4 @@
-"""后台托管 MarkBot HTTP 入口与飞书渠道。
+"""后台托管 MarkBot HTTP 入口与渠道（飞书 / 微信）。
 
 命令：
 
@@ -207,33 +207,53 @@ def _tail(home: Path, lines: int = 15) -> list[str]:
     return content.splitlines()[-lines:]
 
 
-def _feishu_app_id(home: Path) -> str:
+CHANNEL_LABELS = {"feishu": "飞书渠道", "weixin": "微信渠道"}
+
+
+def _channel_sections(home: Path) -> dict[str, Any]:
     path = home / "config.toml"
     if not path.exists():
-        return ""
+        return {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
-        return ""
-    section = (data.get("channels") or {}).get("feishu") or {}
-    return str(section.get("app_id") or "").strip()
+        return {}
+    channels = data.get("channels")
+    return channels if isinstance(channels, dict) else {}
 
 
-def _channel_script() -> Path | None:
+def _enabled_channels(home: Path) -> list[str]:
+    """按配置决定启动哪些渠道：飞书要有 app_id，微信只要有 [channels.weixin]。
+
+    微信首次启动会打印二维码等待扫码；这是有意的——否则用户会以为渠道没启动。
+    """
+    sections = _channel_sections(home)
+    names: list[str] = []
+    if str((sections.get("feishu") or {}).get("app_id") or "").strip():
+        names.append("feishu")
+    if isinstance(sections.get("weixin"), dict):
+        names.append("weixin")
+    return names
+
+
+def _channel_script(name: str) -> Path | None:
     repo = Path(__file__).resolve().parents[3]
-    for candidate in (
-        repo / "channels/feishu/channel.py",
-        Path.cwd() / "channels/feishu/channel.py",
-    ):
+    relative = Path("channels") / name / "channel.py"
+    for candidate in (repo / relative, Path.cwd() / relative):
         if candidate.is_file():
             return candidate
     return None
 
 
 def _alive_pids(state: dict[str, Any]) -> list[int]:
+    entries = [state.get("server") or {}]
+    channels = state.get("channels")
+    if isinstance(channels, dict):
+        entries.extend(entry for entry in channels.values() if isinstance(entry, dict))
+    if state.get("channel"):
+        entries.append(state["channel"])
     pids = []
-    for key in ("server", "channel"):
-        entry = state.get(key) or {}
+    for entry in entries:
         pid = int(entry.get("pid") or 0)
         if _is_alive(pid):
             pids.append(pid)
@@ -287,11 +307,14 @@ def start(argv: list[str]) -> int:
         print("gateway 已在运行，可用 `markbot gateway status` 查看或 `markbot gateway restart` 重启。")
         return 1
 
-    app_id = _feishu_app_id(home)
-    script = _channel_script() if app_id else None
-    if app_id and script is None:
-        print("error: 未找到 channels/feishu/channel.py，无法启动飞书渠道。", file=sys.stderr)
-        return 1
+    scripts: dict[str, Path] = {}
+    for name in _enabled_channels(home):
+        script = _channel_script(name)
+        if script is None:
+            label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+            print(f"error: 未找到 channels/{name}/channel.py，无法启动{label}。", file=sys.stderr)
+            return 1
+        scripts[name] = script
 
     gateway_dir(home).mkdir(parents=True, exist_ok=True)
     log_file = log_path(home)
@@ -309,30 +332,42 @@ def start(argv: list[str]) -> int:
             f"markbot serve 启动失败（端口 {DEFAULT_PORT} 可能被占用）。",
         )
 
-    channel: subprocess.Popen | None = None
-    if script is not None:
+    channels: dict[str, subprocess.Popen] = {}
+    for name, script in scripts.items():
         channel = _spawn([str(script)], log_file)
         time.sleep(1.0)
         if channel.poll() is not None:
+            for started in channels.values():
+                _kill_tree(started.pid)
             _kill_tree(server.pid)
-            return _fail(home, "飞书渠道启动失败，请检查 config.toml 的 [channels.feishu]。")
+            label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+            return _fail(home, f"{label}启动失败，请检查 config.toml 的 [channels.{name}]。")
+        channels[name] = channel
 
     state = {
         "started_at": _now(),
         "log": str(log_file),
         "server": {"pid": server.pid, "host": DEFAULT_HOST, "port": DEFAULT_PORT},
-        "channel": {"pid": channel.pid, "script": str(script)} if channel else None,
+        "channels": {
+            name: {"pid": channel.pid, "script": str(scripts[name])}
+            for name, channel in channels.items()
+        },
     }
     _write_state(home, state)
 
     print("gateway 已启动")
     print(f"  markbot serve: pid {server.pid}  http://{DEFAULT_HOST}:{DEFAULT_PORT}")
-    if channel:
-        print(f"  feishu 渠道:  pid {channel.pid}  {script}")
-    else:
-        print("  feishu 渠道:  未配置（仅启动 HTTP 入口）")
+    for name, channel in channels.items():
+        label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+        print(f"  {label}: pid {channel.pid}  {scripts[name]}")
+    if not channels:
+        print("  渠道: 未配置（仅启动 HTTP 入口）")
     print(f"  日志: {log_file}")
-    log_line(home, f"started server={server.pid} channel={channel.pid if channel else '-'}")
+    log_line(
+        home,
+        f"started server={server.pid} "
+        f"channels={','.join(f'{name}:{proc.pid}' for name, proc in channels.items()) or '-'}",
+    )
     return 0
 
 
@@ -373,7 +408,7 @@ class _Child:
 
 
 def run(argv: list[str]) -> int:
-    """前台运行 serve 与飞书渠道，子进程退出后按指数退避自动拉起。
+    """前台运行 serve 与已配置的渠道，子进程退出后按指数退避自动拉起。
 
     给 systemd（Restart=always）或 Windows 计划任务托管用：本进程是唯一的长期进程，
     收到 SIGTERM / Ctrl-C 时先停渠道再停 serve（serve 会优雅停机）。
@@ -396,10 +431,14 @@ def run(argv: list[str]) -> int:
             ["-m", "markbot", "serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
         )
     ]
-    app_id = _feishu_app_id(home)
-    script = _channel_script() if app_id else None
-    if script is not None:
-        children.append(_Child("channel", [str(script)]))
+    scripts: dict[str, Path] = {}
+    for name in _enabled_channels(home):
+        script = _channel_script(name)
+        if script is None:
+            log_line(home, f"未找到 channels/{name}/channel.py，跳过该渠道")
+            continue
+        scripts[name] = script
+        children.append(_Child(name, [str(script)]))
     stopping = {"flag": False}
 
     def request_stop(*_args: Any) -> None:
@@ -426,9 +465,10 @@ def run(argv: list[str]) -> int:
                 entry: dict[str, Any] = {"pid": child.proc.pid, "restarts": child.restarts}
                 if child.name == "server":
                     entry.update(host=DEFAULT_HOST, port=DEFAULT_PORT)
+                    current["server"] = entry
                 else:
-                    entry["script"] = str(script)
-                current[child.name] = entry
+                    entry["script"] = str(scripts.get(child.name, ""))
+                    current.setdefault("channels", {})[child.name] = entry
         _write_state(home, current)
 
     try:
@@ -454,7 +494,7 @@ def run(argv: list[str]) -> int:
                     continue
                 if now < child.next_start:
                     continue
-                if child.name == "channel" and _health() is None:
+                if child.name != "server" and _health() is None:
                     continue  # 渠道依赖 serve：等 serve 就绪
                 child.proc = _spawn_child(child.target, log_file)
                 child.started_at = now
@@ -521,8 +561,17 @@ def stop(argv: list[str]) -> int:
         return 0
 
     log_line(home, "=== gateway stop ===")
-    for key, label in (("channel", "feishu 渠道"), ("server", "markbot serve")):
-        entry = state.get(key) or {}
+    targets: list[tuple[dict[str, Any], str]] = []
+    channels = state.get("channels")
+    if isinstance(channels, dict):
+        for name, entry in channels.items():
+            if isinstance(entry, dict):
+                targets.append((entry, CHANNEL_LABELS.get(name, f"{name} 渠道")))
+    legacy = state.get("channel")
+    if isinstance(legacy, dict):
+        targets.append((legacy, "飞书渠道"))
+    targets.append((state.get("server") or {}, "markbot serve"))
+    for entry, label in targets:
         pid = int(entry.get("pid") or 0)
         if _is_alive(pid):
             _kill_tree(pid)
@@ -559,19 +608,30 @@ def status(argv: list[str]) -> int:
         f"http://{server.get('host')}:{server.get('port')}"
     )
 
-    channel = state.get("channel") or {}
-    channel_alive = False
-    if channel:
-        channel_pid = int(channel.get("pid") or 0)
+    entries: list[tuple[str, dict[str, Any]]] = []
+    channels = state.get("channels")
+    if isinstance(channels, dict):
+        entries.extend(
+            (CHANNEL_LABELS.get(name, f"{name} 渠道"), entry)
+            for name, entry in channels.items()
+            if isinstance(entry, dict)
+        )
+    legacy = state.get("channel")
+    if isinstance(legacy, dict):
+        entries.append(("飞书渠道", legacy))
+    all_alive = True
+    for label, entry in entries:
+        channel_pid = int(entry.get("pid") or 0)
         channel_alive = _is_alive(channel_pid)
-        print(f"feishu 渠道: {'运行中' if channel_alive else '已停止'}  pid={channel_pid}")
-    else:
-        print("feishu 渠道: 未配置（仅 HTTP 入口）")
+        all_alive = all_alive and channel_alive
+        print(f"{label}: {'运行中' if channel_alive else '已停止'}  pid={channel_pid}")
+    if not entries:
+        print("渠道: 未配置（仅 HTTP 入口）")
 
     health = _health()
     print(f"健康检查: {'ok' if health else '不可用'}  {health or ''}")
 
-    ok = server_alive and (channel_alive if channel else True)
+    ok = server_alive and all_alive
     return 0 if ok else 1
 
 

@@ -727,3 +727,30 @@ def test_feishu_format_status(feishu):
     )
     assert "第 3 步" in text and "fetch_url" in text and "早报" in text
     assert "没有正在执行" in feishu._format_status({"running": False})
+
+
+def test_feishu_core_commands_forward_to_unified_layer(feishu):
+    assert feishu._parse_core_command("/btw 先备份旧数据") == ("btw", "先备份旧数据")
+    assert feishu._parse_core_command("/stop") == ("stop", "")
+    assert feishu._parse_core_command("/new") is None
+
+    gateway, calls, _ = _gateway(feishu, [(200, {"ok": True, "text": "已插入当前任务"})])
+    gateway._store.get_session = lambda key: "sess_9"
+    replies: list[str] = []
+    gateway._reply = lambda chat_id, text, **kwargs: replies.append(text)
+
+    assert gateway._handle_core_command("chat_a", "oc_1", "/btw 先备份", None, False) is True
+    assert calls == [("POST", "/commands")]
+    assert replies == ["已插入当前任务"]
+
+
+def test_feishu_core_commands_fall_back_for_old_server(feishu):
+    gateway, calls, _ = _gateway(feishu, [(404, {"error": "not found"}),
+                                          (200, {"cancelled": False})])
+    gateway._store.get_session = lambda key: "sess_9"
+    replies: list[str] = []
+    gateway._reply = lambda chat_id, text, **kwargs: replies.append(text)
+
+    assert gateway._handle_core_command("chat_a", "oc_1", "/stop", None, False) is True
+    assert calls == [("POST", "/commands"), ("POST", "/sessions/sess_9/cancel")]
+    assert "没有正在执行" in replies[-1]

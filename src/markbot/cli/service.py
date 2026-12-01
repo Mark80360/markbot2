@@ -2,7 +2,7 @@
 
 - Linux：生成 systemd **用户**服务 ``~/.config/systemd/user/markbot.service``，
   ``Restart=always``、``WatchdogSec``（serve 在全部后台组件存活时喂狗），
-  运行 ``markbot gateway run``（前台守护 serve 与飞书渠道）。不登录也要运行时需要
+  运行 ``markbot gateway run``（前台守护 serve 与已配置的渠道）。不登录也要运行时需要
   ``loginctl enable-linger $USER``。
 - Windows：注册计划任务 ``MarkBot``：登录时启动、失败重启，另加每 5 分钟一次的触发器
   （已在运行则忽略），相当于看门狗。用 ``pythonw`` 启动，不弹控制台窗口。
@@ -28,7 +28,7 @@ WATCHDOG_SEC = 180
 
 
 def _repo_root() -> Path:
-    # 能力包与飞书渠道脚本相对仓库根目录查找：服务的工作目录必须是仓库根
+    # 能力包与渠道脚本相对仓库根目录查找：服务的工作目录必须是仓库根
     return Path(__file__).resolve().parents[3]
 
 

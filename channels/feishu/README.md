@@ -102,6 +102,9 @@ markbot gateway stop       # 停止
 - 每个飞书群对应一个 MarkBot 会话，私聊按 chat 独立；重启后通过 SQLite 恢复映射
 - 群聊默认只处理 @ 机器人的消息，可把 `group_policy` 改为 `open`
 - 支持 `/new`（开始新会话）与 `/session`（查看当前会话 id）
+- 支持 `/stop`（停止任务）、`/status`（查看进度）、`/btw <补充要求>`（任务执行中插话，不新起一轮），
+  命令语义由 MarkBot 的 `POST /commands` 统一提供
+- 支持 `/allow`、`/deny`、`/project`、`/retry` 等渠道侧命令
 - 按 `header.event_id` 去重，飞书重试不会重复触发
 - 支持文本、富文本（post）、卡片（interactive）与分享卡片；入站图片/文件/音视频下载后把路径写进提示词
 - 入站语音会调用 `/audio/transcriptions` 转写，转写结果随提示词一起交给 agent（需配置 `[transcription]`）

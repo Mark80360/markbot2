@@ -7,6 +7,8 @@ MarkBot2 是一个 **1 + N** 形态的个人助手 Agent：
 - **可演化**：离线优化器读取已完成会话，产出更好的策略/技能，经回归门禁审核后晋升到学习层。
 - **有边界**：能力清单 + 三档权限 + 信任表 + 子进程隔离（可选 macOS `sandbox-exec`）；所有演化可审计、可回滚。
 
+完整设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
 ---
 
 ## 环境要求
@@ -28,6 +30,7 @@ pip install -e ".[dev]"          # 开发 + 测试
 pip install -e ".[office]"       # 需要 xlsx 能力时
 pip install -e ".[mcp]"          # 需要接入 MCP server 时
 pip install -e ".[channels]"     # 飞书渠道（lark-oapi）
+pip install -e ".[weixin]"       # 微信渠道的媒体加解密（cryptography）
 pip install -e ".[cron]"         # cron 表达式（croniter）
 pip install -e ".[browser]"      # 内置 Playwright 浏览器
 pip install -e ".[pdf]"          # fetch_url 解析 PDF
@@ -118,7 +121,7 @@ markbot packages               # 查看分发包与信任状态
 | `markbot stats [--days N] [--json]` | 按天统计回合、失败、工具失败率、token 与定时任务 |
 | `markbot service {install,uninstall,status} [--dry-run]` | 开机自启与守护（systemd 用户服务 / Windows 计划任务） |
 | `markbot serve [--host H] [--port P] [--allow-remote]` | 启动 HTTP 入口（实现位于 `markbot/server/`） |
-| `markbot gateway {start,run,stop,restart,status}` | 后台托管 HTTP 入口与飞书渠道，日志写入 `~/.markbot/gateway/YYYY-MM-DD.log`；`run` 为前台守护模式 |
+| `markbot gateway {start,run,stop,restart,status}` | 后台托管 HTTP 入口与已配置的渠道（飞书 / 微信），日志写入 `~/.markbot/gateway/YYYY-MM-DD.log`；`run` 为前台守护模式 |
 | `markbot sessions {status,migrate [--dry-run]}` | 会话归档存储统计；清理可从 `events.jsonl` 重建的旧派生文件 |
 | `markbot secrets {status,migrate [--dry-run]}` | 检查 / 迁移 `config.toml` 里的明文密钥到 `secrets.toml` |
 | `markbot cron {list,add,run,history}` | 管理定时任务；调度器随 `serve`/`gateway` 启动，聊天内使用需先 `markbot trust cron` |
@@ -431,7 +434,8 @@ circuit_cooldown_s = 300
 
 ### 消息不丢（ADR 0011）
 
-飞书渠道的收件箱/发件箱存在 `~/.markbot/channels/feishu/feishu.db`：收到的消息先落库再处理，渠道重启后
+飞书与微信渠道的收件箱/发件箱分别存在 `~/.markbot/channels/feishu/feishu.db` 与
+`~/.markbot/channels/weixin/weixin.db`：收到的消息先落库再处理，渠道重启后
 没处理完的消息会重新处理（已提交为后台任务的不会重复提交，结果由服务端推送）；主动通知（定时任务结果、
 后台任务结果、告警）发送失败会退避重试，最多 8 次。
 
@@ -466,6 +470,42 @@ moderation_new_session = true           # 审核拒绝且无法恢复时自动�
 （原因不变不重复提示）。
 
 试运行检查清单见 [docs/runbook-7day-trial.md](docs/runbook-7day-trial.md)。
+
+### 微信个人号渠道
+
+`channels/weixin` 是一个外置网关：用 iLink HTTP 长轮询收发个人微信消息，再通过本机 HTTP 调用
+`markbot serve`。不需要公网地址，也不需要本地微信客户端。
+
+```toml
+[channels.weixin]
+markbot_url = "http://127.0.0.1:8787"
+allow_from = ["wxid_xxx"]     # 留空不限制；修改后自动生效，无需重启
+send_typing = true            # 处理期间显示「对方正在输入」
+# port = 8791                 # 授权确认/后台通知只监听 127.0.0.1
+# state_dir = "~/.markbot/channels/weixin"   # account.json 与 weixin.db
+# media_dir = "~/.markbot/media/weixin"
+```
+
+首次使用先扫码登录（二维码打印在终端；`pip install qrcode` 可在终端直接显示二维码，否则打印链接）：
+
+```bash
+python channels/weixin/channel.py --login
+python channels/weixin/channel.py --check     # 配置、登录状态与 MarkBot 连通性
+markbot gateway start                         # 配置了 [channels.weixin] 后自动一起托管
+```
+
+行为要点：
+
+- token 保存在 `~/.markbot/channels/weixin/account.json`（0600），过期后重新 `--login --force`；
+- 支持文本、图片、语音、文件、视频；媒体下载并解密后把本地路径写进提示词，语音优先用微信自带转写，
+  否则调用 `[transcription]` 配置的 `/audio/transcriptions`；
+- 回复按 1800 字分片；微信会把普通文本里的尖括号当标记并吞掉后续内容，渠道会自动换成全角；
+- 回复里的 `![说明](本地绝对路径)` / `[文件名](本地绝对路径)` 会加密上传到微信 CDN 后作为媒体发出；
+- 支持 `/new`、`/session`、`/allow`、`/deny`、`/project`、`/retry`，以及 MarkBot 统一实现的
+  `/stop`、`/status`、`/btw`；授权确认回复 `1` / `2` / `3`；
+- 与飞书一样用收件箱/发件箱保证重启不丢消息，主动通知失败按指数退避重试。
+
+细节与限制见 [channels/weixin/README.md](channels/weixin/README.md)。
 
 ## 运行环境、网络与启动检查（ADR 0009）
 
@@ -512,10 +552,6 @@ trust_repo_from_git = true        # 仓库内置包已提交且无未提交改�
 | `trusted` | 允许能力内 | 允许能力内 | 允许能力内 | 允许能力内 | 允许 |
 
 `strict` 拒绝写/执行/网络/密钥；`standard` 对写与执行逐次确认；`trusted` 跳过写入确认，执行命令时默认只有放行名单内的命令免确认（`trusted_exec = "listed"`；设为 `"all"` 恢复全部免确认），仍受能力清单与路径边界约束。
-
-> `markbot init` 生成的默认配置**就是最高权限**：`profile = "trusted"`、`trusted_exec = "all"`、
-> `confirm_on_write` / `confirm_on_exec` 均为 `false`，常用命令已全部写进 `allow_exec`，
-> 以尽量减少确认与限制；需要收紧时改 `~/.markbot/config.toml` 的 `[permissions]`。
 
 无论档位与名单如何，以下命令**总是**需要确认：内联解释器（`python -c`、`node -e`…）、
 shell 与提权（`sh`/`bash`/`eval`/`sudo`…）、命令替换（`$()`、反引号）、解码管道（`base64 -d`…）。
@@ -565,7 +601,7 @@ markbot trust office --revoke
 ├── trust.json         # 信任表
 ├── workspace/         # 默认可读写工作区
 ├── media/             # 渠道收到的图片/文件（工具只读）
-├── channels/          # 渠道收件箱/发件箱（如 feishu/feishu.db）
+├── channels/          # 渠道收件箱/发件箱（feishu/feishu.db、weixin/weixin.db）
 ├── packages/          # 用户安装的包
 ├── learned/           # 学习层（仅写入方持锁修改）
 ├── snapshots/         # 学习层快照
@@ -830,22 +866,36 @@ cli 依赖 kernel + optimizer
   获得受保护目录的内核级隔离。不可信代码仍建议放进容器或低权限用户运行。
 - 内部 HTTP（serve ↔ 渠道 ↔ 定时任务）用本机令牌鉴权，回调地址限制为回环地址（ADR 0004）。
 
-## 许可证
+## 附录：Phase 3 第一批 —— 搜索与浏览器（ADR 0014）
 
-本项目以 [Apache License 2.0](LICENSE) 发布。
+- `web_search`：SearXNG / Tavily / Brave / Bing API / Bing 网页 / DuckDuckGo，`[tools.search] backend = "auto"` 自动回退。
+- `fetch_url` 默认输出正文 Markdown（保留标题、列表、绝对链接），支持 PDF 文本（`.[pdf]`），自动重试与缓存。
+- 内置浏览器（`.[browser]` + `playwright install chromium`，或 `[tools.browser] channel = "msedge"`）：
+  `browser_open/snapshot/click/type/...`，按元素编号操作，持久登录态，导航地址检查，
+  提交/付款/删除等操作需确认，`browser_handoff` 请用户接手验证码。执行脚本默认不确认，
+  需要时设 `[tools.browser] confirm_script = true`（`confirm = "all"` 时仍会确认）。
+- 新能力类型 `browser:<域名|*>`、`desktop:<应用|*>`；strict 档位禁止。
+- 详见 `docs/phase3-batch1-implementation-2026-11-23.md`。
 
-```
-Copyright 2026 MarkBot
+## 附录：Phase 3 第二批 —— 看图、桌面控制、运维（ADR 0015）
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
+- 多模态：会话支持图片（飞书发来的图片、浏览器/桌面截图自动附给模型）；`[agent] vision = auto|true|false`，
+  `vision_max_images = 3` 控制每次请求最多附带的图片数；主模型不能看图时 `view_image` 交给 `[agent.roles.vision]` 描述。
+- 桌面控制（默认关闭，`[tools.desktop] enabled = true`，`.[desktop]`）：截图 → 坐标/控件编号点击、输入、按键，动作后自动截图；
+  每会话首个动作需确认，密码管理器等应用默认禁止操作。
+- 运维工具：`system_info`、`list_processes`、`disk_usage`、`check_port`、`service_status`、`kill_process`（默认无需确认，拒绝结束自身/父进程/系统关键进程，strict 档位禁止）；
+  安装 `.[sysops]`（psutil）后信息更完整。
+- 浏览器评测：`markbot eval --suite browser`（`evals/browser/` 5 个用例）。
+- 详见 `docs/phase3-batch2-implementation-2026-11-23.md`。
 
-    http://www.apache.org/licenses/LICENSE-2.0
+## 附录：Phase 4 —— CI 与评测门禁（ADR 0016）
 
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-```
+- CI：`.github/workflows/ci.yml`，Linux + Windows 双平台跑 ruff、全量测试、shell 冒烟测试（bash / pwsh）与 selftest；严格 lint 只报告。
+- 夜间评测：`.github/workflows/eval.yml`，编码 + 浏览器评测用真实模型跑，结果写入趋势文件，
+  掉分超过容忍度或低于 `evals/baselines.json` 时标红。需要配置仓库变量与密钥（见文件头注释）；模型网关在内网时用自托管运行机。
+- 本地：`markbot eval --suite coding --record --fail-on-regression`，`markbot eval --trend` 查看趋势
+  （`<home>/logs/optimizer.jsonl`）。
+- 优化器晋升门禁：`[optimizer] gate_suites = ["coding"]`（或 `markbot optimize --gate-suites coding,browser`），
+  候选在任一评测集上掉分即拒绝。
+- 修复：`markbot eval` 之前从空的临时 home 读配置，真实运行拿不到模型与密钥；现在读真实 home 的配置，学习层复制一份隔离。
+- 详见 `docs/phase4-implementation-2026-11-23.md`。

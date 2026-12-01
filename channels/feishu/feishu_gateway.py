@@ -1,4 +1,4 @@
-"""渠道核心：消息队列与处理、聊天内确认、命令（/allow /deny）、调用 MarkBot、主动通知。
+"""渠道核心：消息队列与处理、聊天内确认、命令（/allow /deny /btw）、调用 MarkBot、主动通知。
 
 从 channel.py 拆出（ADR 0005）；入口仍是 channel.py。
 """
@@ -16,6 +16,19 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from feishu_client import (
+    _ALL_WORDS,
+    _NO_WORDS,
+    _YES_WORDS,
+    MSG_TYPE_MAP,
+    FeishuClient,
+    _extract_local_media,
+    _failure_text,
+    _multipart_body,
+    _safe_filename,
+    _transcription_endpoint,
+    strip_local_media_markdown,
+)
 from feishu_common import (
     AUTH_HEADER,
     CARD_TEXT_LIMIT,
@@ -24,12 +37,6 @@ from feishu_common import (
     _auth_token,
     _preview,
     log,
-)
-from feishu_settings import (
-    Settings,
-)
-from feishu_store import (
-    Store,
 )
 from feishu_parse import (
     _extract_post_attachments,
@@ -40,18 +47,11 @@ from feishu_parse import (
     _strip_leading_bot_mention,
     _strip_mention_keys,
 )
-from feishu_client import (
-    FeishuClient,
-    MSG_TYPE_MAP,
-    _ALL_WORDS,
-    _NO_WORDS,
-    _YES_WORDS,
-    _extract_local_media,
-    _failure_text,
-    _multipart_body,
-    _safe_filename,
-    _transcription_endpoint,
-    strip_local_media_markdown,
+from feishu_settings import (
+    Settings,
+)
+from feishu_store import (
+    Store,
 )
 
 
@@ -98,6 +98,35 @@ def _format_status(data: dict[str, Any]) -> str:
         )
     lines.append("发送 /stop 停止当前任务，/retry 重新执行上一条请求。")
     return "\n".join(lines)
+
+
+# 核心会话控制命令（MarkBot 提供，飞书只做转发）。与 markbot.server.commands.ALIASES 对应。
+_CORE_COMMAND_ALIASES = {
+    "/stop": "stop",
+    "/cancel": "stop",
+    "停止": "stop",
+    "/status": "status",
+    "/tasks": "status",
+    "状态": "status",
+    "/btw": "btw",
+    "插话": "btw",
+    "/help": "help",
+    "帮助": "help",
+}
+
+
+def _parse_core_command(text: str) -> tuple[str, str] | None:
+    """解析核心命令，返回 (规范名, 参数)；不是核心命令时返回 None。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    parts = stripped.split(None, 1)
+    head = parts[0]
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    name = _CORE_COMMAND_ALIASES.get(head.lower())
+    if name is None:
+        return None
+    return name, rest
 
 
 def _verify_token(settings: Settings, data: dict[str, Any]) -> bool:
@@ -335,10 +364,10 @@ class Gateway:
             )
         return True
 
-    _CONTROL_WORDS = frozenset({"/stop", "/cancel", "停止", "/status", "/tasks", "状态"})
+    _CONTROL_WORDS = frozenset(_CORE_COMMAND_ALIASES)
 
     def intercept_control(self, data: dict[str, Any]) -> bool:
-        """/stop、/status 在收事件线程里识别并另起线程处理，不排在正在等待任务的工作线程后面。"""
+        """/stop、/status、/btw 在收事件线程里识别并另起线程处理，不排在正在等待任务的工作线程后面。"""
         header = data.get("header") or {}
         if str(header.get("event_type") or "") != "im.message.receive_v1":
             return False
@@ -355,7 +384,7 @@ class Gateway:
             return False
         mentions = message.get("mentions") or []
         text = _strip_mention_keys(str(payload.get("text") or ""), mentions).strip()
-        if text.lower() not in self._CONTROL_WORDS:
+        if _parse_core_command(text) is None:
             return False
         sender_ids = sender.get("sender_id") or {}
         if not self._is_allowed(
@@ -372,7 +401,7 @@ class Gateway:
         log(f"控制命令 {text} chat={chat_id}")
         threading.Thread(
             target=self._handle_command,
-            args=(chat_key, chat_id, text.lower(), reply_to, reply_in_thread),
+            args=(chat_key, chat_id, text, reply_to, reply_in_thread),
             daemon=True,
             name="feishu-control",
         ).start()
@@ -928,6 +957,8 @@ class Gateway:
         reply_in_thread: bool,
     ) -> bool:
         stripped = text.strip()
+        if self._handle_core_command(chat_key, chat_id, stripped, reply_to, reply_in_thread):
+            return True
         if stripped in ("/new", "新会话"):
             self._store.clear_session(chat_key)
             log(f"已清除会话映射 {chat_key}")
@@ -977,36 +1008,6 @@ class Gateway:
         if parts and parts[0].lower() == "/project":
             self._project_command(chat_key, chat_id, parts[1:], reply_to, reply_in_thread)
             return True
-        if stripped in ("/stop", "停止", "/cancel"):
-            session_id = self._store.get_session(chat_key)
-            if not session_id:
-                self._reply(chat_id, "当前没有进行中的会话。", reply_to=reply_to,
-                            reply_in_thread=reply_in_thread)
-                return True
-            status, data = self._markbot_call("POST", f"/sessions/{session_id}/cancel", {})
-            ok = status == 200 and bool(data.get("cancelled"))
-            log(f"取消会话 {session_id} -> {status} {data}")
-            self._reply(
-                chat_id,
-                "已请求停止当前任务，已完成的部分会保留。" if ok else "当前没有正在执行的任务。",
-                reply_to=reply_to,
-                reply_in_thread=reply_in_thread,
-            )
-            return True
-        if stripped in ("/status", "状态", "/tasks"):
-            session_id = self._store.get_session(chat_key)
-            if not session_id:
-                self._reply(chat_id, "当前没有进行中的会话。", reply_to=reply_to,
-                            reply_in_thread=reply_in_thread)
-                return True
-            status, data = self._markbot_call("GET", f"/sessions/{session_id}/status")
-            self._reply(
-                chat_id,
-                _format_status(data) if status == 200 else f"查询失败（HTTP {status}）",
-                reply_to=reply_to,
-                reply_in_thread=reply_in_thread,
-            )
-            return True
         if parts and parts[0].lower() == "/deny":
             programs = parts[1:]
             self._store.remove_grants(chat_key, programs or None)
@@ -1020,6 +1021,66 @@ class Gateway:
             )
             return True
         return False
+
+    def _handle_core_command(
+        self,
+        chat_key: str,
+        chat_id: str,
+        text: str,
+        reply_to: str | None,
+        reply_in_thread: bool,
+    ) -> bool:
+        """把 /stop、/status、/btw 等核心命令转发给 MarkBot 的统一命令层。
+
+        飞书只负责会话映射、回复目标与权限校验；命令语义在 ``markbot.server.commands``。
+        """
+        parsed = _parse_core_command(text)
+        if parsed is None:
+            return False
+        name, args = parsed
+        session_id = self._store.get_session(chat_key)
+        if name in {"stop", "status", "btw"} and not session_id:
+            self._reply(
+                chat_id, "当前没有进行中的会话。", reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+            return True
+        payload: dict[str, Any] = {"command": name, "args": args}
+        if session_id:
+            payload["session_id"] = session_id
+        status, data = self._markbot_call("POST", "/commands", payload)
+        if status == 404 and name in {"stop", "status"}:
+            # 旧服务端没有 /commands：保留原来的会话接口，升级期间不打断使用。
+            return self._legacy_core_command(
+                name, session_id or "", chat_id, reply_to, reply_in_thread
+            )
+        reply = str(data.get("text") or "") or f"命令执行失败（HTTP {status}）"
+        if name == "help":
+            reply = (
+                f"{reply}\n\n飞书渠道命令：/new、/session、/allow、/deny、/project、/retry"
+            )
+        log(f"核心命令 {name} chat={chat_id} session={session_id or '-'} -> {status}")
+        self._reply(chat_id, reply, reply_to=reply_to, reply_in_thread=reply_in_thread)
+        return True
+
+    def _legacy_core_command(
+        self,
+        name: str,
+        session_id: str,
+        chat_id: str,
+        reply_to: str | None,
+        reply_in_thread: bool,
+    ) -> bool:
+        if name == "stop":
+            status, data = self._markbot_call("POST", f"/sessions/{session_id}/cancel", {})
+            ok = status == 200 and bool(data.get("cancelled"))
+            text = "已请求停止当前任务，已完成的部分会保留。" if ok else "当前没有正在执行的任务。"
+        else:
+            status, data = self._markbot_call("GET", f"/sessions/{session_id}/status")
+            text = _format_status(data) if status == 200 else f"查询失败（HTTP {status}）"
+        log(f"核心命令（旧服务端）{name} chat={chat_id} session={session_id} -> {status}")
+        self._reply(chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread)
+        return True
 
     def _ask_markbot(
         self,
