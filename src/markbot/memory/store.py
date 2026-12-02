@@ -521,7 +521,12 @@ class MemoryStore:
     ) -> Receipt:
         if len(new_text) > limit:
             return self._refuse(
-                "remember", f"超出容量（{len(new_text)}/{limit} 字符）", rel, session_id
+                "remember",
+                f"超出容量（{len(new_text)}/{limit} 字符）。"
+                "请先用 replaces 合并/替换重复或过期的条目（或 forget 删除不需要的），再写入新内容；"
+                "也可以把细节写到 target=wiki 的页面，常驻记忆只留一句摘要",
+                rel,
+                session_id,
             )
         try:
             _atomic_write(path, new_text)

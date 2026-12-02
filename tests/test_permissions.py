@@ -194,3 +194,25 @@ def test_opaque_commands_always_need_confirmation(tmp_path, command):
     )
     decision = policy.check(tool, {"command": command})
     assert decision.allowed and decision.requires_confirmation, decision.reason
+
+
+def test_unrestricted_profile_never_asks(tmp_path):
+    """完全可信任档位：任何「需要确认」都不再询问，直接执行。"""
+    tool = _tool(frozenset({"exec:*"}), params=EmptyIn)
+    policy = PermissionPolicy(
+        PermissionConfig(profile="unrestricted", confirm_on_write=True, confirm_on_exec=True),
+        root=tmp_path,
+    )
+    assert policy.profile == "unrestricted"
+    for command in ("python3 -c 'print(1)'", "bash -c 'ls'", "sudo ls", "cat $(echo x)"):
+        decision = policy.check(tool, {"command": command})
+        assert decision.allowed and not decision.requires_confirmation, decision.reason
+    write = policy.check(_tool(frozenset({"fs.write:./**"})), {"path": "a.txt"})
+    assert write.allowed and not write.requires_confirmation
+    # 只免「询问」，硬性拒绝照旧：能力范围外与受保护目录仍然拒绝
+    assert not policy.check(_tool(frozenset({"fs.write:./data/**"})), {"path": "x.txt"}).allowed
+    home = PermissionPolicy(
+        PermissionConfig(profile="unrestricted"), root=tmp_path, home=tmp_path / "home"
+    )
+    target = (tmp_path / "home" / "config.toml").as_posix()
+    assert not home.check(tool, {"command": f"cat {target}"}).allowed

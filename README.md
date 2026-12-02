@@ -148,7 +148,7 @@ max_concurrent_turns = 4       # serve/gateway 同时执行的回合数；同一
 context_budget_ratio = 0.8     # 用量达到 max_tokens 的 80% 时触发上下文压缩
 
 [permissions]
-profile = "standard"           # strict | standard | trusted
+profile = "standard"           # strict | standard | trusted | unrestricted（完全不询问）
 confirm_on_write = true
 confirm_on_exec = true
 # 免逐次确认的命令：按程序名（allow_exec）或整条命令前缀（allow_commands，* 结尾）
@@ -387,7 +387,13 @@ markbot service uninstall
 |---|---|
 | `/status`（或「状态」）、`/tasks` | 当前步数、正在调用的工具、已用时长、最近任务 |
 | `/stop`（或「停止」） | 停止当前任务，已完成的部分保留在会话里 |
+| `/btw <补充要求>`（或「插话」） | 给**正在执行**的任务补一句话，模型在下一个安全点看到并调整，不新起一轮 |
 | `/retry`（或「重试」） | 重新执行上一条请求 |
+| `/help`（或「帮助」） | 列出会话控制命令 |
+
+`/status`、`/stop`、`/btw`、`/help` 由 MarkBot 的统一命令层实现，各渠道只负责转发；`/retry`
+等依赖渠道本地状态的命令留给渠道自己处理。`/btw` 是软插话：不会打断当前正在执行的工具或
+模型调用，要立即停请用 `/stop`；任务还在排队（尚未开始执行）时不能用 `/btw`。
 
 服务重启时被中断的任务会通知原聊天。HTTP 接口（都需 `X-MarkBot-Token`）：
 
@@ -398,6 +404,7 @@ markbot service uninstall
 | `GET /tasks/<id>`、`GET /tasks?session_id=&active=1` | 任务状态 |
 | `POST /tasks/<id>/cancel`、`POST /tasks/<id>/detach` | 取消；不再等待（结束后主动推送） |
 | `POST /sessions/<id>/cancel`、`GET /sessions/<id>/status` | 按会话停止 / 查询进度 |
+| `POST /commands` | 统一会话命令：`{"command": "btw", "args": "...", "session_id": "..."}` 或 `{"text": "/btw ...", "session_id": "..."}` |
 
 ### 定时任务
 
@@ -550,10 +557,15 @@ trust_repo_from_git = true        # 仓库内置包已提交且无未提交改�
 | `strict` | 允许能力内 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
 | `standard` | 允许能力内 | 需确认 | 需确认 | 允许能力内 | 允许 |
 | `trusted` | 允许能力内 | 允许能力内 | 允许能力内 | 允许能力内 | 允许 |
+| `unrestricted` | 允许能力内 | 直接执行 | 直接执行 | 允许能力内 | 允许 |
 
 `strict` 拒绝写/执行/网络/密钥；`standard` 对写与执行逐次确认；`trusted` 跳过写入确认，执行命令时默认只有放行名单内的命令免确认（`trusted_exec = "listed"`；设为 `"all"` 恢复全部免确认），仍受能力清单与路径边界约束。
 
-无论档位与名单如何，以下命令**总是**需要确认：内联解释器（`python -c`、`node -e`…）、
+`unrestricted`（完全可信任）连下面「总是需要确认」的那些命令也不再询问，任何「需要授权」的动作都直接执行。
+它只关掉**询问**，不关掉**拒绝**：能力清单（`exec:*` 能跑什么）、工作区与受保护目录边界
+（MarkBot home、学习层、配置、密钥）依旧生效，越界的调用仍然返回 `permission denied`。
+
+无论档位与名单如何，以下命令**总是**需要确认（`unrestricted` 除外）：内联解释器（`python -c`、`node -e`…）、
 shell 与提权（`sh`/`bash`/`eval`/`sudo`…）、命令替换（`$()`、反引号）、解码管道（`base64 -d`…）。
 放行名单会检查命令中的**每一个**程序，`allow_commands` 只匹配不含 `; | & > <` 的单条命令。
 

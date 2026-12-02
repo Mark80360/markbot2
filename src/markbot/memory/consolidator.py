@@ -41,8 +41,11 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
 - 只保留跨会话稳定、以后仍有用的用户偏好、项目事实、决策与理由；
 - 进度播报、未确认的猜测、随时能查到的资料一律不要；
 - 同一事实只留一条；纠正旧事实时用 replaces 填旧表述，或给稳定 key 让同键旧条目被替换；
+- 输出前先对照「现有常驻记忆」：与其中某条讲的是同一件事时，用 replaces 填该条原文
+  （内容有更新就给出更新后的 text），不要再用另一种说法新增一条；
 - 项目/领域细节写 target=wiki 并给 topic（小写英文短横线）；
 - 同一流程出现两次以上时写 target=skill，topic 为技能名，steps 为可执行步骤；
+  已有同名/同一件事的技能时沿用该技能名，不要另起一个新名字；
 - 没有可沉淀的新事实时输出 []。"""
 
 
@@ -154,6 +157,14 @@ class Consolidator:
                         sources=sources,
                     )
                 if not receipt.ok:
+                    if "超出容量" in receipt.message:
+                        # 容量不足是这条候选本身的问题，不是整批失败：回滚会让游标永远不推进，
+                        # 一条塞不进去的候选就永久卡住记忆整理
+                        report.skipped += 1
+                        _logger.warning(
+                            "记忆整理条目超出容量，已跳过 path=%s", receipt.path or "-"
+                        )
+                        continue
                     report.failed += 1
                     _logger.warning(
                         "记忆整理条目被拒绝 path=%s reason=%s", receipt.path or "-", receipt.message
@@ -200,6 +211,22 @@ class Consolidator:
                 continue
             blocks.append(f"### 会话 {batch.session_id}\n{excerpt}")
         body = "\n\n".join(blocks)[: self.excerpt_chars]
+        resident = self._resident_items()
+        resident_block = ""
+        if resident:
+            resident_block = (
+                "### 现有常驻记忆（与其中某条是同一事实时用 replaces 填该条原文，不要再新增一条）\n"
+                + "\n".join(f"- {line}" for line in resident)
+                + "\n\n"
+            )
+        skills = self._existing_skills()
+        skill_block = ""
+        if skills:
+            skill_block = (
+                "### 已有技能（写 target=skill 时同一流程必须沿用这里的名字）\n"
+                + "\n".join(f"- {line}" for line in skills)
+                + "\n\n"
+            )
         stale = self._stale_items()
         stale_block = ""
         if stale:
@@ -209,7 +236,42 @@ class Consolidator:
                 + "\n".join(f"- {line}" for line in stale)
                 + "\n\n"
             )
-        return f"以下是已归档会话的摘录，请提炼可长期复用的记忆候选：\n\n{stale_block}{body}"
+        return (
+            "以下是已归档会话的摘录，请提炼可长期复用的记忆候选：\n\n"
+            f"{resident_block}{skill_block}{stale_block}{body}"
+        )
+
+    def _resident_items(self, limit: int = 80) -> list[str]:
+        """现有常驻记忆的条目正文，供模型对照去重（不传会给模型时它只能不断新增）。"""
+        try:
+            text = self.store.resident_path.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        items = [
+            split_meta(line)[0].lstrip("- ").strip()
+            for line in text.splitlines()
+            if line.lstrip().startswith("- ")
+        ]
+        return [item for item in items if item][:limit]
+
+    def _existing_skills(self, limit: int = 60) -> list[str]:
+        """已有学习技能的「名字: 描述」，避免同一流程被写成多个近义技能。"""
+        root = self.store.root / "skills"
+        if not root.exists():
+            return []
+        items: list[str] = []
+        for path in sorted(root.glob("*/SKILL.md")):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            desc = ""
+            for line in text.splitlines():
+                if line.startswith("description:"):
+                    desc = line.split(":", 1)[1].strip()
+                    break
+            items.append(f"{path.parent.name}: {desc[:160]}")
+        return items[:limit]
 
     def _stale_items(self) -> list[str]:
         try:

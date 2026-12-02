@@ -233,7 +233,11 @@ class PermissionPolicy:
         home: Path | None = None,
     ) -> None:
         cfg = config or PermissionConfig()
-        self.profile = cfg.profile if cfg.profile in {"strict", "standard", "trusted"} else "standard"
+        self.profile = (
+            cfg.profile if cfg.profile in {"strict", "standard", "trusted", "unrestricted"} else "standard"
+        )
+        # 完全信任档位：任何「需要确认」都直接放行（硬性拒绝仍然生效，见 check）
+        self.full_trust = self.profile == "unrestricted"
         self.confirm_on_write = cfg.confirm_on_write
         self.confirm_on_exec = cfg.confirm_on_exec
         trusted_exec = str(getattr(cfg, "trusted_exec", "listed") or "listed").lower()
@@ -379,7 +383,7 @@ class PermissionPolicy:
             if any(c.kind == FS_WRITE for c in fs_caps):
                 if self.profile == "strict":
                     return Decision(False, "strict 模式禁止写文件")
-                if self.confirm_on_write and self.profile != "trusted":
+                if self.confirm_on_write and self.profile not in {"trusted", "unrestricted"}:
                     return Decision(True, "写入需确认", requires_confirmation=True)
 
         for cap in caps:
@@ -401,11 +405,14 @@ class PermissionPolicy:
                 for program in _programs(args, keys.program):
                     if not _program_allowed(cap, program):
                         return Decision(False, f"不允许执行: {program}")
-                # 与档位、放行名单无关：看不透的命令（内联解释器、命令替换、提权等）总要确认
-                risky = _risky_reason(_values(args, keys.command))
+                # 与档位、放行名单无关：看不透的命令（内联解释器、命令替换、提权等）总要确认；
+                # 例外只有 unrestricted（完全可信任）档位
+                risky = None if self.full_trust else _risky_reason(_values(args, keys.command))
                 if risky is not None:
                     return Decision(True, f"{risky}，需确认", requires_confirmation=True)
-                if self.profile == "trusted":
+                if self.full_trust:
+                    needs_confirm = False
+                elif self.profile == "trusted":
                     # 能力本身钉死了程序（exec:python）、且参数里没有自由命令的工具
                     # （技能脚本：路径已校验在技能目录内、技能已声明 run_script）：
                     # 能执行什么由能力决定而不是模型，trusted 档位下不再逐次确认

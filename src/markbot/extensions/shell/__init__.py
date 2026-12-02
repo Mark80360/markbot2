@@ -99,6 +99,14 @@ def setup(api: ExtensionAPI) -> None:
             details["secrets"] = names
         if not result.ok:
             details["timed_out"] = result.timed_out
+            if result.timed_out:
+                # 只说「超时」时模型往往原样重跑；这里给出可执行的降级方向
+                hint = (
+                    f"命令在 {timeout_s:g}s 内没有结束，已被终止。不要原样重试："
+                    "先缩小处理的数据量/输出量，确认程序没有在等待 stdin，"
+                    "或拆成更小的步骤；耗时的长任务请改成后台运行再查看结果。"
+                )
+                content = f"{content}\n{hint}" if content else hint
             return ToolResult(
                 content=content or f"命令失败，退出码 {result.returncode}",
                 is_error=True,

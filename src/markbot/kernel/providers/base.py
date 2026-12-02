@@ -31,6 +31,10 @@ _MODERATION_MARKERS = (
     "content policy",
     "content_policy",
     "content moderation",
+    # 网关把审核拒绝包装成 "safety check failed" + gRPC code 9（failed_precondition_error）：
+    # 不识别时会被当成普通 4xx，既不剔除触发内容也不重试，整回合直接失败
+    "safety check failed",
+    "failed_precondition_error",
     "内容安全",
     "内容审核",
     "敏感内容",

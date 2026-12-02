@@ -1024,9 +1024,13 @@ class AgentLoop:
             )
             if not approved:
                 return ToolResult.error(
-                    f"permission denied: 用户未确认执行 {tool.name}。"
-                    "如需免确认：在 config.toml 的 [permissions].allow_exec 中添加程序名，"
-                    "或在聊天中发送 /allow <程序名>（无人值守的定时任务没有确认对象，必须静态放行）",
+                    f"permission denied: 未获确认，{tool.name} 没有执行（{decision.reason}）。\n"
+                    "这通常是因为当前会话没有人可以点确认（渠道消息、定时任务、后台运行）。"
+                    "改为可静态检查的写法：把代码写成工作区里的脚本文件再执行，"
+                    "不要用 python -c / node -e / sh -c / $(...) 这类看不透的命令；"
+                    "确需长期放行时请管理员把程序加入 config.toml 的 [permissions].allow_exec，"
+                    "交互会话里也可发送 /allow <程序名>。\n"
+                    "换一种写法重试同一件事不会通过，同一命令重复提交只会被再次拒绝。",
                     denied=True,
                 )
 
@@ -1047,7 +1051,11 @@ class AgentLoop:
             if not isinstance(result, ToolResult):
                 result = ToolResult(content=str(result))
         except asyncio.TimeoutError:
-            result = ToolResult.error(f"tool timeout: {tool.name}")
+            result = ToolResult.error(
+                f"tool timeout: {tool.name} 超过 {tool.timeout_s:g}s 未返回。"
+                "不要原样重试同一调用：缩小样本或范围、补上超时/非交互参数，"
+                "或改成后台运行后再查结果；反复超时说明这条路径当前不可用，换一条路径先验证一步。"
+            )
         except Exception as exc:  # noqa: BLE001 - 单个工具失败不影响循环
             result = ToolResult.error(f"tool failed: {exc}")
         result = _mask_known_secrets(result)

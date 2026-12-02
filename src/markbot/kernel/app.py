@@ -288,9 +288,12 @@ class Kernel:
         env = self._make_env(self.policy)
         self.env = env
         self._scopes = {}
-        # 以 max_tokens 为参考窗口：用量达到该比例即触发压缩，字符预算由 token 校准换算
+        # 以模型上下文窗口为参考：用量达到该比例即触发压缩，字符预算由 token 校准换算。
+        # 压缩预算必须按 context_window 而不是输出上限 max_tokens 估算，否则窗口会被严重低估，
+        # 触发过于频繁的压缩（反复总结并把文件重读回来）。
         ratio = float(getattr(self.config.agent, "context_budget_ratio", 0.8) or 0.8)
-        token_budget = max(1, int(self.config.agent.max_tokens or 0))
+        window = int(getattr(self.config.agent, "context_window", 0) or 0)
+        token_budget = max(1, window or int(self.config.agent.max_tokens or 0))
         budget_chars = token_budget * 3
         context = ContextBuilder(
             self.runtime,

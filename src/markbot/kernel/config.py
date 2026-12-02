@@ -21,7 +21,11 @@ class AgentConfig:
     model: str = "claude-sonnet-4-5"
     base_url: str = ""
     api_key: str = ""
+    # 单次回复的输出上限（发给 provider 的 max_tokens）
     max_tokens: int = 4096
+    # 模型的上下文窗口（token）。用于估算何时触发压缩，与输出上限 max_tokens 是两回事。
+    # 0 = 沿用 max_tokens 的旧行为（旧配置里两者混用，保持兼容）。
+    context_window: int = 0
     max_steps: int = 30
     tool_timeout_s: float = 60.0
     request_timeout_s: float = 120.0
@@ -30,7 +34,7 @@ class AgentConfig:
     parallel_tools: bool = True
     # serve/gateway 中同时执行的回合上限；同一会话始终串行
     max_concurrent_turns: int = 4
-    # 上下文压缩触发点：用量达到 max_tokens 的该比例时压缩（0.8 = 80%）。
+    # 上下文压缩触发点：用量达到 context_window 的该比例时压缩（0.8 = 80%）。
     # 初版字符数与 token 预算（context_budget_chars / context_budget_tokens）已移除。
     context_budget_ratio: float = 0.8
     tool_result_max_chars: int = 16_000
@@ -58,12 +62,13 @@ class AgentConfig:
 
 @dataclass
 class PermissionConfig:
-    profile: str = "standard"  # strict | standard | trusted
+    profile: str = "standard"  # strict | standard | trusted | unrestricted
     confirm_on_write: bool = True
     confirm_on_exec: bool = True
     # trusted 档位下哪些命令免确认：listed = 只有 allow_exec / allow_commands / 运行时授权
     # 命中的命令免确认（默认，更安全）；all = 全部免确认（旧行为）。
     # 无论取值如何，内联解释器（python -c、sh -c、eval…）与含命令替换的命令始终需要确认。
+    # 完全免确认请用 profile = "unrestricted"（连这些也不问）。
     trusted_exec: str = "listed"
     # OS 级隔离：off = 只靠路径约定与命令扫描；macos = 用 sandbox-exec 在内核层面禁止
     # 命令读写受保护目录（MarkBot home、学习层、配置），仅 macOS 可用。
@@ -378,6 +383,12 @@ def load_config(
     tools = merged.get("tools") if isinstance(merged.get("tools"), dict) else {}
     _apply(tools.get("web", {}) if isinstance(tools.get("web"), dict) else {}, cfg.web)
     cfg.agent.api_key = resolve_secret_ref(cfg.agent.api_key)
+    if not cfg.agent.context_window and cfg.agent.max_tokens > 16384:
+        # max_tokens 是单次回复的输出上限，被当成上下文窗口会让压缩触发得太早
+        cfg.warnings.append(
+            f"[agent] max_tokens = {cfg.agent.max_tokens} 是输出上限，不影响上下文容量；"
+            "请补上 context_window（模型上下文窗口，例如 200000），否则按 max_tokens 估算压缩时机"
+        )
     cfg.secrets = {
         str(key): resolve_secret_ref(value)
         for key, value in (merged.get("secrets") or {}).items()

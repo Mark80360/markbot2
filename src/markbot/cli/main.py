@@ -223,18 +223,19 @@ provider = ""                  # openai_compat | anthropic | echo；留空按 mo
 model = "claude-sonnet-4-5"
 base_url = ""                  # 覆盖默认接口地址
 api_key = ""                   # 不要写在这里：放到 secrets.toml，或写 "env:OPENAI_API_KEY"
-max_tokens = 4096
+max_tokens = 4096              # 单次回复的输出上限
+context_window = 0             # 模型上下文窗口（token），用于估算压缩时机；0 = 沿用 max_tokens
 max_steps = 30
 tool_timeout_s = 60
 request_timeout_s = 120        # 单次模型请求超时
 max_retries = 2                # 模型请求失败后的重试次数（总尝试 = max_retries + 1）
 retry_backoff_s = 2            # 重试退避基数，第 n 次重试等待 base * 2^(n-1) 秒
 parallel_tools = true
-context_budget_ratio = 0.8     # 用量达到 max_tokens 的 80% 时触发上下文压缩
+context_budget_ratio = 0.8     # 用量达到 context_window 的 80% 时触发上下文压缩
 tool_result_max_chars = 16000  # 单条工具结果超限落盘，上下文只留预览与路径
 
 [permissions]
-profile = "standard"           # strict | standard | trusted
+profile = "standard"           # strict | standard | trusted | unrestricted （完全不询问，直接执行）
 confirm_on_write = true
 confirm_on_exec = true
 # 免逐次确认的命令：按程序名（allow_exec）或整条命令前缀（allow_commands，* 结尾）
