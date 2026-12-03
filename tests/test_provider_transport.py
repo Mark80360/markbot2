@@ -139,6 +139,34 @@ def test_empty_stream_is_retried_then_fails(monkeypatch):
     assert "模型返回为空" in str(excinfo.value)
 
 
+def test_stream_429_honours_retry_after(monkeypatch):
+    """限流窗口按分钟算：429 要等 Retry-After（至少 10s），不能只退避 2s。"""
+    import markbot.kernel.providers.http as http_mod
+
+    delays: list[float] = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(http_mod.asyncio, "sleep", fake_sleep)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"}, text="tpm exhausted")
+        return httpx.Response(
+            200,
+            content=_sse('{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"),
+        )
+
+    _mock(monkeypatch, handler)
+    provider = OpenAICompatProvider(api_key="k", model="m", max_retries=1, retry_backoff_s=0)
+    reply = asyncio.run(provider.complete({"messages": []}, on_delta=lambda _t: None))
+    assert reply.text == "ok"
+    assert delays == [7.0]
+
+
 def test_openai_non_stream_unparseable_is_retried(monkeypatch):
     calls = {"n": 0}
 

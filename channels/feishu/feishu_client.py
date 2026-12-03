@@ -43,6 +43,7 @@ from feishu_render import (
     _detect_msg_format,
     _markdown_to_post,
     _split_elements_by_table_limit,
+    images_to_links,
 )
 
 
@@ -552,7 +553,7 @@ class FeishuClient:
                 "PUT",
                 f"/open-apis/cardkit/v1/cards/{card_id}/elements/"
                 f"{STREAM_ELEMENT_ID}/content",
-                {"content": text, "sequence": sequence},
+                {"content": images_to_links(text), "sequence": sequence},
             )
             return True
         except RuntimeError as exc:

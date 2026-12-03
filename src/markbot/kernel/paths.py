@@ -169,8 +169,19 @@ class PathGuard:
 
     # ------------------------------------------------------------ 命令扫描
     def _protected_by_pattern(self, pattern: Path) -> bool:
-        """带通配符的路径（``~/.mark*/learned``）：逐级前缀与受保护目录做通配匹配。"""
+        """带通配符的路径（``~/.mark*/learned``）：逐级前缀与受保护目录做通配匹配。
+
+        通配符之前的字面前缀同样要扣除例外目录，否则 ``<home>/workspace/**/*.png``
+        会因为父目录是 home 而被误判（工作区本来就是可写的）。
+        """
         parts = pattern.parts
+        literal: list[str] = []
+        for part in parts:
+            if _GLOB_CHARS & set(part):
+                break
+            literal.append(part)
+        if literal and self.carve_out(Path(*literal), write=False) is not None:
+            return False
         for base in self.protected:
             target = base.as_posix()
             for length in range(1, len(parts) + 1):

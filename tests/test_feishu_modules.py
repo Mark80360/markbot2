@@ -68,6 +68,22 @@ def test_render_and_parse_are_pure(channel_path):
     assert parse._as_list([1]) == [1]
 
 
+def test_card_turns_external_image_into_link(channel_path):
+    """飞书卡片只认 image_key，外链图片原样下发会被 230099 拒绝。"""
+    render = importlib.import_module("feishu_render")
+    content = "看图：![shot](https://github.com/user-attachments/assets/a.png)"
+    elements = render._build_card_elements(content)
+    rendered = "".join(str(item.get("content", "")) for item in elements)
+    assert "https://github.com/user-attachments/assets/a.png" in rendered
+    assert "![" not in rendered
+
+
+def test_card_keeps_relative_image_markdown(channel_path):
+    """本地路径的媒体由发送流程单独处理，不在渲染层改写。"""
+    render = importlib.import_module("feishu_render")
+    assert render.images_to_links("![x](assets/a.png)") == "![x](assets/a.png)"
+
+
 def test_feishu_confirmation_stays_in_same_topic(channel_path, tmp_path, monkeypatch):
     """话题群里的授权提示要回到当前话题，而不是在群里新开一条消息。"""
     monkeypatch.setenv("MARKBOT_HOME", str(tmp_path / "home"))

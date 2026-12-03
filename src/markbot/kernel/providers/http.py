@@ -32,6 +32,12 @@ from markbot.kernel.providers.base import (
 RETRYABLE_EXC = (httpx.TransportError, httpx.TimeoutException)
 _logger = logging.getLogger("markbot.provider")
 
+# 单次退避上限：再长就会让用户干等，也不如直接报错让人看到。
+MAX_RETRY_DELAY_S = 60.0
+# 限流窗口是按分钟算的（如 ``instance tpm exhausted``），2s/4s 的退避必然还在窗口内，
+# 所以 429 至少等这么久；服务端给了 Retry-After 时以它为准。
+RATE_LIMIT_MIN_DELAY_S = 10.0
+
 
 class StreamAccumulator(Protocol):
     def feed(self, event: dict[str, Any]) -> str | None:
@@ -87,9 +93,20 @@ def _retryable_status(status: int) -> bool:
     return status == 429 or status >= 500
 
 
+def _retry_after(resp: httpx.Response) -> float | None:
+    """读 ``Retry-After``（只认秒数形式）；没有或不合法时返回 ``None``。"""
+    raw = resp.headers.get("retry-after", "").strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, min(float(raw), MAX_RETRY_DELAY_S))
+    except ValueError:
+        return None
+
+
 async def _backoff(
     *, label: str, url: str, attempt: int, attempts: int, started: float, backoff_s: float,
-    last_error: str,
+    last_error: str, retry_after: float | None = None, min_delay_s: float = 0.0,
 ) -> bool:
     """记录失败；还有重试机会时等待并返回 True。"""
     elapsed = time.monotonic() - started
@@ -100,6 +117,12 @@ async def _backoff(
         )
         return False
     delay = backoff_s * (2 ** (attempt - 1))
+    if retry_after is not None:
+        # 服务端明确要求等多久时以它为准
+        delay = retry_after
+    else:
+        delay = max(delay, min_delay_s)
+    delay = min(delay, MAX_RETRY_DELAY_S)
     _logger.warning(
         "provider %s失败 url=%s 第 %d/%d 次 耗时=%.1fs 将在 %.1fs 后重试 错误=%s",
         label, url, attempt, attempts, elapsed, delay, last_error,
@@ -130,6 +153,8 @@ async def post_json(
     last_error = "provider 请求失败"
     for attempt in range(1, attempts + 1):
         started = time.monotonic()
+        retry_after: float | None = None
+        min_delay_s = 0.0
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
                 resp = await client.post(url, json=body, headers=headers)
@@ -138,6 +163,9 @@ async def post_json(
         else:
             if _retryable_status(resp.status_code):
                 last_error = f"provider HTTP {resp.status_code}: {resp.text[:300]}"
+                if resp.status_code == 429:
+                    retry_after = _retry_after(resp)
+                    min_delay_s = RATE_LIMIT_MIN_DELAY_S
             elif resp.status_code >= 400:
                 raise _client_error(url, resp.status_code, resp.text, started)
             else:
@@ -148,6 +176,7 @@ async def post_json(
         if not await _backoff(
             label="调用", url=url, attempt=attempt, attempts=attempts, started=started,
             backoff_s=backoff_s, last_error=last_error,
+            retry_after=retry_after, min_delay_s=min_delay_s,
         ):
             break
     raise _give_up(last_error, url, timeout_s, attempts)
@@ -171,6 +200,8 @@ async def stream_sse(
         started = time.monotonic()
         acc = new_accumulator()
         emitted = False
+        retry_after: float | None = None
+        min_delay_s = 0.0
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
                 async with client.stream("POST", url, json=body, headers=headers) as resp:
@@ -179,6 +210,9 @@ async def stream_sse(
                         if not _retryable_status(resp.status_code):
                             raise _client_error(url, resp.status_code, raw)
                         last_error = f"provider HTTP {resp.status_code} url={url}: {raw[:300]}"
+                        if resp.status_code == 429:
+                            retry_after = _retry_after(resp)
+                            min_delay_s = RATE_LIMIT_MIN_DELAY_S
                     else:
                         async for line in resp.aiter_lines():
                             event = sse_event(line)
@@ -201,6 +235,7 @@ async def stream_sse(
         if not await _backoff(
             label="流式调用", url=url, attempt=attempt, attempts=attempts, started=started,
             backoff_s=backoff_s, last_error=last_error,
+            retry_after=retry_after, min_delay_s=min_delay_s,
         ):
             break
     raise _give_up(last_error, url, timeout_s, attempts)

@@ -171,6 +171,7 @@ def test_command_touching_protected_paths_is_denied(layout, command, monkeypatch
         "ls {home}/media/feishu",
         "find {home}/sessions/sess_1/files -type f",
         "curl -s http://192.168.71.90:11235/health",
+        "ls {home}/workspace/cuddle-game/assets/animals/*.png",
         "sed 's/=.*/=<redacted>/' a.txt",
         "grep -rn '.*foo' src | head",
         "git status",

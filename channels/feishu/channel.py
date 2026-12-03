@@ -96,6 +96,8 @@ IGNORED_EVENTS = (
     "register_p2_im_message_reaction_created_v1",
     "register_p2_im_message_reaction_deleted_v1",
     "register_p2_im_message_message_read_v1",
+    # 用户点开与机器人的单聊时会推这个事件；不注册 SDK 会打 ERROR「processor not found」
+    "register_p2_im_chat_access_event_bot_p2p_chat_entered_v1",
 )
 
 

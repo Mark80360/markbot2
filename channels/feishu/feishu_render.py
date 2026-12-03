@@ -32,6 +32,7 @@ _SIMPLE_MD_RE = re.compile(
     r"\*\*.+?\*\*|__.+?__|(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)|~~.+?~~", re.DOTALL
 )
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\)]+)\)")
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _LIST_RE = re.compile(r"^[\s]*[-*+]\s+", re.MULTILINE)
 _OLIST_RE = re.compile(r"^[\s]*\d+\.\s+", re.MULTILINE)
 
@@ -101,7 +102,23 @@ def _split_headings(content: str) -> list[dict[str, Any]]:
     return elements or [{"tag": "markdown", "content": content}]
 
 
+def images_to_links(content: str) -> str:
+    """把外链 Markdown 图片改成普通链接。
+
+    飞书卡片的 ``markdown`` 元素只接受 image_key，把 http(s) 图片地址原样交给它会被
+    服务端拒绝（230099 ``card contains invalid image keys``），整个卡片发不出去。
+    """
+    def repl(match: re.Match[str]) -> str:
+        alt, url = match.group(1).strip(), match.group(2)
+        if not url.startswith(("http://", "https://")):
+            return match.group(0)
+        return f"[{alt or '图片'}]({url})"
+
+    return _MD_IMAGE_RE.sub(repl, content)
+
+
 def _build_card_elements(content: str) -> list[dict[str, Any]]:
+    content = images_to_links(content)
     protected = content
     code_blocks: list[str] = []
     for match in _CODE_BLOCK_RE.finditer(content):
