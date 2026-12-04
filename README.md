@@ -7,8 +7,6 @@ MarkBot2 是一个 **1 + N** 形态的个人助手 Agent：
 - **可演化**：离线优化器读取已完成会话，产出更好的策略/技能，经回归门禁审核后晋升到学习层。
 - **有边界**：能力清单 + 三档权限 + 信任表 + 子进程隔离（可选 macOS `sandbox-exec`）；所有演化可审计、可回滚。
 
-完整设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
 ---
 
 ## 环境要求
@@ -380,8 +378,9 @@ markbot service uninstall
 
 ### 长任务：异步执行、停止与进度
 
-飞书渠道默认用异步任务（`[channels.feishu] async_tasks = true`）：提交后流式显示进度；等待超过
-`markbot_timeout_s` 后转为后台执行，完成后把结果发回聊天。聊天里可用：
+飞书渠道默认用异步任务（`[channels.feishu] async_tasks = true`）：提交后流式显示进度；工作线程
+内联等待 `task_wait_s`（默认 120 秒），到点后把事件泵交给后台 tail 继续更新同一条流式消息，
+工作线程立即处理后续消息，最终结果只投递一次。聊天里可用：
 
 | 命令 | 作用 |
 |---|---|

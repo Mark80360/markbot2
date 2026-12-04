@@ -13,6 +13,7 @@ import traceback
 import urllib.error
 import urllib.request
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -221,6 +222,149 @@ class _StreamCard:
                 f"长度={len(self._pushed)}"
             )
         return ok and closed
+
+    def finish_with_note(self, note: str) -> bool:
+        """保留已输出内容，在末尾追加一行说明后定稿（tail 异常/中断时用）。"""
+        current = self._render().strip()
+        return self.finish(f"{current}\n\n{note}".strip() if note else current)
+
+
+@dataclass
+class _TurnCtx:
+    """一次问答的投递上下文。
+
+    工作线程和 tail 线程都通过它把结果送回同一个聊天、同一个话题、同一张卡片，
+    收尾（表情、本轮授权）也只做一次。
+    """
+
+    chat_key: str
+    chat_id: str
+    reply_to: str | None
+    reply_in_thread: bool
+    message_id: str
+    reaction_id: str | None
+    stream: _StreamCard | None
+    started: float
+
+
+class _TaskGone(RuntimeError):
+    """服务端已没有这个任务（通常意味着进程重启过）。"""
+
+
+# tail 连续失败多少次后放弃；放弃后不再轮询，服务端会在无人领取时兜底推送结果
+MAX_PUMP_FAILURES = 30
+
+
+def _task_result(record: dict[str, Any], session_id: str) -> dict[str, Any]:
+    return {
+        "text": record.get("text") or "",
+        "stopped_reason": record.get("stopped_reason"),
+        "error": record.get("error"),
+        "session_id": record.get("session_id") or session_id,
+    }
+
+
+class _TaskPump:
+    """异步任务的事件泵：事件处理只有这一份实现。
+
+    ``run()`` 带预算时供渠道工作线程内联使用，预算耗尽返回 ``None``；之后由
+    ``_tail_task`` 在独立线程里不带预算地继续调用，直到 ``done``。任务的流式输出
+    和结果投递因此不再和「处理这条消息的工作线程」绑定：到点既不会切断正在输出的
+    内容，也不会让同一聊天的后续消息一直排队。
+    """
+
+    def __init__(
+        self,
+        call: Any,
+        *,
+        task_id: str,
+        session_id: str,
+        on_delta: Any,
+        submitted: float | None = None,
+    ) -> None:
+        self._call = call
+        self.task_id = task_id
+        self.session_id = session_id
+        self._on_delta = on_delta
+        self._after = 0
+        self._submitted = time.monotonic() if submitted is None else submitted
+
+    def run(
+        self, *, budget_s: float | None = None, queue_budget_s: float | None = None
+    ) -> dict[str, Any] | None:
+        """泵事件直到 ``done`` 或预算耗尽；``budget_s=None`` 表示不设上限（tail）。"""
+        failures = 0
+        run_started: float | None = None
+        while True:
+            now = time.monotonic()
+            left = self._remaining(now, run_started, budget_s, queue_budget_s)
+            if left is not None and left <= 0:
+                return None
+            wait = 25.0 if left is None else min(25.0, max(1.0, left))
+            status, data = self._call(
+                "GET",
+                f"/tasks/{self.task_id}/events?after={self._after}&wait={wait:.0f}",
+                timeout=wait + 15,
+            )
+            if status != 200:
+                failures += 1
+                if status == 404 and failures > 3:
+                    raise _TaskGone("任务已不存在（服务可能重启过）")
+                # 退避上限要小于服务端的 UNCLAIMED_AFTER_S（30s）减去一次长轮询（25s），
+                # 否则任务恰好在这段空档结束会被判定为「没人领取」，推送和 tail 各发一次。
+                pause = min(4.0, 1.0 * failures)
+                if budget_s is None:
+                    if failures > MAX_PUMP_FAILURES:
+                        raise RuntimeError(
+                            f"任务事件轮询失败（HTTP {status}），已重试 {failures} 次"
+                        )
+                else:
+                    # 内联阶段不拿工作线程死磕网络故障：预算用完就交接/放手
+                    left = self._remaining(
+                        time.monotonic(), run_started, budget_s, queue_budget_s
+                    )
+                    if left is not None and left <= 0:
+                        return None
+                    pause = min(pause, max(0.0, left or 0.0))
+                # 服务端重启或短暂不可达：退避重试；结果最终会由服务端主动推送
+                time.sleep(pause)
+                continue
+            failures = 0
+            # 兼容旧服务端（没有 queued 阶段）：任务元数据已经是 running 就按已开始计时
+            if run_started is None and (data.get("task") or {}).get("state") == "running":
+                run_started = time.monotonic()
+            for event in data.get("events") or []:
+                kind = event.get("type")
+                if kind == "status" and event.get("state") == "running" and run_started is None:
+                    # 回合真正开始执行：从这里起计算内联预算，排队时间不计入
+                    run_started = time.monotonic()
+                elif kind == "delta" and self._on_delta is not None:
+                    text = event.get("text")
+                    if isinstance(text, str) and text:
+                        self._on_delta(text)
+                elif kind == "done":
+                    log(
+                        f"任务完成 {self.task_id} 耗时={time.monotonic() - self._submitted:.1f}s "
+                        f"state={event.get('state')}"
+                    )
+                    return _task_result(event, self.session_id)
+            self._after = int(data.get("next") or self._after)
+
+    def _remaining(
+        self,
+        now: float,
+        run_started: float | None,
+        budget_s: float | None,
+        queue_budget_s: float | None,
+    ) -> float | None:
+        """剩余内联预算；``None`` 表示 tail 阶段不设上限。"""
+        if budget_s is None:
+            return None
+        if run_started is not None:
+            return budget_s - (now - run_started)
+        # 排队等锁的时间不计入内联预算
+        queue_limit = queue_budget_s if queue_budget_s is not None else budget_s
+        return queue_limit - (now - self._submitted)
 
 
 class Gateway:
@@ -490,12 +634,16 @@ class Gateway:
             data = source.get()
             key = str(data.get("_inbox") or "")
             self._local.inbox_key = key
+            self._local.handed_off = False
             if key:
                 self._store.inbox_mark(key, "processing")
             try:
                 self.process(data)
                 if key:
-                    self._store.inbox_mark(key, "done")
+                    # 交接给 tail 的任务还没结束：标 handed_off，重启时不重复提交，
+                    # 结果由 tail 或服务端兜底推送送达
+                    handed = bool(getattr(self._local, "handed_off", False))
+                    self._store.inbox_mark(key, "handed_off" if handed else "done")
             except Exception as exc:  # noqa: BLE001 - 单个事件失败不退出
                 header = data.get("header") or {}
                 message = (data.get("event") or {}).get("message") or {}
@@ -507,6 +655,7 @@ class Gateway:
                     self._store.inbox_mark(key, "failed", f"{type(exc).__name__}: {exc}"[:300])
             finally:
                 self._local.inbox_key = ""
+                self._local.handed_off = False
                 source.task_done()
 
     # ------------------------------------------------------------ 收件箱恢复
@@ -690,7 +839,17 @@ class Gateway:
             if self._settings.streaming
             else None
         )
-        started = time.monotonic()
+        ctx = _TurnCtx(
+            chat_key=chat_key,
+            chat_id=chat_id,
+            reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
+            message_id=message_id,
+            reaction_id=reaction_id,
+            stream=stream,
+            started=time.monotonic(),
+        )
+        handed_off = False
         try:
             result = self._ask_markbot(
                 content,
@@ -702,8 +861,17 @@ class Gateway:
                 reply_in_thread=reply_in_thread,
                 on_delta=stream.feed if stream is not None else None,
             )
+            pump = result.get("handoff")
+            if pump is not None:
+                # 到点还没结束：把事件泵交给 tail，工作线程立刻回去处理下一条消息。
+                # 卡片继续流式更新，结果由 tail 定稿并投递，不再走 detach + 推送。
+                # 先起线程再标记交接：即使 tail 立刻完成，也只会由它收尾一次。
+                self._start_tail(pump, ctx)
+                handed_off = True
+                self._local.handed_off = True
+                return
         except Exception as exc:  # noqa: BLE001 - 失败要落日志并告知用户，不能静默
-            elapsed = time.monotonic() - started
+            elapsed = time.monotonic() - ctx.started
             log(
                 f"处理失败 chat={chat_id} 耗时={elapsed:.1f}s "
                 f"错误={type(exc).__name__}: {exc}\n{traceback.format_exc()}"
@@ -718,17 +886,28 @@ class Gateway:
                 )
             return
         finally:
-            # “本轮不再确认”只在本次问答内有效，回合结束就失效
-            self._clear_auto_approve(chat_id)
-            if reaction_id:
-                self._client.remove_reaction(message_id, reaction_id)
-            if self._settings.done_emoji:
-                self._client.add_reaction(message_id, self._settings.done_emoji)
+            # 交接给 tail 时由 tail 在任务真正结束时收尾，工作线程不提前摘表情
+            if not handed_off:
+                self._finish_turn(ctx)
+        self._deliver_turn(result, ctx)
 
-        elapsed = time.monotonic() - started
+    def _finish_turn(self, ctx: _TurnCtx) -> None:
+        """回合收尾：清“本轮不再确认”、换表情。交接给 tail 时由 tail 在结束时调用。"""
+        self._clear_auto_approve(ctx.chat_id)
+        if ctx.reaction_id:
+            self._client.remove_reaction(ctx.message_id, ctx.reaction_id)
+        if self._settings.done_emoji:
+            self._client.add_reaction(ctx.message_id, self._settings.done_emoji)
+
+    def _deliver_turn(self, result: dict[str, Any], ctx: _TurnCtx) -> None:
+        """把任务结果送回聊天：会话映射、错误拼接、媒体提取、卡片定稿。
+
+        工作线程和 tail 线程共用这一份实现，保证两条路径的投递行为完全一致。
+        """
+        elapsed = time.monotonic() - ctx.started
         if result.get("session_id"):
-            self._store.set_session(chat_key, str(result["session_id"]))
-            log(f"更新会话映射 {chat_key} -> {result['session_id']}")
+            self._store.set_session(ctx.chat_key, str(result["session_id"]))
+            log(f"更新会话映射 {ctx.chat_key} -> {result['session_id']}")
         answer = str(result.get("text") or "").strip()
         error = result.get("error")
         if not answer:
@@ -736,7 +915,7 @@ class Gateway:
         elif error:
             answer += f"\n\n[错误] {error}"
         log(
-            f"MarkBot 返回 chat={chat_id} 耗时={elapsed:.2f}s "
+            f"MarkBot 返回 chat={ctx.chat_id} 耗时={elapsed:.2f}s "
             f"长度={len(answer)} 错误={error or '无'} 内容={_preview(answer)}"
         )
         media = [
@@ -747,15 +926,19 @@ class Gateway:
                 media.append(path)
         # 卡片定稿前先去掉本地图片/文件 Markdown：它们已作为媒体单独发送，
         # 留在卡片里只会显示成用户看不懂的原始路径
-        card_text = strip_local_media_markdown(answer) if stream is not None else answer
-        if stream is not None and card_text != answer:
-            log(f"卡片内容已剔除本地媒体 Markdown chat={chat_id}")
-        streamed = stream is not None and stream.finish(card_text)
+        card_text = strip_local_media_markdown(answer) if ctx.stream is not None else answer
+        if ctx.stream is not None and card_text != answer:
+            log(f"卡片内容已剔除本地媒体 Markdown chat={ctx.chat_id}")
+        try:
+            streamed = ctx.stream is not None and ctx.stream.finish(card_text)
+        except Exception as exc:  # noqa: BLE001 - 卡片定稿失败不能吞掉答复
+            log(f"卡片定稿失败 chat={ctx.chat_id}: {type(exc).__name__}: {exc}")
+            streamed = False
         self._reply(
-            chat_id,
+            ctx.chat_id,
             "" if streamed else answer,
-            reply_to=reply_to,
-            reply_in_thread=reply_in_thread,
+            reply_to=ctx.reply_to,
+            reply_in_thread=ctx.reply_in_thread,
             media=media,
         )
 
@@ -1229,10 +1412,12 @@ class Gateway:
     def _run_task(
         self, payload: dict[str, Any], *, chat_key: str, on_delta: Any
     ) -> dict[str, Any]:
-        """提交异步任务并长轮询事件；等待超过预算后放手，由服务端推送结果。
+        """提交异步任务并在工作线程里内联泵事件。
 
         同一会话串行：前面还有任务在跑时立即告知并放手，不让工作线程卡在队列里；
-        ``task_wait_s`` 只从回合真正开始执行（服务端状态转 running）时算起。
+        内联预算（``task_wait_s``）只从回合真正开始执行（服务端状态转 running）时算起。
+        预算耗尽时：有流式卡片就返回 ``handoff``，由 tail 线程接着泵到结束；没有流式
+        （或服务端不支持）才 ``detach``，结果由服务端主动推送。
         """
         submitted = time.monotonic()
         status, task = self._markbot_call("POST", "/tasks", payload, timeout=30)
@@ -1258,12 +1443,7 @@ class Gateway:
             if status == 200 and record.get("state") in {
                 "completed", "failed", "cancelled", "interrupted",
             }:
-                return {
-                    "text": record.get("text") or "",
-                    "stopped_reason": record.get("stopped_reason"),
-                    "error": record.get("error"),
-                    "session_id": record.get("session_id") or session_id,
-                }
+                return _task_result(record, session_id)
             log(f"任务 {task_id} 排队中（前面 {ahead} 个），已转后台推送")
             return {
                 "text": (
@@ -1274,68 +1454,90 @@ class Gateway:
                 "error": None,
                 "session_id": session_id,
             }
-        after = 0
-        failures = 0
         soft_limit = max(30.0, float(self._settings.markbot_timeout_s))
         task_wait = float(getattr(self._settings, "task_wait_s", 0) or 0)
         if task_wait > 0:
             soft_limit = min(soft_limit, max(30.0, task_wait))
         # 排队等锁的阶段不计入 soft_limit，单独给一个宽松上限防止工作线程被永久占用
         queue_limit = max(soft_limit, float(self._settings.markbot_timeout_s))
-        run_started: float | None = None
-        while True:
-            now = time.monotonic()
-            remaining = (
-                soft_limit - (now - run_started)
-                if run_started is not None
-                else queue_limit - (now - submitted)
+        pump = _TaskPump(
+            self._markbot_call,
+            task_id=task_id,
+            session_id=session_id,
+            on_delta=on_delta,
+            submitted=submitted,
+        )
+        result = pump.run(budget_s=soft_limit, queue_budget_s=queue_limit)
+        if result is not None:
+            return result
+        if on_delta is not None:
+            # 有流式卡片可续：不切断正在输出的内容，也不让工作线程继续占着聊天队列。
+            # 事件泵交给 tail 接着跑，结果由它定稿并投递（服务端不再重复推送）。
+            log(f"任务 {task_id} 超过内联等待 {soft_limit:.0f}s，交给 tail 继续流式输出")
+            return {"text": "", "session_id": session_id, "handoff": pump}
+        return self._detach_task(task_id, session_id)
+
+    def _start_tail(self, pump: _TaskPump, ctx: _TurnCtx) -> None:
+        """把任务的事件泵交给后台线程：卡片继续流式更新，工作线程立即返回。"""
+        threading.Thread(
+            target=self._tail_task,
+            args=(pump, ctx),
+            daemon=True,
+            name=f"tail-{pump.task_id[-8:]}",
+        ).start()
+
+    def _tail_task(self, pump: _TaskPump, ctx: _TurnCtx) -> None:
+        """交接后的任务回合：一直泵到 done，并负责唯一的投递与收尾。"""
+        try:
+            result = pump.run()
+        except _TaskGone as exc:
+            # 服务端重启会把任务标为 interrupted 并主动通知原聊天；这里只把卡片
+            # 定稿（保留已输出内容），不再补一条重复的失败消息。
+            log(f"任务 {pump.task_id} 已不存在，停止 tail: {exc}")
+            self._close_stream(ctx, "")
+            self._finish_turn(ctx)
+            return
+        except Exception as exc:  # noqa: BLE001 - tail 线程不能静默死掉
+            log(
+                f"后台任务 {pump.task_id} 轮询失败: {type(exc).__name__}: {exc}\n"
+                f"{traceback.format_exc()}"
             )
-            if remaining <= 0:
-                return self._detach_task(task_id, session_id)
-            wait = min(25.0, max(1.0, remaining))
-            status, data = self._markbot_call(
-                "GET", f"/tasks/{task_id}/events?after={after}&wait={wait:.0f}", timeout=wait + 15
+            note = "⚠️ 与 MarkBot 的连接中断，结果稍后补发。"
+            if not self._close_stream(ctx, note):
+                self._reply(
+                    ctx.chat_id,
+                    note,
+                    reply_to=ctx.reply_to,
+                    reply_in_thread=ctx.reply_in_thread,
+                )
+            self._finish_turn(ctx)
+            return
+        try:
+            if result is not None:
+                self._deliver_turn(result, ctx)
+        except Exception as exc:  # noqa: BLE001 - tail 线程不能静默死掉
+            log(
+                f"后台任务 {pump.task_id} 投递失败: {type(exc).__name__}: {exc}\n"
+                f"{traceback.format_exc()}"
             )
-            if status != 200:
-                failures += 1
-                # 服务端重启或短暂不可达：退避重试，直到软超时；任务结果最终会主动推送
-                if status == 404 and failures > 3:
-                    raise RuntimeError("任务已不存在（服务可能重启过），请重试")
-                time.sleep(min(10.0, 1.0 * failures))
-                continue
-            failures = 0
-            # 兼容旧服务端（没有 queued 阶段）：任务元数据已经是 running 就按已开始计时
-            if run_started is None and (data.get("task") or {}).get("state") == "running":
-                run_started = time.monotonic()
-            for event in data.get("events") or []:
-                kind = event.get("type")
-                if kind == "status" and event.get("state") == "running" and run_started is None:
-                    # 回合真正开始执行：从这里起计算 task_wait_s，排队时间不计入
-                    run_started = time.monotonic()
-                elif kind == "delta" and on_delta is not None:
-                    text = event.get("text")
-                    if isinstance(text, str) and text:
-                        on_delta(text)
-                elif kind == "done":
-                    log(f"任务完成 {task_id} 耗时={time.monotonic() - submitted:.1f}s state={event.get('state')}")
-                    return {
-                        "text": event.get("text") or "",
-                        "stopped_reason": event.get("stopped_reason"),
-                        "error": event.get("error"),
-                        "session_id": event.get("session_id") or session_id,
-                    }
-            after = int(data.get("next") or after)
+        finally:
+            self._finish_turn(ctx)
+
+    def _close_stream(self, ctx: _TurnCtx, note: str) -> bool:
+        """tail 异常时定稿卡片：保留已输出内容，只在末尾追加说明。"""
+        if ctx.stream is None:
+            return False
+        try:
+            return ctx.stream.finish_with_note(note)
+        except Exception as exc:  # noqa: BLE001 - 定稿失败不能挡住提示消息
+            log(f"卡片定稿失败 chat={ctx.chat_id}: {type(exc).__name__}: {exc}")
+            return False
 
     def _detach_task(self, task_id: str, session_id: str) -> dict[str, Any]:
         status, record = self._markbot_call("POST", f"/tasks/{task_id}/detach", {})
         if status == 200 and record.get("state") in {"completed", "failed", "cancelled", "interrupted"}:
             # 恰好在放手前结束：直接用结果回复
-            return {
-                "text": record.get("text") or "",
-                "stopped_reason": record.get("stopped_reason"),
-                "error": record.get("error"),
-                "session_id": record.get("session_id") or session_id,
-            }
+            return _task_result(record, session_id)
         log(f"任务 {task_id} 超过等待时间，转为后台执行")
         return {
             "text": (

@@ -26,6 +26,8 @@ markbot_url = "http://127.0.0.1:8787"    # markbot serve 地址
 markbot_timeout_s = 300
 group_policy = "mention"                 # mention（群聊必须 @）| open（群聊全部响应）
 streaming = true                         # 用 CardKit 流式卡片展示模型输出
+async_tasks = true                       # 用 /tasks 异步执行（服务端不支持时回退 /chat）
+task_wait_s = 120                        # 工作线程内联等待多久；到点交给 tail 继续流式输出
 # session_db = "~/.markbot/channels/feishu/feishu.db"
 # media_dir = "~/.markbot/media/feishu"
 
