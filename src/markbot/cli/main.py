@@ -9,9 +9,12 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from pathlib import Path
 
+from markbot import __version__
+from markbot.api import style
 from markbot.api.ui import ConsoleUI, NullUI
 from markbot.cli.eval_cmd import eval_command
 from markbot.cli.gateway import gateway_command
@@ -32,9 +35,11 @@ from markbot.kernel.config import (
     save_project,
     valid_project_name,
 )
+from markbot.kernel.loop import TurnResult
 from markbot.kernel.permissions import parse_capabilities, uncovered_capabilities
 from markbot.kernel.providers import EchoProvider, ProviderError, build_provider
 from markbot.kernel.registry import discover_packages, package_manifest
+from markbot.kernel.runtime_view import SkillMeta
 from markbot.kernel.trust import TrustStore
 from markbot.memory.consolidator import Consolidator
 from markbot.memory.consolidator import list_snapshots as list_memory_snapshots
@@ -63,7 +68,7 @@ HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kerne
 用法：
   markbot init [--force]        初始化 ~/.markbot（配置文件与默认目录）
   markbot "你的请求"            一次性执行
-  markbot chat                  交互式会话（/skill:<name>、/skills、/exit）
+  markbot chat                  交互式会话（/help、/skill:<name>、/skills、/exit）
   markbot selftest              自检（含依赖方向与故障注入）
   markbot doctor [--validate] [--learned-paths]
   markbot skills                列出可用技能
@@ -190,6 +195,112 @@ def _print_summary(kernel: Kernel) -> None:
     )
     for warning in kernel.warnings:
         print(f"warning: {warning}", file=sys.stderr)
+
+
+def _print_banner(kernel: Kernel) -> None:
+    """交互会话开头的概览：一眼看清用什么模型、什么权限、有哪些能力。"""
+    if not style.enabled():
+        _print_summary(kernel)
+        return
+    cfg = kernel.config
+    summary = kernel.summary()
+    rows = [
+        ("provider", type(kernel.provider).__name__),
+        ("model", cfg.agent.model or "（未配置）"),
+    ]
+    if _PROJECT_FLAG[0]:
+        rows.append(("项目", _PROJECT_FLAG[0]))
+    rows.append(("权限", cfg.permissions.profile))
+    rows.append(
+        (
+            "能力",
+            f"{summary.get('tools', 0)} 工具 / {summary.get('skills', 0)} 技能 / "
+            f"{summary.get('commands', 0)} 命令",
+        )
+    )
+    label_width = max(style.width(label) for label, _ in rows)
+    body = [
+        f"{style.paint(label, 'gray')}{' ' * (label_width - style.width(label))}   {value}"
+        for label, value in rows
+    ]
+    # flush：banner 走 stdout、状态与告警走 stderr，重定向时也保持先后顺序。
+    for line in style.box(body, title=f"MarkBot {__version__}"):
+        print(f"  {line}", flush=True)
+    for warning in kernel.warnings:
+        print(f"  {style.paint('warning:', 'yellow', 'bold')} {warning}", file=sys.stderr)
+
+
+_CHAT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "显示本帮助"),
+    ("/new", "结束当前会话，下一条输入开启新会话"),
+    ("/session", "显示当前会话 id"),
+    ("/skills", "列出可用技能"),
+    ("/skill:<name> [补充]", "直接运行技能"),
+    ("/exit, /quit", "退出"),
+)
+
+_STOP_REASONS = {
+    "max_steps": "达到步数上限",
+    "budget": "预算用尽",
+    "cancelled": "已取消",
+    "blocked": "被事件拦截",
+    "guarded": "被守卫拦截",
+    "error": "出错",
+}
+
+
+def _print_chat_help() -> None:
+    if not style.enabled():
+        for name, desc in _CHAT_COMMANDS:
+            print(f"{name}  {desc}")
+        return
+    name_width = max(style.width(name) for name, _ in _CHAT_COMMANDS)
+    print()
+    for name, desc in _CHAT_COMMANDS:
+        padded = style.paint(style.pad(name, name_width), "cyan")
+        print(f"  {padded}   {style.paint(desc, 'gray')}")
+
+
+def _skill_lines(metas: list[SkillMeta], *, show_path: bool) -> list[str]:
+    """技能列表：名称列对齐，描述与来源分列；终端不支持着色时仍是等宽文本。"""
+    if not metas:
+        return []
+    name_width = max(style.width(meta.name) for meta in metas)
+    lines = []
+    for meta in metas:
+        name = style.paint(style.pad(meta.name, name_width), "cyan")
+        source = style.paint(f"[{meta.source}]", "gray")
+        line = f"  {name}  {meta.description}  {source}"
+        if show_path:
+            line += f" {style.paint(str(meta.path), 'gray')}"
+        lines.append(line)
+    return lines
+
+
+def _format_tokens(value: int) -> str:
+    if value < 1000:
+        return str(value)
+    if value < 1_000_000:
+        return f"{value / 1000:.1f}k"
+    return f"{value / 1_000_000:.1f}m"
+
+
+def _print_turn_footer(result: TurnResult, elapsed: float, styled: bool) -> None:
+    """回合结束后的单行摘要；纯文本模式下不输出，保持管道干净。"""
+    if not styled:
+        return
+    parts = [f"{elapsed:.1f}s"]
+    if result.tool_calls:
+        parts.append(f"{result.tool_calls} 个工具调用")
+    tokens_in = int(result.total_usage.get("tokens_in", 0) or 0)
+    tokens_out = int(result.total_usage.get("tokens_out", 0) or 0)
+    if tokens_in or tokens_out:
+        parts.append(f"{_format_tokens(tokens_in)} in / {_format_tokens(tokens_out)} out")
+    line = style.paint(" · ".join(parts), "gray")
+    if result.stopped_reason and result.stopped_reason != "completed":
+        label = _STOP_REASONS.get(result.stopped_reason, result.stopped_reason)
+        line += style.paint(f" · {label}", "yellow")
+    print(f"  {line}")
 
 
 DEFAULT_SECRETS = """\
@@ -355,7 +466,7 @@ def cmd_init(argv: list[str]) -> int:
         trust.write_text("{}\n", encoding="utf-8")
         print(f"已创建信任表: {trust}")
 
-    print(f"MarkBot2 home 已就绪: {home}")
+    print(f"MarkBot Home 已就绪: {home}")
     print(
         f"下一步：编辑 {config} 填写 provider/model/base_url，"
         f"把 api_key 写进 {secrets_file}，然后运行 markbot doctor"
@@ -365,10 +476,11 @@ def cmd_init(argv: list[str]) -> int:
 
 # -------------------------------------------------------------------- commands
 def cmd_chat(argv: list[str]) -> int:
-    kernel = _build(ui=ConsoleUI(interactive=True), enforce_secrets=True)
+    ui = ConsoleUI(interactive=True)
+    kernel = _build(ui=ui, enforce_secrets=True)
     if kernel is None:
         return 2
-    _print_summary(kernel)
+    _print_banner(kernel)
     # 交互模式每次回合不归档；空闲线程负责把中途快照写入 sessions/
     run_lock = threading.Lock()
     if kernel.config.memory.enabled and kernel.config.memory.idle_archive_minutes > 0:
@@ -378,13 +490,27 @@ def cmd_chat(argv: list[str]) -> int:
             daemon=True,
             name="memory-idle-archive",
         ).start()
-    print(
-        "输入 /exit 退出，/new 开始新会话，/session 查看会话 id，"
-        "/skills 查看技能，/skill:<name> [补充] 直接使用技能。"
-    )
+    if ui.styled:
+        hints = (
+            ("/help", "全部命令"),
+            ("/new", "新会话"),
+            ("/session", "会话 id"),
+            ("/skills", "技能"),
+            ("/exit", "退出"),
+        )
+        joined = style.paint(" · ", "gray").join(
+            f"{style.paint(name, 'bold')} {style.paint(label, 'gray')}" for name, label in hints
+        )
+        print(f"  {joined}", flush=True)
+    else:
+        print(
+            "输入 /exit 退出，/new 开始新会话，/session 查看会话 id，"
+            "/skills 查看技能，/skill:<name> [补充] 直接使用技能。"
+        )
     while True:
+        prompt = style.paint("\nYou > ", "bold", "cyan") if ui.styled else "\nYou > "
         try:
-            line = input("\nmarkbot> ").strip()
+            line = input(prompt).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -392,6 +518,9 @@ def cmd_chat(argv: list[str]) -> int:
             continue
         if line in {"/exit", "/quit"}:
             break
+        if line == "/help":
+            _print_chat_help()
+            continue
         if line == "/new":
             with run_lock:
                 asyncio.run(kernel.end_session())
@@ -401,9 +530,14 @@ def cmd_chat(argv: list[str]) -> int:
             print(f"session: {kernel.session.id if kernel.session else '(未开始)'}")
             continue
         if line == "/skills":
-            for meta in kernel.runtime.skills.all():
-                print(f"- {meta.name}: {meta.description} [{meta.source}]")
+            metas = kernel.runtime.skills.all()
+            if not metas:
+                print("（无技能）")
+            for rendered in _skill_lines(metas, show_path=False):
+                print(rendered)
             continue
+        ui.status("思考中…")
+        started = time.monotonic()
         if line.startswith("/skill:"):
             body = line[len("/skill:") :]
             name, _, extra = body.partition(" ")
@@ -412,10 +546,19 @@ def cmd_chat(argv: list[str]) -> int:
         else:
             with run_lock:
                 result = asyncio.run(kernel.run(line, archive=False, project=_PROJECT_FLAG[0]))
+        elapsed = time.monotonic() - started
         if result.error:
             print(f"error: {result.error}", file=sys.stderr)
         if result.text:
+
+            # cyan 换成 橘色
+            label = style.paint("MarkBot >", "orange", "bold") if ui.styled else "MarkBot >"
+            # 单独一行标出模型回答；正文仍从行首开始，方便整段复制。
+            print(f"\n{label}")
             print(result.text)
+        if not result.error:
+            # 关掉 [ui] show_progress 时保持安静：既不要过程提示，也不要回合摘要。
+            _print_turn_footer(result, elapsed, ui.styled and ui.show_status)
     with run_lock:
         asyncio.run(kernel.shutdown())
     return 0
@@ -627,8 +770,9 @@ def cmd_skills(argv: list[str]) -> int:
     metas = kernel.runtime.skills.all()
     if not metas:
         print("（无技能）")
-    for meta in metas:
-        print(f"- {meta.name}: {meta.description} [{meta.source}] {meta.path}")
+        return 0
+    for line in _skill_lines(metas, show_path=True):
+        print(line)
     return 0
 
 
@@ -638,9 +782,13 @@ def cmd_packages(argv: list[str]) -> int:
         return 2
     if not kernel.runtime.packages:
         print("（无分发包）")
+        return 0
     for pkg in kernel.runtime.packages:
-        state = "loaded" if pkg.get("loaded") else "skipped"
-        print(f"- {pkg['id']} v{pkg.get('version') or '?'} [{pkg['scope']}] {state}")
+        loaded = bool(pkg.get("loaded"))
+        state = style.paint("loaded", "green") if loaded else style.paint("skipped", "yellow")
+        version = style.paint(f"v{pkg.get('version') or '?'}", "gray")
+        scope = style.paint(f"[{pkg['scope']}]", "gray")
+        print(f"  {pkg['id']} {version} {scope} {state}")
     return 0
 
 
