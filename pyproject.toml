@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "markbot"
 version = "0.1.2"
-description = "MarkBot2: 1+N personal assistant agent with permissioned extensions and a self-improving learning layer"
+description = "MarkBot2: a self-hosted personal AI agent with permissioned tools, chat channels, long-term memory, and a regression-gated learning layer"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

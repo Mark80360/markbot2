@@ -58,7 +58,7 @@ from markbot.server.http import (  # noqa: F401 - 兼容旧引用（测试与外
     run_server,
 )
 
-HELP = """MarkBot —— 极薄 Kernel + 四条扩展车道
+HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kernel + 四条扩展车道）
 
 用法：
   markbot init [--force]        初始化 ~/.markbot（配置文件与默认目录）
@@ -78,6 +78,7 @@ HELP = """MarkBot —— 极薄 Kernel + 四条扩展车道
                                 查看、检索、整理与回滚长期记忆
   markbot serve [--port 8787] [--host 127.0.0.1] [--allow-remote]
   markbot gateway start|run|stop|restart|status
+                                后台托管 HTTP 入口与已配置的渠道（日志在 ~/.markbot/gateway/）；
                                 run = 前台守护模式（子进程退出自动拉起）
   markbot project add <名称> <路径> | list | remove <名称>
                                 登记项目；聊天里 /project <名称> 切换，CLI 用 --project <名称>
@@ -96,7 +97,6 @@ HELP = """MarkBot —— 极薄 Kernel + 四条扩展车道
   markbot secrets status|migrate [--dry-run]
                                 检查 / 迁移 config.toml 里的明文密钥到 secrets.toml（0600）
   --allow-plaintext-secrets     全局选项：config.toml 含明文密钥时仍允许启动（临时放行）
-                                后台托管 HTTP 入口与已配置的渠道（日志在 ~/.markbot/gateway/）
 
 配置：
   ~/.markbot/config.toml        模型、权限、包与优化器配置（markbot init 生成）
