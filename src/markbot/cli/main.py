@@ -39,7 +39,7 @@ from markbot.kernel.loop import TurnResult
 from markbot.kernel.permissions import parse_capabilities, uncovered_capabilities
 from markbot.kernel.providers import EchoProvider, ProviderError, build_provider
 from markbot.kernel.registry import discover_packages, package_manifest
-from markbot.kernel.runtime_view import SkillMeta
+from markbot.kernel.runtime_view import SkillMeta, parse_skill
 from markbot.kernel.trust import TrustStore
 from markbot.memory.consolidator import Consolidator
 from markbot.memory.consolidator import list_snapshots as list_memory_snapshots
@@ -51,6 +51,7 @@ from markbot.memory.store import MemoryStore
 from markbot.optimizer.gate import illegal_paths
 from markbot.optimizer.run import OptimizerSettings, optimize
 from markbot.optimizer.snapshots import list_snapshots, restore_snapshot
+from markbot.schema.locking import learned_write_lock
 from markbot.server.http import (  # noqa: F401 - 兼容旧引用（测试与外部脚本）
     _ChatConfirmUI,
     _hook_url,
@@ -764,6 +765,8 @@ def cmd_trust(argv: list[str]) -> int:
 
 
 def cmd_skills(argv: list[str]) -> int:
+    if argv and argv[0] == "import":
+        return cmd_skills_import(argv[1:])
     kernel = _build(ui=NullUI(), require_provider=False)
     if kernel is None:
         return 2
@@ -773,6 +776,81 @@ def cmd_skills(argv: list[str]) -> int:
         return 0
     for line in _skill_lines(metas, show_path=True):
         print(line)
+    return 0
+
+
+_SKILL_MANIFEST = "SKILL.md"
+_SKILL_IMPORT_MAX_BYTES = 20 * 1024 * 1024
+
+
+def cmd_skills_import(argv: list[str]) -> int:
+    """把工作区外的技能目录导入 ``learned/skills/``（运维通道）。
+
+    学习层文件不对工具开放，模型没法自己把备份里的技能搬进来，只能反复撞权限墙。
+    导入前用与运行时相同的 ``parse_skill`` 校验 frontmatter，坏技能当场拒绝。
+    """
+    force = "--force" in argv
+    targets = [item for item in argv if item != "--force"]
+    if len(targets) != 1:
+        print("用法: markbot skills import <技能目录|SKILL.md> [--force]", file=sys.stderr)
+        return 2
+    source = Path(targets[0]).expanduser()
+    source_dir = source.parent if source.is_file() else source
+    manifest = source_dir / _SKILL_MANIFEST
+    if not manifest.is_file():
+        print(f"error: 没有找到 {manifest}", file=sys.stderr)
+        return 2
+    meta, error = parse_skill(manifest, origin="learned", strict_dir=False)
+    if meta is None:
+        print(f"error: 技能不合规（{error}）；修好 frontmatter 再导入", file=sys.stderr)
+        return 1
+
+    cfg = _load()
+    if cfg is None:
+        return 2
+    skills_root = Path(cfg.home) / "learned" / "skills"
+    dest = skills_root / meta.name
+    if dest.exists() and not force:
+        print(f"error: {dest} 已存在；确认覆盖请加 --force", file=sys.stderr)
+        return 1
+
+    files = [path for path in source_dir.rglob("*") if path.is_file() and not path.is_symlink()]
+    total = sum(path.stat().st_size for path in files)
+    if total > _SKILL_IMPORT_MAX_BYTES:
+        print(f"error: 技能目录过大（{total} 字节，上限 {_SKILL_IMPORT_MAX_BYTES}）", file=sys.stderr)
+        return 1
+
+    skills_root.mkdir(parents=True, exist_ok=True)
+    with learned_write_lock(skills_root.parent):
+        # 先落到以技能名命名的暂存目录：parse_skill 要求 name 与目录名一致
+        staging_parent = Path(tempfile.mkdtemp(prefix=".import-", dir=skills_root))
+        staged = staging_parent / meta.name
+        backup: Path | None = None
+        try:
+            for path in files:
+                target = staged / path.relative_to(source_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+            checked, problem = parse_skill(staged / _SKILL_MANIFEST, origin="learned")
+            if checked is None:
+                print(f"error: 导入后校验失败（{problem}），已回滚", file=sys.stderr)
+                return 1
+            # 覆盖时先把旧技能挪开再换入：换入失败还能挪回来，不会两头都丢
+            if dest.exists():
+                backup = staging_parent / ".previous"
+                dest.rename(backup)
+            try:
+                staged.rename(dest)
+            except OSError:
+                if backup is not None:
+                    backup.rename(dest)
+                raise
+        except OSError as exc:
+            print(f"error: 写入学习层失败（{exc}），已回滚", file=sys.stderr)
+            return 1
+        finally:
+            shutil.rmtree(staging_parent, ignore_errors=True)
+    print(f"已导入技能 {meta.name} -> {dest}（{len(files)} 个文件）")
     return 0
 
 

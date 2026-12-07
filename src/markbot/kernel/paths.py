@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROTECTED_HINT = (
-    "学习层（技能/记忆）只能用 memory_* 工具修改；"
+    "学习层（技能/记忆）只能用 memory_* 工具修改，技能正文用 read_skill 读；"
+    "要把工作区外的技能导入学习层，请让用户执行 markbot skills import <目录>；"
     "配置、信任表、日志与会话归档不对工具开放"
 )
 

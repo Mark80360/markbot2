@@ -166,7 +166,7 @@ def propose_dom(current_tree: dict[str, str], summary: str, domain: str) -> dict
     body = (
         "---\n"
         f"name: {name}\n"
-        f"description: {domain} 领域的可复用执行清单。当任务属于 {domain} 领域时使用。\n"
+        f"description: {json.dumps(f'{domain} 领域的可复用执行清单。当任务属于 {domain} 领域时使用。', ensure_ascii=False)}\n"
         "allowed-tools: []\n"
         "---\n\n"
         f"# {name}\n\n"

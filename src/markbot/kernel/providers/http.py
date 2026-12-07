@@ -70,6 +70,27 @@ def int_items(value: Any) -> dict[str, int]:
     return {str(k): v for k, v in value.items() if isinstance(v, int) and not isinstance(v, bool)}
 
 
+_CACHE_DETAIL_KEYS = ("prompt_tokens_details", "input_tokens_details")
+
+
+def usage_items(value: Any) -> dict[str, int]:
+    """``int_items`` + 拍平嵌套的缓存命中数。
+
+    OpenAI 兼容网关把缓存命中放在 ``prompt_tokens_details.cached_tokens``；只保留顶层
+    整数项会让 ``tokens_cached`` 恒为 0，缓存效果与成本都看不见。
+    """
+    items = int_items(value)
+    if isinstance(value, dict):
+        for key in _CACHE_DETAIL_KEYS:
+            detail = value.get(key)
+            if not isinstance(detail, dict):
+                continue
+            cached = detail.get("cached_tokens")
+            if isinstance(cached, int) and not isinstance(cached, bool):
+                items.setdefault("cached_tokens", cached)
+    return items
+
+
 def _client_error(url: str, status: int, text: str, started: float | None = None) -> ProviderError:
     if started is None:
         _logger.error(
@@ -250,6 +271,7 @@ __all__ = [
     "RETRYABLE_EXC",
     "StreamAccumulator",
     "int_items",
+    "usage_items",
     "post_json",
     "sse_event",
     "stream_error",

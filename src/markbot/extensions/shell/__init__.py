@@ -27,7 +27,12 @@ class RunIn(BaseModel):
         description="要执行的 shell 命令；需要密钥时用 \"$NAME\" 引用",
         json_schema_extra={"x-markbot-role": "command"},
     )
-    timeout_s: float = Field(default=30.0, ge=1, le=600, description="超时秒数")
+    timeout_s: float = Field(
+        default=120.0,
+        ge=1,
+        le=600,
+        description="超时秒数；构建/安装/测试类命令请显式调大，或改用 process_start 后台运行",
+    )
     secrets: list[str] = Field(
         default_factory=list,
         max_length=8,
@@ -104,7 +109,8 @@ def setup(api: ExtensionAPI) -> None:
                 hint = (
                     f"命令在 {timeout_s:g}s 内没有结束，已被终止。不要原样重试："
                     "先缩小处理的数据量/输出量，确认程序没有在等待 stdin，"
-                    "或拆成更小的步骤；耗时的长任务请改成后台运行再查看结果。"
+                    "或拆成更小的步骤；构建/安装这类必然超过这个时长的命令，"
+                    f"请调大 timeout_s（上限 {MAX_COMMAND_TIMEOUT_S:g}s）或改用 process_start 后台运行。"
                 )
                 content = f"{content}\n{hint}" if content else hint
             return ToolResult(

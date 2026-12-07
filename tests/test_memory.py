@@ -11,6 +11,7 @@ from markbot.kernel.compaction import spill_tool_result
 from markbot.kernel.context import Section, compose_sections
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
+from markbot.kernel.runtime_view import SkillIndex
 from markbot.memory.consolidator import Consolidator, restore_snapshot
 from markbot.memory.journal import Journal, SessionBatch, load_cursor, save_cursor
 from markbot.memory.lifespan import annotate, inject_line, split_meta, status
@@ -418,10 +419,25 @@ def test_skill_write_and_dedup(tmp_path):
     )
     assert receipt.ok and receipt.path == "skills/deploy-flow/SKILL.md"
     text = store.skill_path("deploy-flow").read_text(encoding="utf-8")
-    assert "description: 发布流程" in text and "1. 跑测试" in text
+    assert 'description: "发布流程"' in text and "1. 跑测试" in text
 
     again = store.remember_skill("deploy-flow", "发布流程", ["跑测试", "构建", "部署"])
     assert again.ok and not again.changed
+
+
+def test_skill_description_with_yaml_specials_stays_indexable(tmp_path):
+    """描述里的 ``: ``/`` #``/引号必须转义，否则技能整篇进不了索引或被截断。"""
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    description = "拉行情并出图：先看 #1 说明，再按步骤跑"
+    receipt = store.remember_skill("quote-skill", description, ["拉数据", "画图"])
+    assert receipt.ok
+
+    index = SkillIndex()
+    index.add_root(learned / "skills", origin="learned", priority=10)
+    meta = index.get("quote-skill")
+    assert meta is not None, index.warnings
+    assert meta.description == description
 
 
 def test_consolidator_can_promote_skill(tmp_path):

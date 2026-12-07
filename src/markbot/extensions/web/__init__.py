@@ -273,7 +273,9 @@ async def check_target(url: str, config: Any) -> tuple[str | None, bool]:
 
 
 # ------------------------------------------------------------------ 工具
-def _client_kwargs(config: Any, timeout_s: float, verify: bool) -> dict[str, Any]:
+def _client_kwargs(
+    config: Any, timeout_s: float, verify: bool, *, proxy: str | None = None
+) -> dict[str, Any]:
     settings = _settings(config)
     headers = {
         "User-Agent": str(settings.get("user_agent") or DEFAULT_USER_AGENT),
@@ -287,7 +289,8 @@ def _client_kwargs(config: Any, timeout_s: float, verify: bool) -> dict[str, Any
         "verify": verify,
         "headers": headers,
     }
-    proxy = str(settings.get("proxy") or "").strip()
+    if proxy is None:
+        proxy = str(settings.get("proxy") or "").strip()
     if proxy:
         kwargs["proxy"] = proxy
     return kwargs
@@ -339,6 +342,7 @@ def setup(api: ExtensionAPI) -> None:
     # 成功响应的短期缓存：同一回合里反复抓同一页面（或子代理重复抓取）不重复请求
     cache: dict[tuple[str, bool], tuple[float, Any, str]] = {}
     ttl = float(_settings(config).get("cache_ttl_s", CACHE_TTL_S) or 0)
+    proxy = str(_settings(config).get("proxy") or "").strip()
 
     async def _fetch(url: str, args: FetchIn) -> tuple[Any, str] | ToolResult:
         """带重试与缓存的 _get：读超时、连接中断、502/503/504 重试一次。"""
@@ -349,7 +353,7 @@ def setup(api: ExtensionAPI) -> None:
         outcome: tuple[Any, str] | ToolResult | None = None
         for attempt in range(2):
             try:
-                outcome = await _get(url, args)
+                outcome = await _get_with_proxy_fallback(url, args)
             except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError):
                 if attempt == 0:
                     await asyncio.sleep(RETRY_DELAY_S)
@@ -368,7 +372,22 @@ def setup(api: ExtensionAPI) -> None:
         assert outcome is not None
         return outcome
 
-    async def _get(url: str, args: FetchIn) -> tuple[Any, str] | ToolResult:
+    async def _get_with_proxy_fallback(url: str, args: FetchIn) -> tuple[Any, str] | ToolResult:
+        """``_get`` + 代理连不上时直连重试一次。
+
+        配置了 ``[tools.web] proxy`` 就成了一条单点：代理进程一挂，所有出网工具一起
+        失败，模型只能反复重试同一个错误。这里先试直连，再由调用方决定是否报错。
+        """
+        try:
+            return await _get(url, args)
+        except (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout):
+            if not proxy:
+                raise
+            return await _get(url, args, proxy="")
+
+    async def _get(
+        url: str, args: FetchIn, *, proxy: str | None = None
+    ) -> tuple[Any, str] | ToolResult:
         """逐跳请求并检查目标地址；返回 ``(响应, 最终 URL)`` 或错误结果。"""
         current = url
         for _ in range(MAX_REDIRECTS + 1):
@@ -376,7 +395,8 @@ def setup(api: ExtensionAPI) -> None:
             if reason:
                 return ToolResult.error(reason, denied=True)
             verify = args.verify_tls or not whitelisted
-            async with httpx.AsyncClient(**_client_kwargs(config, args.timeout_s, verify)) as client:
+            kwargs = _client_kwargs(config, args.timeout_s, verify, proxy=proxy)
+            async with httpx.AsyncClient(**kwargs) as client:
                 resp = await client.get(current)
             status = int(getattr(resp, "status_code", 0) or 0)
             location = (getattr(resp, "headers", {}) or {}).get("location")
@@ -416,6 +436,11 @@ def setup(api: ExtensionAPI) -> None:
                     if "CERTIFICATE_VERIFY_FAILED" in str(exc)
                     else ""
                 )
+                if proxy and isinstance(exc, (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout)):
+                    hint += (
+                        f"；当前配置了 [tools.web] proxy = {proxy}，"
+                        "出网失败也可能是代理不可用（直连重试也未成功），先确认代理进程是否在跑"
+                    )
                 return ToolResult.error(f"请求失败: {_describe(exc)}{hint}")
         if isinstance(outcome, ToolResult):
             return outcome

@@ -722,7 +722,11 @@ class MemoryStore:
             return self._refuse("skill", "缺少可执行步骤", rel, session_id)
 
         title = _normalize(name) or slug
-        lines = ["---", f"name: {slug}", f"description: {desc}", "---", "", f"# {title}", ""]
+        # description 用 JSON 双引号字面量写进 frontmatter：YAML 1.2 是 JSON 的超集，
+        # 这样描述里的 ``: ``、`` #``、引号与换行都不会被当成结构符（否则要么整段
+        # frontmatter 解析失败，要么被 ``#`` 截断，技能从此进不了索引）。
+        desc_yaml = json.dumps(desc, ensure_ascii=False)
+        lines = ["---", f"name: {slug}", f"description: {desc_yaml}", "---", "", f"# {title}", ""]
         lines.extend(f"{index}. {step}" for index, step in enumerate(clean_steps, 1))
         text = "\n".join(lines) + "\n"
         if len(text) > WIKI_LIMIT:
@@ -743,7 +747,7 @@ class MemoryStore:
             except OSError as exc:
                 self._restore(path, old)
                 return self._refuse("skill", f"写入失败: {exc}", rel, session_id)
-            if desc not in restored or clean_steps[-1] not in restored:
+            if restored != text:
                 self._restore(path, old)
                 return self._refuse("skill", "写入后校验失败，已回滚", rel, session_id)
 

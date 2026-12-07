@@ -53,6 +53,7 @@ DEFAULT_GUARDRAILS = """- 不得绕过权限策略；越权请求应直接报告
 SKILL_NAME_MAX = 64
 SKILL_DESCRIPTION_MAX = 1024
 SKILL_ASSET_MAX_CHARS = 40_000
+SKILL_RAW_MAX_CHARS = 20_000
 
 # 与 Agent Skills 约定一致：小写、数字、单个短横线，且不以短横线收尾。
 _SKILL_NAME = re.compile(r"^(?!.*--)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -152,9 +153,17 @@ def validate_skill_metadata(data: Any, directory: str) -> str | None:
 
 
 def parse_skill(
-    path: Path, origin: str = "builtin", priority: int = 0
+    path: Path,
+    origin: str = "builtin",
+    priority: int = 0,
+    *,
+    strict_dir: bool = True,
 ) -> tuple[SkillMeta | None, str]:
-    """解析 SKILL.md，返回 ``(元数据, 错误原因)``。"""
+    """解析 SKILL.md，返回 ``(元数据, 错误原因)``。
+
+    ``strict_dir=False`` 只用于导入：校验 frontmatter 内容，但允许所在目录名与 ``name``
+    不一致（导入后会落到以 ``name`` 命名的目录，再做一次严格校验）。
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -164,7 +173,8 @@ def parse_skill(
         data = yaml.safe_load(head) if head.strip() else {}
     except yaml.YAMLError as exc:
         return None, f"frontmatter YAML 不合法: {exc}"
-    error = validate_skill_metadata(data, path.parent.name)
+    declared = str(data.get("name") or "") if isinstance(data, dict) else ""
+    error = validate_skill_metadata(data, path.parent.name if strict_dir else declared)
     if error is not None or not isinstance(data, dict):
         return None, error or "frontmatter 不是映射"
     requires = _requirements(data)
@@ -362,6 +372,44 @@ class SkillIndex:
         _, body = _split_frontmatter(text)
         # 兼容外部技能里的 {baseDir} 占位符，统一换成本技能所在目录。
         return meta, body.strip().replace("{baseDir}", str(meta.path.parent.resolve()))
+
+    def read_skipped(
+        self, name: str, *, max_chars: int = SKILL_RAW_MAX_CHARS
+    ) -> tuple[Path, str] | None:
+        """按目录名读取被跳过的技能原文（只读）。
+
+        frontmatter 不合规时技能进不了索引，而学习层文件又不对 ``read_file`` 开放；
+        不把原文交出去，模型就只能靠猜重写，往往越改越坏。
+        """
+        self._ensure_fresh()
+        target = str(name or "").strip()
+        # 技能名来自工具参数：不允许任何能跳出技能根目录的写法（含 Windows 盘符）
+        if not target or target in {".", ".."} or any(
+            char in target for char in ("/", "\\", ":")
+        ):
+            return None
+        for root in self._roots:
+            base = root.path.resolve()
+            candidates = [base / target / "SKILL.md"]
+            if base.name == target:
+                # 根目录本身就是这个技能（_skill_files 也认这种布局）
+                candidates.append(base / "SKILL.md")
+            for path in candidates:
+                try:
+                    resolved = path.resolve()
+                    resolved.relative_to(base)
+                except (OSError, ValueError):
+                    continue
+                if not resolved.is_file():
+                    continue
+                try:
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return None
+                if len(text) > max_chars:
+                    text = text[:max_chars] + "\n…（已截断）"
+                return resolved, text
+        return None
 
     def read_asset(
         self,

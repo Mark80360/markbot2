@@ -394,6 +394,9 @@ class Gateway:
         self._last_prompts: dict[str, str] = {}
         # 服务端是否支持异步任务接口；第一次 404 后回退同步 /chat
         self._tasks_supported = True
+        # task_id -> tail 线程：同一任务只允许一个事件泵（防重复交接叠出多个长轮询）
+        self._tails: dict[str, threading.Thread] = {}
+        self._tails_lock = threading.Lock()
         # 当前工作线程正在处理的收件箱条目（提交任务后记下 task_id，重启时不重复提交）
         self._local = threading.local()
         self._outbox_wake = threading.Event()
@@ -1434,7 +1437,11 @@ class Gateway:
         if chat_key and session_id:
             # 提交即建立会话映射：即使本次等待放手，后续消息也接在同一个会话上
             self._store.set_session(chat_key, session_id)
-        log(f"已提交任务 {task_id} session={session_id} 软超时={self._settings.markbot_timeout_s}s")
+        soft_limit = max(30.0, float(self._settings.markbot_timeout_s))
+        task_wait = float(getattr(self._settings, "task_wait_s", 0) or 0)
+        if task_wait > 0:
+            soft_limit = min(soft_limit, max(30.0, task_wait))
+        log(f"已提交任务 {task_id} session={session_id} 软超时={soft_limit:g}s")
         ahead = int(task.get("queued_ahead") or 0)
         if ahead > 0:
             # 同一会话串行：前面还有任务在跑。立刻告知并放手，避免工作线程卡在队列里，
@@ -1454,10 +1461,6 @@ class Gateway:
                 "error": None,
                 "session_id": session_id,
             }
-        soft_limit = max(30.0, float(self._settings.markbot_timeout_s))
-        task_wait = float(getattr(self._settings, "task_wait_s", 0) or 0)
-        if task_wait > 0:
-            soft_limit = min(soft_limit, max(30.0, task_wait))
         # 排队等锁的阶段不计入 soft_limit，单独给一个宽松上限防止工作线程被永久占用
         queue_limit = max(soft_limit, float(self._settings.markbot_timeout_s))
         pump = _TaskPump(
@@ -1479,14 +1482,39 @@ class Gateway:
 
     def _start_tail(self, pump: _TaskPump, ctx: _TurnCtx) -> None:
         """把任务的事件泵交给后台线程：卡片继续流式更新，工作线程立即返回。"""
-        threading.Thread(
-            target=self._tail_task,
-            args=(pump, ctx),
-            daemon=True,
-            name=f"tail-{pump.task_id[-8:]}",
-        ).start()
+        with self._tails_lock:
+            running = self._tails.get(pump.task_id)
+            if running is not None and running.is_alive():
+                # 同一任务只留一个 tail：重复交接会让同一个任务叠出多个长轮询，
+                # 收尾时几十个等待线程同时被唤醒（总线和线程都被白占）。
+                # 结果仍由已在跑的那个 tail 投递，这里只把当前回合收尾，避免卡片卡住。
+                duplicate = True
+                thread = None
+            else:
+                duplicate = False
+                thread = threading.Thread(
+                    target=self._tail_task,
+                    args=(pump, ctx),
+                    daemon=True,
+                    name=f"tail-{pump.task_id[-8:]}",
+                )
+                self._tails[pump.task_id] = thread
+        if duplicate:
+            log(f"任务 {pump.task_id} 已有 tail 在泵事件，跳过重复交接并收尾当前回合")
+            self._close_stream(ctx, "")
+            self._finish_turn(ctx)
+            return
+        assert thread is not None
+        thread.start()
 
     def _tail_task(self, pump: _TaskPump, ctx: _TurnCtx) -> None:
+        try:
+            self._run_tail(pump, ctx)
+        finally:
+            with self._tails_lock:
+                self._tails.pop(pump.task_id, None)
+
+    def _run_tail(self, pump: _TaskPump, ctx: _TurnCtx) -> None:
         """交接后的任务回合：一直泵到 done，并负责唯一的投递与收尾。"""
         try:
             result = pump.run()

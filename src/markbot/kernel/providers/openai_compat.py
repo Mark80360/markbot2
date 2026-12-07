@@ -13,7 +13,13 @@ from markbot.kernel.providers.base import (
     ToolCall,
     make_tool_call,
 )
-from markbot.kernel.providers.http import int_items, post_json, sse_event, stream_error, stream_sse
+from markbot.kernel.providers.http import (
+    post_json,
+    sse_event,
+    stream_error,
+    stream_sse,
+    usage_items,
+)
 
 
 class OpenAICompatProvider:
@@ -186,7 +192,7 @@ def _parse(data: dict[str, Any]) -> ModelReply:
     return ModelReply(
         text=message.get("content") or "",
         tool_calls=calls,
-        usage={k: v for k, v in usage.items() if isinstance(v, int)},
+        usage=usage_items(usage),
         raw=data,
     )
 
@@ -203,7 +209,7 @@ class _OpenAIStream:
         if event.get("error"):
             raise stream_error(event["error"])
         if event.get("usage"):
-            self.usage.update(int_items(event["usage"]))
+            self.usage.update(usage_items(event["usage"]))
         choices = event.get("choices") or []
         if not choices:
             return None

@@ -37,16 +37,20 @@ def _index(ctx):
     return skills
 
 
+def _skipped_warning(skills, name: str) -> str | None:
+    """技能被跳过时的 warning 文本（frontmatter 不合规等）；不存在返回 ``None``。"""
+    marker = f"/{name}/SKILL.md"
+    for warning in getattr(skills, "warnings", []) or []:
+        if marker in str(warning).replace("\\", "/"):
+            return str(warning)
+    return None
+
+
 def _unknown_skill(skills, name: str) -> ToolResult:
     """未知技能时给出可操作的原因：被跳过（frontmatter 不合规）还是根本不存在。"""
-    marker = f"/{name}/SKILL.md"
-    skipped = [
-        warning
-        for warning in getattr(skills, "warnings", []) or []
-        if marker in str(warning).replace("\\", "/")
-    ]
+    skipped = _skipped_warning(skills, name)
     if skipped:
-        return ToolResult.error(f"技能 {name} 存在但未进入索引：{skipped[0]}")
+        return ToolResult.error(f"技能 {name} 存在但未进入索引：{skipped}")
     names = list(skills.names())[:30]
     return ToolResult.error(
         f"未知技能: {name}。当前可用技能：{'、'.join(names) or '（无）'}"
@@ -68,6 +72,25 @@ def setup(api: ExtensionAPI) -> None:
         try:
             meta, body = skills.read_body(args.name)
         except KeyError:
+            skipped = _skipped_warning(skills, args.name)
+            reader = getattr(skills, "read_skipped", None)
+            raw = reader(args.name) if (skipped and reader is not None) else None
+            if raw is not None:
+                # 技能进不了索引时把原文交给模型（只读）：否则 read_file 被学习层
+                # 保护挡住，模型只能凭猜测重写 frontmatter，越改越坏。
+                path, text = raw
+                return ToolResult(
+                    content=(
+                        f"技能 {args.name} 未进入索引：{skipped}\n"
+                        "以下是 SKILL.md 原文（只读）。修好后用 "
+                        f'memory_remember(target="skill", name="{args.name}", '
+                        "description=..., steps=[...]) 整篇重写。\n\n"
+                        f"{text}"
+                    ),
+                    # 仍然标成失败：技能确实没进索引，事件日志与统计不能因此变绿
+                    is_error=True,
+                    details={"path": str(path), "skipped": skipped, "raw": True},
+                )
             return _unknown_skill(skills, args.name)
         return ToolResult(
             content=f"# {meta.name}\n\n{body}",

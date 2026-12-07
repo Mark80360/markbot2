@@ -208,9 +208,13 @@ def test_read_skill_explains_skipped_skill(tmp_path):
         policy=PermissionPolicy(PermissionConfig(), root=tmp_path),
     )
     result = asyncio.run(read_skill.handler(ctx, read_skill.params(name="bad")))
+    # 被跳过的技能交原文（只读），但仍标成失败：read_file 进不来，不给原文模型只能盲改
     assert result.is_error
-    assert "存在但未进入索引" in result.content
+    assert "未进入索引" in result.content
+    assert "name: other" in result.content
+    assert result.details.get("raw") is True
     missing = asyncio.run(read_skill.handler(ctx, read_skill.params(name="nope")))
+    assert missing.is_error
     assert "当前可用技能" in missing.content
 
 

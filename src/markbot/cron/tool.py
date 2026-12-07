@@ -143,6 +143,22 @@ def _add(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
 
 _SECRET_LIKE = re.compile(r"\$?\b([A-Z][A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD))\b")
 
+# 会话内的进程句柄或 pid：定时任务每次都是新会话，到点必然失效
+_STALE_HANDLE = re.compile(
+    r"\bhandle\b\s*[:=：]?\s*(p\d{1,4})|\bpid\b\s*[:=：]?\s*(\d{2,})", re.IGNORECASE
+)
+
+
+def _stale_handle_warning(message: str) -> str | None:
+    match = _STALE_HANDLE.search(message or "")
+    if match is None:
+        return None
+    found = match.group(1) or match.group(2)
+    return (
+        f"任务内容里写了会话内的进程句柄/pid（{found}）：process_* 和 pid 只在发起它的会话里有效，"
+        "定时任务每次都是全新会话，到点一定找不到；请改成写「怎么重新启动并确认」的命令"
+    )
+
 
 def preflight(ctx: ToolContext, message: str) -> list[str]:
     """定时任务没有确认对象：创建时就指出哪些操作在无人值守时会被拒绝（ADR 0011）。
@@ -150,10 +166,13 @@ def preflight(ctx: ToolContext, message: str) -> list[str]:
     只做静态推断：权限档位、命令免确认名单、任务内容里提到的密钥是否允许注入。
     实际运行中被拒绝的操作由 runner 在运行后汇总并通知。
     """
+    out: list[str] = []
+    stale = _stale_handle_warning(message)
+    if stale:
+        out.append(stale)
     policy = getattr(ctx, "policy", None)
     if policy is None:
-        return []
-    out: list[str] = []
+        return out
     profile = str(getattr(policy, "profile", "standard"))
     if profile == "strict":
         out.append("当前是 strict 档位：定时任务不能写文件、执行命令、联网或使用密钥")
