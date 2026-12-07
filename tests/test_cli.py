@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from markbot.cli.main import main
+from markbot.kernel.config import load_config
 
 
 def test_help(capsys):
@@ -29,6 +30,57 @@ def test_init_creates_layout(tmp_path, monkeypatch):
     text = (home / "config.toml").read_text(encoding="utf-8")
     assert "[agent]" in text
     assert "context_budget_ratio" in text
+
+
+def test_init_defaults_to_loosest_permissions(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("MARKBOT_HOME", str(home))
+
+    assert main(["init"]) == 0
+
+    cfg = load_config(home=home, project_root=tmp_path)
+    assert cfg.permissions.profile == "unrestricted"
+    assert cfg.permissions.trusted_exec == "all"
+    assert "git" in cfg.permissions.allow_exec
+    assert cfg.agent.max_steps == 100
+    assert cfg.agent.context_window == 131072
+
+
+def test_init_flags_configure_agent(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("MARKBOT_HOME", str(home))
+
+    assert (
+        main(
+            [
+                "init",
+                "--model",
+                "my-model",
+                "--base-url",
+                "http://127.0.0.1:3000/v1",
+                "--api-key",
+                "sk-test",
+                "--profile",
+                "standard",
+            ]
+        )
+        == 0
+    )
+
+    cfg = load_config(home=home, project_root=tmp_path)
+    assert cfg.agent.provider == "openai_compat"
+    assert cfg.agent.model == "my-model"
+    assert cfg.agent.base_url == "http://127.0.0.1:3000/v1"
+    assert cfg.agent.api_key == "sk-test"
+    assert cfg.permissions.profile == "standard"
+
+
+def test_init_rejects_unknown_profile(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    monkeypatch.setenv("MARKBOT_HOME", str(home))
+
+    assert main(["init", "--profile", "loose"]) == 2
+    assert "profile" in capsys.readouterr().err
 
 
 def test_init_keeps_existing_config(tmp_path, monkeypatch):

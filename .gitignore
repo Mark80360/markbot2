@@ -17,6 +17,7 @@ htmlcov/
 # 历史手工补丁备份：纳入 git 后不再需要
 .patch_backup/
 .workbuddy-ai/
+.DS_Store
 
 # MarkBot 运行时数据（含密钥、会话、日志、记忆与渠道数据）
 .markbot/

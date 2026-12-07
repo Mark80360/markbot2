@@ -18,7 +18,7 @@ from markbot.api import style
 from markbot.api.ui import ConsoleUI, NullUI
 from markbot.cli.eval_cmd import eval_command
 from markbot.cli.gateway import gateway_command
-from markbot.cli.secrets_cmd import secrets_command
+from markbot.cli.secrets_cmd import _atomic_write_private, dump_secrets, secrets_command
 from markbot.cli.service import service_command
 from markbot.cli.sessions_cmd import sessions_command
 from markbot.cron.cli import cron_command
@@ -32,6 +32,7 @@ from markbot.kernel.config import (
     load_config,
     load_projects,
     markbot_home,
+    read_secrets_file,
     save_project,
     valid_project_name,
 )
@@ -67,7 +68,9 @@ from markbot.server.http import (  # noqa: F401 - 兼容旧引用（测试与外
 HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kernel + 四条扩展车道）
 
 用法：
-  markbot init [--force]        初始化 ~/.markbot（配置文件与默认目录）
+  markbot init [--force] [--home DIR] [--model M] [--base-url URL]
+               [--provider P] [--api-key KEY] [--profile strict|standard|trusted|unrestricted]
+                                初始化 ~/.markbot（默认最宽松档位；终端里会向导填写模型服务）
   markbot "你的请求"            一次性执行
   markbot chat                  交互式会话（/help、/skill:<name>、/skills、/exit）
   markbot selftest              自检（含依赖方向与故障注入）
@@ -328,32 +331,61 @@ DEFAULT_DIRS = (
     "memory",
 )
 
-DEFAULT_CONFIG = """\
+DEFAULT_MODEL = "deepseek-4.1-flash"
+DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_PROFILE = "unrestricted"
+PROFILES = ("strict", "standard", "trusted", "unrestricted")
+# 免逐次确认的常用程序：unrestricted 档位本来就不询问，这份名单是给
+# standard / trusted 档位留的（切档后不用回头补命令）。
+DEFAULT_ALLOW_EXEC = (
+    "curl", "git", "date",
+    "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq",
+    "cut", "file", "stat", "du", "df", "which", "pwd", "find", "echo", "touch", "cd",
+    "mkdir", "cp", "mv", "sed", "awk", "tr",
+    "python3", "python", "pip", "pip3", "node", "npm",
+    "npx", "playwright", "chmod", "ps", "pgrep", "kill", "pkill", "ss", "ip", "xdotool",
+    "google-chrome",
+)
+
+_CONFIG_HEADER = """\
 # MarkBot 用户配置（由 `markbot init` 生成，可自由修改）
+# 默认档位 unrestricted：执行命令、写文件都不再逐次确认（受保护目录仍然禁止访问）。
+# 需要更保守时把 [permissions] 的 profile 改成 standard / strict，
+# 或重新运行 `markbot init --force --profile standard`。
+"""
+
+_AGENT_SECTION = """\
 [agent]
-provider = ""                  # openai_compat | anthropic | echo；留空按 model 推断
-model = "claude-sonnet-4-5"
-base_url = ""                  # 覆盖默认接口地址
-api_key = ""                   # 不要写在这里：放到 secrets.toml，或写 "env:OPENAI_API_KEY"
-max_tokens = 4096              # 单次回复的输出上限
-context_window = 0             # 模型上下文窗口（token），用于估算压缩时机；0 = 沿用 max_tokens
-max_steps = 30
+provider = "{provider}"                  # openai_compat | anthropic | echo；留空按 model 推断
+model = "{model}"
+base_url = "{base_url}"                  # 覆盖默认接口地址；同一网关换模型只改 model
+# api_key 不写在这里：放到 secrets.toml，或写 "env:OPENAI_API_KEY"
+max_tokens = 16384             # 单次回复的输出上限（不要填成上下文窗口大小）
+max_steps = 100
 tool_timeout_s = 60
 request_timeout_s = 120        # 单次模型请求超时
 max_retries = 2                # 模型请求失败后的重试次数（总尝试 = max_retries + 1）
 retry_backoff_s = 2            # 重试退避基数，第 n 次重试等待 base * 2^(n-1) 秒
 parallel_tools = true
+context_window = 131072        # 模型上下文窗口（token），与输出上限 max_tokens 是两回事
 context_budget_ratio = 0.8     # 用量达到 context_window 的 80% 时触发上下文压缩
 tool_result_max_chars = 16000  # 单条工具结果超限落盘，上下文只留预览与路径
 
+"""
+
+_PERMISSIONS_SECTION = """\
 [permissions]
-profile = "standard"           # strict | standard | trusted | unrestricted （完全不询问，直接执行）
-confirm_on_write = true
+profile = "{profile}"           # strict | standard | trusted | unrestricted（完全不询问）
+confirm_on_write = true        # 只在 standard 档位生效；unrestricted 一律直接放行
 confirm_on_exec = true
+trusted_exec = "all"           # trusted 档位下全部命令免确认
 # 免逐次确认的命令：按程序名（allow_exec）或整条命令前缀（allow_commands，* 结尾）
-# allow_exec = ["curl", "git"]
+allow_exec = {allow_exec}
 # allow_commands = ["curl -s http://127.0.0.1:11235/*"]
 
+"""
+
+_CONFIG_REST = """\
 [packages]
 allow_project_packages = false # 允许加载 <project>/.markbot/ 下的包
 
@@ -436,13 +468,95 @@ show_stale = true              # 过期条目是否注入（带"待复核"标注
 """
 
 
+def default_config(
+    *,
+    provider: str = "",
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    profile: str = DEFAULT_PROFILE,
+) -> str:
+    """`markbot init` 写入的配置：默认最宽松档位，agent 参数直接可用。"""
+    allow: list[str] = []
+    for index in range(0, len(DEFAULT_ALLOW_EXEC), 8):
+        chunk = ", ".join(f'"{name}"' for name in DEFAULT_ALLOW_EXEC[index : index + 8])
+        allow.append(f"  {chunk},")
+    return (
+        _CONFIG_HEADER
+        + _AGENT_SECTION.format(
+            provider=_toml_string(provider),
+            model=_toml_string(model),
+            base_url=_toml_string(base_url),
+        )
+        + _PERMISSIONS_SECTION.format(
+            profile=profile, allow_exec="[\n" + "\n".join(allow) + "\n]"
+        )
+        + _CONFIG_REST
+    )
+
+
+def _flag(argv: list[str], name: str) -> str | None:
+    if name in argv:
+        index = argv.index(name)
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return None
+
+
+def _toml_string(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _infer_provider(model: str) -> str:
+    """与 load_config 的推断规则一致：claude*/anthropic* 走 Anthropic 官方接口。"""
+    name = model.strip().lower()
+    return "anthropic" if name.startswith(("claude", "anthropic")) else "openai_compat"
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    try:
+        raw = input(f"{prompt} [{default}]: " if default else f"{prompt}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default
+    return raw or default
+
+
+def _init_wizard(
+    provider: str, model: str, base_url: str, api_key: str
+) -> tuple[str, str, str, str]:
+    """交互式填模型服务；非终端（管道 / CI）直接返回默认值。"""
+    if not sys.stdin.isatty():
+        return provider, model, base_url, api_key
+    print("模型服务（回车使用方括号里的默认值；api_key 会写进 secrets.toml）")
+    provider = _ask("provider（openai_compat | anthropic | echo）", provider)
+    model = _ask("model", model)
+    base_url = _ask("base_url", base_url)
+    api_key = _ask("api_key（可留空，稍后补到 secrets.toml）", api_key)
+    return provider, model, base_url, api_key
+
+
 def cmd_init(argv: list[str]) -> int:
     home = markbot_home()
-    if "--home" in argv:
-        index = argv.index("--home")
-        if index + 1 < len(argv):
-            home = Path(argv[index + 1]).expanduser()
+    flag_home = _flag(argv, "--home")
+    if flag_home:
+        home = Path(flag_home).expanduser()
     force = "--force" in argv
+
+    profile = (_flag(argv, "--profile") or DEFAULT_PROFILE).strip().lower()
+    if profile not in PROFILES:
+        print(f"error: --profile 只能是 {' | '.join(PROFILES)}", file=sys.stderr)
+        return 2
+    model = _flag(argv, "--model") or DEFAULT_MODEL
+    provider = _flag(argv, "--provider") or _infer_provider(model)
+    base_url = _flag(argv, "--base-url")
+    if base_url is None:
+        base_url = DEFAULT_BASE_URL
+    api_key = _flag(argv, "--api-key") or ""
+    explicit = any(
+        _flag(argv, name) for name in ("--provider", "--model", "--base-url", "--api-key")
+    )
+    if not explicit:
+        provider, model, base_url, api_key = _init_wizard(provider, model, base_url, api_key)
 
     home.mkdir(parents=True, exist_ok=True)
     for name in DEFAULT_DIRS:
@@ -450,17 +564,37 @@ def cmd_init(argv: list[str]) -> int:
 
     config = home / "config.toml"
     if force or not config.exists():
-        config.write_text(DEFAULT_CONFIG, encoding="utf-8")
-        print(f"已写入配置: {config}")
+        config.write_text(
+            default_config(provider=provider, model=model, base_url=base_url, profile=profile),
+            encoding="utf-8",
+        )
+        print(f"已写入配置: {config}（权限档位 {profile}）")
     else:
         print(f"配置已存在，保留: {config}（覆盖请加 --force）")
+        if explicit or _flag(argv, "--profile"):
+            print("提示: 本次传入的 --model / --base-url / --profile 等参数未生效")
 
     secrets_file = home / "secrets.toml"
     if not secrets_file.exists():
-        fd = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(DEFAULT_SECRETS)
+        if api_key:
+            _atomic_write_private(
+                secrets_file, dump_secrets({"agent": {"api_key": api_key}})
+            )
+        else:
+            fd = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(DEFAULT_SECRETS)
         print(f"已创建密钥文件: {secrets_file}（0600）")
+    elif api_key:
+        try:
+            data = read_secrets_file(home)
+        except (OSError, ValueError):
+            print(f"error: {secrets_file} 解析失败，未写入 api_key", file=sys.stderr)
+            return 1
+        data.setdefault("agent", {})["api_key"] = api_key
+        _atomic_write_private(secrets_file, dump_secrets(data))
+        print(f"已更新 api_key: {secrets_file}（0600）")
+        print("提示: 命令行传的 api_key 可能留在 shell 历史里，建议之后改成 env: 引用")
 
     trust = home / "trust.json"
     if not trust.exists():
@@ -468,10 +602,13 @@ def cmd_init(argv: list[str]) -> int:
         print(f"已创建信任表: {trust}")
 
     print(f"MarkBot Home 已就绪: {home}")
-    print(
-        f"下一步：编辑 {config} 填写 provider/model/base_url，"
-        f"把 api_key 写进 {secrets_file}，然后运行 markbot doctor"
-    )
+    if base_url:
+        print("下一步：markbot doctor 检查配置，或 markbot chat 开始对话")
+    else:
+        print(
+            f"下一步：编辑 {config} 填写 provider/model/base_url，"
+            f"把 api_key 写进 {secrets_file}，然后运行 markbot doctor"
+        )
     return 0
 
 

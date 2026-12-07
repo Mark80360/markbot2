@@ -95,12 +95,23 @@ provider = "echo"
 ## 快速开始
 
 ```bash
-markbot init                               # 初始化 ~/.markbot（配置 + 默认目录）
+markbot init                               # 初始化 ~/.markbot（最宽松档位 + 终端里向导填模型服务）
 markbot "把 hello.txt 的内容总结成一句话"   # 一次性执行
 markbot chat                               # 交互式多轮会话（/new、/session、/skills、/skill:<name>、/exit）
 markbot selftest                           # 自检：依赖方向、运行时视图、Agent Loop
 markbot doctor                             # 运行时诊断
 ```
+
+`markbot init` 在终端里会依次询问 provider / model / base_url / api_key（回车接受默认值），
+也可以用参数一条命令完成：
+
+```bash
+markbot init --model sensenova-6.8-flash --base-url http://127.0.0.1:3000/v1 --api-key sk-...
+markbot init --force --profile standard     # 换回更保守的权限档位
+```
+
+生成的 `config.toml` 默认是**最宽松档位**（`profile = "unrestricted"`：执行命令、写文件都不再
+逐次确认；受保护目录与能力上限这类硬性拒绝仍然生效），并预置了常用命令的 `allow_exec`。
 
 首次使用建议：
 
@@ -114,7 +125,7 @@ markbot packages               # 查看分发包与信任状态
 
 | 命令 | 作用 |
 |---|---|
-| `markbot init [--force] [--home DIR]` | 初始化 `~/.markbot`：默认 `config.toml`、信任表与目录 |
+| `markbot init [--force] [--home DIR] [--provider P] [--model M] [--base-url URL] [--api-key KEY] [--profile 档位]` | 初始化 `~/.markbot`：生成配置（默认 `unrestricted` 档位）、密钥文件、信任表与目录；终端里向导填模型服务 |
 | `markbot "<prompt>"` | 一次性执行请求 |
 | `markbot chat` | 交互式会话；同一 session 保留多轮上下文，`/new` 开新会话 |
 | `markbot selftest [--inject-failure <pkg>]` | 自检与故障注入隔离验证 |
@@ -158,6 +169,7 @@ max_concurrent_turns = 4       # serve/gateway 同时执行的回合数；同一
 context_budget_ratio = 0.8     # 用量达到 max_tokens 的 80% 时触发上下文压缩
 
 [permissions]
+# init 生成的配置默认是 unrestricted（最宽松，不再逐次确认）；示例这里给 standard。
 profile = "standard"           # strict | standard | trusted | unrestricted（完全不询问）
 confirm_on_write = true
 confirm_on_exec = true
