@@ -352,11 +352,15 @@ def load_config(
                 raise FileNotFoundError(f"找不到配置文件: {path}")
             continue
         data = _read_toml(path)
-        if path == user_path:
+        # 项目 .markbot/settings.toml 合并后同样进入 cfg.secrets / agent.api_key，只查
+        # config.toml 等于给明文密钥留了一条绕开 ADR 0009 的后门
+        if path in (user_path, project_path):
             plain = plaintext_secret_fields(data)
             if plain:
-                cfg.plaintext_secrets = list(plain)
-                cfg.plaintext_secrets_path = str(path)
+                cfg.plaintext_secrets = list(dict.fromkeys([*cfg.plaintext_secrets, *plain]))
+                cfg.plaintext_secrets_path = ", ".join(
+                    filter(None, [cfg.plaintext_secrets_path, str(path)])
+                )
                 cfg.warnings.append(
                     f"{path} 含明文密钥（{', '.join(plain)}）；"
                     "运行 `markbot secrets migrate` 迁移到 secrets.toml，并尽快轮换这些密钥"

@@ -28,6 +28,9 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +52,9 @@ _WATCH_SKIP_DIRS = {"__pycache__", ".git", "node_modules", ".venv", ".ruff_cache
 # 它们变化时不需要整份 reload（reload 会重新导入扩展、重连 MCP），否则每次写记忆都触发一次。
 _HOT_LEARNED_DIRS = {"memory", "skills"}
 _HOT_LEARNED_FILES = {"strategy/memory.md"}
+
+_LOG = logging.getLogger("markbot.serve")
+_HTTP_LOG = logging.getLogger("markbot.http")
 
 
 def _runtime_fingerprint(kernel: Kernel) -> tuple[tuple[str, int, int], ...]:
@@ -221,7 +227,7 @@ def _memory_idle_loop(kernel: Kernel, run_lock: threading.Lock, idle_minutes: in
                 report.failed,
                 report.cursor_advanced,
             )
-        except Exception:  # noqa: BLE001 - 后台线程不能因单次失败退出
+        except Exception:
             logger.exception("记忆整理异常")
 
 
@@ -241,7 +247,7 @@ def _idle_archive_loop(
             sessions = asyncio.run(kernel.archive_idle(idle_minutes))
             if sessions:
                 logger.info("空闲归档 sessions=%d", len(sessions))
-        except Exception:  # noqa: BLE001 - 后台线程不能因单次失败退出
+        except Exception:
             logger.exception("空闲归档异常")
         finally:
             run_lock.release()
@@ -284,7 +290,7 @@ def _log_retention_loop(kernel: Kernel, interval_s: float = 6 * 3600) -> None:
         time.sleep(interval_s)
         try:
             kernel.prune_logs()
-        except Exception:  # noqa: BLE001 - 后台线程不能因单次失败退出
+        except Exception:
             logging.getLogger("markbot.retention").exception("日志清理异常")
 
 
@@ -458,22 +464,477 @@ class _Alerts:
         if target:
             try:
                 self._deliver(target, text)
-            except Exception:  # noqa: BLE001 - 告警失败只记录
+            except Exception:
                 self.logger.exception("告警发送失败")
 
 
-def run_server(
-    kernel: Kernel,
-    *,
-    host: str,
-    port: int,
-    log_file: Path | str,
-    auth_token: str,
-) -> int:
-    """启动 HTTP 入口并阻塞到退出；返回进程退出码。"""
-    logger = logging.getLogger("markbot.serve")
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@dataclass
+class _ServerDeps:
+    """装配结果：HTTP 入口与后台组件共用，Handler 通过 ``self.server.deps`` 取用。"""
 
+    kernel: Kernel
+    run_lock: Any
+    auth_token: str
+    tasks: TaskManager
+    commands: SessionCommands
+    alerts: _Alerts
+    supervisor: Supervisor
+    cron: CronService | None
+
+
+class _Segment:
+    """路由模式里的「任意一段」占位符。"""
+
+    __slots__ = ()
+
+
+_SEG = _Segment()
+
+
+@dataclass(frozen=True)
+class _Route:
+    pattern: tuple[Any, ...]
+    handler: Callable[[Any, list[str], dict[str, str]], None]
+    auth: bool = True
+
+
+def _match(pattern: tuple[Any, ...], parts: list[str]) -> list[str] | None:
+    """匹配成功返回按顺序抓到的动态段，否则 ``None``。"""
+    if len(pattern) != len(parts):
+        return None
+    captured: list[str] = []
+    for want, got in zip(pattern, parts, strict=True):
+        if isinstance(want, _Segment):
+            captured.append(got)
+        elif want != got:
+            return None
+    return captured
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """请求处理；依赖从 ``self.server.deps`` 取，不靠闭包捕获。"""
+
+    @property
+    def deps(self) -> _ServerDeps:
+        return self.server.deps  # type: ignore[attr-defined]
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _route(self) -> tuple[list[str], dict[str, str]]:
+        parsed = urllib.parse.urlsplit(self.path)
+        parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        query = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        return parts, query
+
+    def _authorized(self) -> bool:
+        return local_auth.verify(self.headers.get(local_auth.HEADER), self.deps.auth_token)
+
+    def _read_json(self) -> Any:
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return None
+
+    def do_GET(self) -> None:
+        parts, query = self._route()
+        self._dispatch(_GET_ROUTES, parts, query)
+
+    def do_POST(self) -> None:
+        parts, query = self._route()
+        self._dispatch(_POST_ROUTES, parts, query)
+
+    def _dispatch(
+        self, routes: tuple[_Route, ...], parts: list[str], query: dict[str, str]
+    ) -> None:
+        route: _Route | None = None
+        ids: list[str] = []
+        for candidate in routes:
+            captured = _match(candidate.pattern, parts)
+            if captured is not None:
+                route, ids = candidate, captured
+                break
+        # 没匹配到的路径也要先过鉴权：不让未鉴权方探测出哪些端点存在
+        if (route is None or route.auth) and not self._authorized():
+            if self.command == "POST":
+                _LOG.warning("拒绝未鉴权请求 path=%s peer=%s", self.path, self.client_address[0])
+            self._json(401, {"error": "unauthorized"})
+            return
+        if route is None:
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            route.handler(self, ids, query)
+        except Exception:
+            _HTTP_LOG.exception("处理请求失败 path=%s", self.path)
+            try:
+                self._json(500, {"error": "internal error"})
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------ GET
+    def _get_health(self, ids: list[str], query: dict[str, str]) -> None:
+        self._json(200, self._health())
+
+    def _get_metrics(self, ids: list[str], query: dict[str, str]) -> None:
+        deps = self.deps
+        stats = deps.run_lock.stats()
+        components = deps.supervisor.status()
+        extra = {
+            "markbot_turns_active": float(stats.get("active", 0)),
+            "markbot_tasks_active": float(deps.tasks.active_count()),
+            "markbot_components_down": float(
+                sum(1 for item in components.values() if not item["alive"])
+            ),
+            "markbot_cron_running": float(
+                len(deps.cron.running_jobs()) if deps.cron is not None else 0
+            ),
+        }
+        body = deps.kernel.logs.metrics.prometheus(extra).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_projects(self, ids: list[str], query: dict[str, str]) -> None:
+        self._json(200, {"projects": self.deps.kernel.projects()})
+
+    def _get_tasks(self, ids: list[str], query: dict[str, str]) -> None:
+        items = self.deps.tasks.list(
+            session_id=query.get("session_id") or None,
+            active=query.get("active") in {"1", "true", "yes"},
+            limit=_int(query.get("limit"), 20),
+        )
+        self._json(200, {"tasks": [item.as_dict() for item in items]})
+
+    def _get_task(self, ids: list[str], query: dict[str, str]) -> None:
+        record = self.deps.tasks.get(ids[0])
+        if record is None:
+            self._json(404, {"error": "task not found"})
+        else:
+            self._json(200, record.as_dict())
+
+    def _get_task_events(self, ids: list[str], query: dict[str, str]) -> None:
+        payload = self.deps.tasks.events(
+            ids[0], after=_int(query.get("after"), 0), wait_s=_float(query.get("wait"), 0.0)
+        )
+        if payload is None:
+            self._json(404, {"error": "task not found"})
+        else:
+            self._json(200, payload)
+
+    def _get_session_status(self, ids: list[str], query: dict[str, str]) -> None:
+        info = self.deps.kernel.turn_status(ids[0])
+        info["tasks"] = [
+            item.as_dict() for item in self.deps.tasks.list(session_id=ids[0], limit=5)
+        ]
+        self._json(200, info)
+
+    def _health(self) -> dict[str, Any]:
+        deps = self.deps
+        jobs = 0
+        if deps.cron is not None:
+            try:
+                jobs = len(deps.cron.list_jobs())
+            except Exception:  # noqa: BLE001 - 健康检查不能因坏文件失败
+                jobs = -1
+        return {
+            "status": deps.supervisor.overall(),
+            "tools": len(deps.kernel.runtime.tools),
+            "skills": len(deps.kernel.runtime.skills),
+            "cron": {
+                "enabled": deps.cron is not None,
+                "jobs": jobs,
+                "running": deps.cron.running_jobs() if deps.cron is not None else [],
+            },
+            "turns": deps.run_lock.stats(),
+            "tasks": {"active": deps.tasks.active_count()},
+            "components": deps.supervisor.status(),
+            "models": deps.kernel.provider.status() if hasattr(deps.kernel.provider, "status") else [],
+            "tokens_today": deps.kernel.logs.metrics.tokens_today(),
+        }
+
+    # ------------------------------------------------------------ POST
+    def _post_confirm(self, ids: list[str], query: dict[str, str]) -> None:
+        data = self._read_json()
+        if not isinstance(data, dict):
+            self._json(400, {"error": "invalid json"})
+            return
+        token = str(data.get("token") or "")
+        ok = _resolve_confirm(token, bool(data.get("approved")))
+        _LOG.info("/confirm token=%s approved=%s ok=%s", token[:8], data.get("approved"), ok)
+        self._json(200 if ok else 404, {"ok": ok})
+
+    def _post_command(self, ids: list[str], query: dict[str, str]) -> None:
+        """统一命令入口：``{"text": "/btw ..."}`` 或 ``{"command": "btw", "args": "..."}``。"""
+        service = self.deps.commands
+        data = self._read_json()
+        if not isinstance(data, dict):
+            self._json(400, {"error": "invalid json"})
+            return
+        session_id = str(data.get("session_id") or "").strip() or None
+        line = str(data.get("text") or "").strip()
+        if line:
+            result = service.execute_line(line, session_id=session_id)
+        else:
+            result = service.execute(
+                str(data.get("command") or ""), str(data.get("args") or ""),
+                session_id=session_id,
+            )
+        if result is None:
+            self._json(404, {"error": "unknown command"})
+            return
+        _LOG.info(
+            "命令 %s session=%s ok=%s status=%s",
+            line or data.get("command"),
+            session_id or "-",
+            result.ok,
+            result.status,
+        )
+        payload: dict[str, Any] = {"ok": result.ok, "text": result.text}
+        if result.data:
+            payload["data"] = result.data
+        self._json(result.status, payload)
+
+    def _post_chat(self, ids: list[str], query: dict[str, str]) -> None:
+        request = self._parse()
+        if request is None:
+            return
+        _LOG.info(
+            "/chat 请求 session=%s prompt_chars=%d grants=%s stream=%s",
+            request["session_id"] or "-",
+            len(request["prompt"]),
+            ",".join(request["grants"]) or "-",
+            request["stream"],
+        )
+        if request["stream"]:
+            self._stream_chat(request)
+            return
+        result = self._run_chat(request)
+        _LOG.info(
+            "/chat 完成 session=%s reason=%s error=%s",
+            result.session_id,
+            result.stopped_reason,
+            result.error,
+        )
+        self._json(
+            200,
+            {
+                "text": result.text,
+                "stopped_reason": result.stopped_reason,
+                "error": result.error,
+                "session_id": result.session_id,
+            },
+        )
+
+    def _post_task(self, ids: list[str], query: dict[str, str]) -> None:
+        request = self._parse()
+        if request is None:
+            return
+        session_id = request["session_id"] or new_session_id()
+        notify_url, _ = _hook_url(request["notify_hook"])
+        notify = (
+            {"url": notify_url, "chat_id": str(request["notify_hook"].get("chat_id") or "")}
+            if notify_url and request["notify_hook"].get("chat_id")
+            else {}
+        )
+        if notify:
+            notify.update(_notify_target(request["notify_hook"]))
+        record = self.deps.tasks.submit(
+            prompt=request["prompt"],
+            session_id=session_id,
+            notify=notify,
+            args={
+                "grants": request["grants"],
+                "confirm_hook": request["confirm_hook"],
+                "notify_hook": request["notify_hook"],
+                "project": request["project"],
+                "channel": request["channel"],
+            },
+        )
+        _LOG.info(
+            "/tasks 提交 task=%s session=%s prompt_chars=%d",
+            record.task_id, session_id, len(request["prompt"]),
+        )
+        self._json(202, record.as_dict())
+
+    def _post_task_cancel(self, ids: list[str], query: dict[str, str]) -> None:
+        self._task_action(self.deps.tasks.cancel, ids[0])
+
+    def _post_task_detach(self, ids: list[str], query: dict[str, str]) -> None:
+        self._task_action(self.deps.tasks.detach, ids[0])
+
+    def _task_action(self, action: Callable[[str], Any], task_id: str) -> None:
+        record = action(task_id)
+        if record is None:
+            self._json(404, {"error": "task not found"})
+        else:
+            self._json(200, record.as_dict())
+
+    def _post_session_cancel(self, ids: list[str], query: dict[str, str]) -> None:
+        cancelled = self.deps.tasks.cancel_session(ids[0])
+        direct = self.deps.kernel.cancel(ids[0])
+        self._json(200, {"cancelled": bool(cancelled or direct), "tasks": cancelled})
+
+    # ------------------------------------------------------------ 聊天
+    def _parse(self) -> dict[str, Any] | None:
+        request, error = parse_chat_request(self._read_json())
+        if error:
+            if error.startswith("callback url"):
+                _LOG.warning("拒绝回调地址: %s", error)
+            self._json(400, {"error": error})
+            return None
+        assert request is not None
+        if request["dropped"]:
+            _LOG.warning("丢弃不合法的运行时授权: %s", ",".join(request["dropped"])[:200])
+        self.deps.alerts.remember(request["notify_hook"])
+        return request
+
+    def _run_chat(self, request: dict[str, Any], on_delta=None):
+        deps = self.deps
+        return execute_chat(
+            deps.kernel,
+            deps.run_lock,
+            deps.auth_token,
+            request["prompt"],
+            request["session_id"],
+            request["grants"],
+            request["confirm_hook"],
+            request["notify_hook"],
+            on_delta=on_delta,
+            project=request["project"],
+            channel=request["channel"],
+        )
+
+    def _stream_chat(self, request: dict[str, Any]) -> None:
+        """NDJSON 流式返回：每行一个事件，最后一行是 done/error。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        disconnected = False
+
+        def emit(payload: dict[str, Any]) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            try:
+                self.wfile.write(
+                    (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                )
+                self.wfile.flush()
+            except OSError:
+                disconnected = True
+
+        def on_delta(text: str) -> None:
+            emit({"type": "delta", "text": text})
+
+        try:
+            result = self._run_chat(request, on_delta=on_delta)
+        except Exception as exc:
+            _LOG.exception("/chat 流式处理失败")
+            emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+            return
+        _LOG.info(
+            "/chat 流式完成 session=%s reason=%s error=%s",
+            result.session_id,
+            result.stopped_reason,
+            result.error,
+        )
+        emit(
+            {
+                "type": "done",
+                "text": result.text,
+                "stopped_reason": result.stopped_reason,
+                "error": result.error,
+                "session_id": result.session_id,
+            }
+        )
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        _HTTP_LOG.info(fmt % args)
+
+
+# /health 与 /metrics 只有计数与耗时、不含对话内容：不需要令牌，便于 Prometheus 抓取。
+# 其余端点一律要求本机令牌（ADR 0004、0010）。
+_GET_ROUTES = (
+    _Route(("health",), _Handler._get_health, auth=False),
+    _Route(("metrics",), _Handler._get_metrics, auth=False),
+    _Route(("projects",), _Handler._get_projects),
+    _Route(("tasks",), _Handler._get_tasks),
+    _Route(("tasks", _SEG), _Handler._get_task),
+    _Route(("tasks", _SEG, "events"), _Handler._get_task_events),
+    _Route(("sessions", _SEG, "status"), _Handler._get_session_status),
+)
+_POST_ROUTES = (
+    _Route(("confirm",), _Handler._post_confirm),
+    _Route(("chat",), _Handler._post_chat),
+    _Route(("commands",), _Handler._post_command),
+    _Route(("tasks",), _Handler._post_task),
+    _Route(("tasks", _SEG, "cancel"), _Handler._post_task_cancel),
+    _Route(("tasks", _SEG, "detach"), _Handler._post_task_detach),
+    _Route(("sessions", _SEG, "cancel"), _Handler._post_session_cancel),
+)
+
+
+def _start_cron(kernel: Kernel, run_lock: Any, supervisor: Supervisor) -> CronService | None:
+    """按配置装配并启动定时任务调度器；未启用时返回 ``None``。"""
+    if not kernel.config.cron.enabled:
+        _LOG.info("定时任务调度器已关闭（[cron] enabled = false）")
+        return None
+    cron_cfg = kernel.config.cron
+    cron = CronService(
+        kernel.home / "cron" / "jobs.json",
+        on_job=build_job_runner(kernel, run_lock=run_lock),
+        default_delivery=cron_cfg.default_delivery,
+        default_timezone=cron_cfg.timezone or None,
+        max_concurrent=cron_cfg.max_concurrent,
+        job_timeout_s=cron_cfg.job_timeout_s,
+        max_retries=cron_cfg.max_retries,
+        retry_backoff_s=cron_cfg.retry_backoff_s,
+        misfire_policy=cron_cfg.misfire_policy,
+        misfire_grace_s=cron_cfg.misfire_grace_s,
+        alert_after_failures=cron_cfg.alert_after_failures,
+        on_failure=build_failure_notifier(kernel),
+    )
+    set_service(cron)
+    cron.start_in_thread()
+    supervisor.watch("cron-scheduler", cron.is_running, cron.start_in_thread)
+    _LOG.info("定时任务调度器已启动 store=%s", cron.store_path)
+    return cron
+
+
+def _spawn_idle_loops(kernel: Kernel, run_lock: Any, supervisor: Supervisor) -> None:
+    """记忆整理与空闲归档两个后台循环；按 ``[memory]`` 配置决定是否启动。"""
+    memory = kernel.config.memory
+    if memory.enabled and memory.auto_consolidate and memory.idle_minutes > 0:
+        supervisor.spawn("memory-idle", _memory_idle_loop, kernel, run_lock, memory.idle_minutes)
+        _LOG.info("记忆整理已启用 interval_minutes=%d", memory.idle_minutes)
+    else:
+        _LOG.info("记忆整理未启用（[memory] enabled/auto_consolidate/idle_minutes）")
+    if memory.enabled and memory.idle_archive_minutes > 0:
+        supervisor.spawn(
+            "memory-idle-archive",
+            _idle_archive_loop,
+            kernel,
+            run_lock,
+            memory.idle_archive_minutes,
+        )
+        _LOG.info("空闲归档已启用 idle_minutes=%d", memory.idle_archive_minutes)
+    else:
+        _LOG.info("空闲归档未启用（[memory] enabled/idle_archive_minutes）")
+
+
+def _assemble(kernel: Kernel, auth_token: str) -> _ServerDeps:
+    """装配并发闸门、任务/命令层、告警与全部后台组件。"""
     # 同一会话串行、不同会话并发；运行时重载/记忆整理/空闲归档以独占方式执行
     run_lock = RunGate(kernel.config.agent.max_concurrent_turns)
 
@@ -511,408 +972,33 @@ def run_server(
         )
     supervisor.spawn("log-retention", _log_retention_loop, kernel)
     supervisor.spawn("runtime-watch", _watch_runtime, kernel, run_lock)
-
-    cron: CronService | None = None
-    if kernel.config.cron.enabled:
-        cron_cfg = kernel.config.cron
-        cron = CronService(
-            kernel.home / "cron" / "jobs.json",
-            on_job=build_job_runner(kernel, run_lock=run_lock),
-            default_delivery=cron_cfg.default_delivery,
-            default_timezone=cron_cfg.timezone or None,
-            max_concurrent=cron_cfg.max_concurrent,
-            job_timeout_s=cron_cfg.job_timeout_s,
-            max_retries=cron_cfg.max_retries,
-            retry_backoff_s=cron_cfg.retry_backoff_s,
-            misfire_policy=cron_cfg.misfire_policy,
-            misfire_grace_s=cron_cfg.misfire_grace_s,
-            alert_after_failures=cron_cfg.alert_after_failures,
-            on_failure=build_failure_notifier(kernel),
-        )
-        set_service(cron)
-        cron.start_in_thread()
-        supervisor.watch(
-            "cron-scheduler",
-            lambda: cron is not None and cron.is_running(),
-            lambda: cron.start_in_thread() if cron is not None else None,
-        )
-        logger.info("定时任务调度器已启动 store=%s", cron.store_path)
-    else:
-        logger.info("定时任务调度器已关闭（[cron] enabled = false）")
-
-    if (
-        kernel.config.memory.enabled
-        and kernel.config.memory.auto_consolidate
-        and kernel.config.memory.idle_minutes > 0
-    ):
-        supervisor.spawn(
-            "memory-idle", _memory_idle_loop, kernel, run_lock, kernel.config.memory.idle_minutes
-        )
-        logger.info(
-            "记忆整理已启用 interval_minutes=%d", kernel.config.memory.idle_minutes
-        )
-    else:
-        logger.info("记忆整理未启用（[memory] enabled/auto_consolidate/idle_minutes）")
-
-    if kernel.config.memory.enabled and kernel.config.memory.idle_archive_minutes > 0:
-        supervisor.spawn(
-            "memory-idle-archive",
-            _idle_archive_loop,
-            kernel,
-            run_lock,
-            kernel.config.memory.idle_archive_minutes,
-        )
-        logger.info(
-            "空闲归档已启用 idle_minutes=%d",
-            kernel.config.memory.idle_archive_minutes,
-        )
-    else:
-        logger.info("空闲归档未启用（[memory] enabled/idle_archive_minutes）")
+    cron = _start_cron(kernel, run_lock, supervisor)
+    _spawn_idle_loops(kernel, run_lock, supervisor)
     supervisor.start_monitor()
+    return _ServerDeps(
+        kernel=kernel,
+        run_lock=run_lock,
+        auth_token=auth_token,
+        tasks=tasks,
+        commands=commands,
+        alerts=alerts,
+        supervisor=supervisor,
+        cron=cron,
+    )
 
-    class Handler(BaseHTTPRequestHandler):
-        def _json(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
-        def _route(self) -> tuple[list[str], dict[str, str]]:
-            parsed = urllib.parse.urlsplit(self.path)
-            parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
-            query = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items()}
-            return parts, query
-
-        def _health(self) -> dict[str, Any]:
-            jobs = 0
-            if cron is not None:
-                try:
-                    jobs = len(cron.list_jobs())
-                except Exception:  # noqa: BLE001 - 健康检查不能因坏文件失败
-                    jobs = -1
-            return {
-                "status": supervisor.overall(),
-                "tools": len(kernel.runtime.tools),
-                "skills": len(kernel.runtime.skills),
-                "cron": {
-                    "enabled": cron is not None,
-                    "jobs": jobs,
-                    "running": cron.running_jobs() if cron is not None else [],
-                },
-                "turns": run_lock.stats(),
-                "tasks": {"active": tasks.active_count()},
-                "components": supervisor.status(),
-                "models": kernel.provider.status() if hasattr(kernel.provider, "status") else [],
-                "tokens_today": kernel.logs.metrics.tokens_today(),
-            }
-
-        def do_GET(self) -> None:  # noqa: N802
-            parts, query = self._route()
-            if parts == ["health"]:
-                self._json(200, self._health())
-                return
-            if parts == ["metrics"]:
-                # 只有计数与耗时，不含对话内容：与 /health 一样不需要令牌，便于 Prometheus 抓取
-                self._metrics()
-                return
-            # 任务与会话信息含对话内容：与 POST 一样需要本机令牌
-            if not self._authorized():
-                self._json(401, {"error": "unauthorized"})
-                return
-            try:
-                self._get(parts, query)
-            except Exception:  # noqa: BLE001
-                logging.getLogger("markbot.http").exception("处理请求失败 path=%s", self.path)
-                try:
-                    self._json(500, {"error": "internal error"})
-                except OSError:
-                    pass
-
-        def _metrics(self) -> None:
-            stats = run_lock.stats()
-            components = supervisor.status()
-            extra = {
-                "markbot_turns_active": float(stats.get("active", 0)),
-                "markbot_tasks_active": float(tasks.active_count()),
-                "markbot_components_down": float(
-                    sum(1 for item in components.values() if not item["alive"])
-                ),
-                "markbot_cron_running": float(len(cron.running_jobs()) if cron is not None else 0),
-            }
-            body = kernel.logs.metrics.prometheus(extra).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _get(self, parts: list[str], query: dict[str, str]) -> None:
-            if parts == ["projects"]:
-                self._json(200, {"projects": kernel.projects()})
-            elif parts == ["tasks"]:
-                items = tasks.list(
-                    session_id=query.get("session_id") or None,
-                    active=query.get("active") in {"1", "true", "yes"},
-                    limit=_int(query.get("limit"), 20),
-                )
-                self._json(200, {"tasks": [item.as_dict() for item in items]})
-            elif len(parts) == 2 and parts[0] == "tasks":
-                record = tasks.get(parts[1])
-                if record is None:
-                    self._json(404, {"error": "task not found"})
-                else:
-                    self._json(200, record.as_dict())
-            elif len(parts) == 3 and parts[0] == "tasks" and parts[2] == "events":
-                payload = tasks.events(
-                    parts[1],
-                    after=_int(query.get("after"), 0),
-                    wait_s=_float(query.get("wait"), 0.0),
-                )
-                if payload is None:
-                    self._json(404, {"error": "task not found"})
-                else:
-                    self._json(200, payload)
-            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "status":
-                info = kernel.turn_status(parts[1])
-                info["tasks"] = [
-                    item.as_dict() for item in tasks.list(session_id=parts[1], limit=5)
-                ]
-                self._json(200, info)
-            else:
-                self._json(404, {"error": "not found"})
-
-        def _authorized(self) -> bool:
-            return local_auth.verify(self.headers.get(local_auth.HEADER), auth_token)
-
-        def do_POST(self) -> None:  # noqa: N802
-            if not self._authorized():
-                logger.warning("拒绝未鉴权请求 path=%s peer=%s", self.path, self.client_address[0])
-                self._json(401, {"error": "unauthorized"})
-                return
-            parts, _ = self._route()
-            try:
-                if parts == ["confirm"]:
-                    self._confirm()
-                elif parts == ["chat"]:
-                    self._chat()
-                elif parts == ["commands"]:
-                    self._command(commands)
-                elif parts == ["tasks"]:
-                    self._submit_task()
-                elif len(parts) == 3 and parts[0] == "tasks" and parts[2] in {"cancel", "detach"}:
-                    action = tasks.cancel if parts[2] == "cancel" else tasks.detach
-                    record = action(parts[1])
-                    if record is None:
-                        self._json(404, {"error": "task not found"})
-                    else:
-                        self._json(200, record.as_dict())
-                elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "cancel":
-                    cancelled = tasks.cancel_session(parts[1])
-                    direct = kernel.cancel(parts[1])
-                    self._json(
-                        200,
-                        {"cancelled": bool(cancelled or direct), "tasks": cancelled},
-                    )
-                else:
-                    self._json(404, {"error": "not found"})
-            except Exception:  # noqa: BLE001 - 兜底，避免请求线程静默退出
-                logging.getLogger("markbot.http").exception("处理请求失败 path=%s", self.path)
-                try:
-                    self._json(500, {"error": "internal error"})
-                except OSError:
-                    pass
-
-        def _read_json(self) -> Any:
-            length = int(self.headers.get("Content-Length") or 0)
-            try:
-                return json.loads(self.rfile.read(length) or b"{}")
-            except ValueError:
-                return None
-
-        def _confirm(self) -> None:
-            data = self._read_json()
-            if not isinstance(data, dict):
-                self._json(400, {"error": "invalid json"})
-                return
-            token = str(data.get("token") or "")
-            ok = _resolve_confirm(token, bool(data.get("approved")))
-            logger.info("/confirm token=%s approved=%s ok=%s", token[:8], data.get("approved"), ok)
-            self._json(200 if ok else 404, {"ok": ok})
-
-        def _command(self, service: SessionCommands) -> None:
-            """统一命令入口：``{"text": "/btw ..."}`` 或 ``{"command": "btw", "args": "..."}``。"""
-            data = self._read_json()
-            if not isinstance(data, dict):
-                self._json(400, {"error": "invalid json"})
-                return
-            session_id = str(data.get("session_id") or "").strip() or None
-            line = str(data.get("text") or "").strip()
-            if line:
-                result = service.execute_line(line, session_id=session_id)
-            else:
-                result = service.execute(
-                    str(data.get("command") or ""), str(data.get("args") or ""),
-                    session_id=session_id,
-                )
-            if result is None:
-                self._json(404, {"error": "unknown command"})
-                return
-            logger.info(
-                "命令 %s session=%s ok=%s status=%s",
-                line or data.get("command"),
-                session_id or "-",
-                result.ok,
-                result.status,
-            )
-            payload: dict[str, Any] = {"ok": result.ok, "text": result.text}
-            if result.data:
-                payload["data"] = result.data
-            self._json(result.status, payload)
-
-        def _parse(self) -> dict[str, Any] | None:
-            request, error = parse_chat_request(self._read_json())
-            if error:
-                if error.startswith("callback url"):
-                    logger.warning("拒绝回调地址: %s", error)
-                self._json(400, {"error": error})
-                return None
-            assert request is not None
-            if request["dropped"]:
-                logger.warning(
-                    "丢弃不合法的运行时授权: %s", ",".join(request["dropped"])[:200]
-                )
-            alerts.remember(request["notify_hook"])
-            return request
-
-        def _submit_task(self) -> None:
-            request = self._parse()
-            if request is None:
-                return
-            session_id = request["session_id"] or new_session_id()
-            notify_url, _ = _hook_url(request["notify_hook"])
-            notify = (
-                {"url": notify_url, "chat_id": str(request["notify_hook"].get("chat_id") or "")}
-                if notify_url and request["notify_hook"].get("chat_id")
-                else {}
-            )
-            if notify:
-                notify.update(_notify_target(request["notify_hook"]))
-            record = tasks.submit(
-                prompt=request["prompt"],
-                session_id=session_id,
-                notify=notify,
-                args={
-                    "grants": request["grants"],
-                    "confirm_hook": request["confirm_hook"],
-                    "notify_hook": request["notify_hook"],
-                    "project": request["project"],
-                    "channel": request["channel"],
-                },
-            )
-            logger.info(
-                "/tasks 提交 task=%s session=%s prompt_chars=%d",
-                record.task_id, session_id, len(request["prompt"]),
-            )
-            self._json(202, record.as_dict())
-
-        def _chat(self) -> None:
-            request = self._parse()
-            if request is None:
-                return
-            logger.info(
-                "/chat 请求 session=%s prompt_chars=%d grants=%s stream=%s",
-                request["session_id"] or "-",
-                len(request["prompt"]),
-                ",".join(request["grants"]) or "-",
-                request["stream"],
-            )
-            if request["stream"]:
-                self._stream_chat(request)
-                return
-            result = self._run_chat(request)
-            logger.info(
-                "/chat 完成 session=%s reason=%s error=%s",
-                result.session_id,
-                result.stopped_reason,
-                result.error,
-            )
-            self._json(
-                200,
-                {
-                    "text": result.text,
-                    "stopped_reason": result.stopped_reason,
-                    "error": result.error,
-                    "session_id": result.session_id,
-                },
-            )
-
-        def _run_chat(self, request: dict[str, Any], on_delta=None):
-            return execute_chat(
-                kernel,
-                run_lock,
-                auth_token,
-                request["prompt"],
-                request["session_id"],
-                request["grants"],
-                request["confirm_hook"],
-                request["notify_hook"],
-                on_delta=on_delta,
-                project=request["project"],
-                channel=request["channel"],
-            )
-
-        def _stream_chat(self, request: dict[str, Any]) -> None:
-            """NDJSON 流式返回：每行一个事件，最后一行是 done/error。"""
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            disconnected = False
-
-            def emit(payload: dict[str, Any]) -> None:
-                nonlocal disconnected
-                if disconnected:
-                    return
-                try:
-                    self.wfile.write(
-                        (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-                    )
-                    self.wfile.flush()
-                except OSError:
-                    disconnected = True
-
-            def on_delta(text: str) -> None:
-                emit({"type": "delta", "text": text})
-
-            try:
-                result = self._run_chat(request, on_delta=on_delta)
-            except Exception as exc:  # noqa: BLE001 - 已发响应头，只能写错误事件
-                logger.exception("/chat 流式处理失败")
-                emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
-                return
-            logger.info(
-                "/chat 流式完成 session=%s reason=%s error=%s",
-                result.session_id,
-                result.stopped_reason,
-                result.error,
-            )
-            emit(
-                {
-                    "type": "done",
-                    "text": result.text,
-                    "stopped_reason": result.stopped_reason,
-                    "error": result.error,
-                    "session_id": result.session_id,
-                }
-            )
-
-        def log_message(self, fmt: str, *args: Any) -> None:
-            logging.getLogger("markbot.http").info(fmt % args)
-
-    server = ThreadingHTTPServer((host, port), Handler)
+def run_server(
+    kernel: Kernel,
+    *,
+    host: str,
+    port: int,
+    log_file: Path | str,
+    auth_token: str,
+) -> int:
+    """启动 HTTP 入口并阻塞到退出；返回进程退出码。"""
+    deps = _assemble(kernel, auth_token)
+    server = ThreadingHTTPServer((host, port), _Handler)
+    server.deps = deps
     server.daemon_threads = True
     print(
         f"MarkBot2 HTTP 入口: http://{host}:{port}  "
@@ -920,9 +1006,7 @@ def run_server(
     )
     print(f"运行日志: {log_file}")
     print(f"鉴权令牌: {local_auth.token_path(markbot_home())}（请求需带 {local_auth.HEADER} 头）")
-    print(
-        f"定时任务: {'已启用 ' + str(cron.store_path) if cron is not None else '已禁用'}"
-    )
+    print(f"定时任务: {'已启用 ' + str(deps.cron.store_path) if deps.cron is not None else '已禁用'}")
 
     stopping = threading.Event()
 
@@ -930,7 +1014,7 @@ def run_server(
         if stopping.is_set():
             return
         stopping.set()
-        logger.info("收到停止信号，开始优雅停机")
+        _LOG.info("收到停止信号，开始优雅停机")
         sd_notify("STOPPING=1")
         # serve_forever 在主线程里阻塞：shutdown() 必须从别的线程调用
         threading.Thread(target=server.shutdown, daemon=True, name="http-shutdown").start()
@@ -943,25 +1027,25 @@ def run_server(
             except (OSError, ValueError):
                 pass
 
-    if tasks.recovered:
+    if deps.tasks.recovered:
         # 渠道可能和服务一起刚启动：稍等再通知被中断的任务
-        threading.Timer(10.0, tasks.notify_recovered).start()
+        threading.Timer(10.0, deps.tasks.notify_recovered).start()
     sd_notify("READY=1")
     exit_code = 0
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
-    except Exception:  # noqa: BLE001 - 记录后退出，避免无提示挂起
-        logger.exception("HTTP 服务异常退出")
+    except Exception:
+        _LOG.exception("HTTP 服务异常退出")
         exit_code = 1
     finally:
-        supervisor.stop()
-        if cron is not None:
-            cron.stop()
+        deps.supervisor.stop()
+        if deps.cron is not None:
+            deps.cron.stop()
             set_service(None)
         server.server_close()
-        _drain(kernel, tasks, logger)
+        _drain(kernel, deps.tasks, _LOG)
         asyncio.run(kernel.shutdown())
     return exit_code
 

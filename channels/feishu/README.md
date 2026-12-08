@@ -67,6 +67,13 @@ TRANSCRIPTION_API_KEY = "xxxxxxxx"       # 也可用环境变量 GROQ_API_KEY / 
 
 本地开发没有公网地址时用 `longconn`；坚持 webhook 则可用 ngrok、frp 等把 `8790` 暴露为 HTTPS 地址。
 
+webhook 模式的两点限制：
+
+- 事件来源只靠请求体里的 `verification_token` 校验，**没有**实现飞书的 `encrypt_key`
+  加密与 `X-Lark-Signature` 签名校验（收到加密事件会直接返回 400）。需要签名校验时用 `longconn`。
+- `host = "0.0.0.0"` 会让端口对局域网可见，但 `/confirm-request` 与 `/notify`
+  只接受来自回环地址且带 `X-MarkBot-Token` 的请求，其余一律 401。
+
 ## 3. 启动
 
 长连接模式需要安装飞书 SDK：

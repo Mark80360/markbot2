@@ -49,7 +49,7 @@ pythonpath = ["src"]
 target-version = "py312"
 line-length = 100
 src = ["src"]
-extend-exclude = ["capabilities", "evals"]
+extend-exclude = ["evals"]
 
 [tool.ruff.lint]
 # 阻断门禁（AGENTS.md）。更严格的规则见 scripts/lint_strict.sh：先以「棘轮」方式

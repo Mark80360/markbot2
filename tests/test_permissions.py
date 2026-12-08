@@ -13,6 +13,7 @@ from markbot.kernel.permissions import (
     parse_capabilities,
     uncovered_capabilities,
 )
+from markbot.kernel.turn import TurnContext, bind_turn
 
 
 class PathIn(BaseModel):
@@ -87,6 +88,26 @@ def test_network_host_is_enforced(tmp_path):
     assert not policy.check(tool, {"url": "https://evil.example.com/v1"}).allowed
 
 
+def test_unparseable_host_is_not_a_whitelist_bypass(tmp_path):
+    """解析不出 host 的 URL（file://、//host/path、相对路径）必须拒绝而不是跳过白名单。"""
+    policy = PermissionPolicy(PermissionConfig(profile="standard"), root=tmp_path)
+    tool = _tool(frozenset({"net:api.example.com"}), params=EmptyIn)
+    for url in ("file:///etc/passwd", "//evil.example.com/x", "/etc/passwd"):
+        decision = policy.check(tool, {"url": url})
+        assert not decision.allowed, url
+        assert "不在能力范围内" in decision.reason
+    # net:* 不受影响
+    wildcard = _tool(frozenset({"net:*"}), params=EmptyIn)
+    assert policy.check(wildcard, {"url": "file:///etc/passwd"}).allowed
+
+
+def test_browser_capability_rejects_unparseable_host(tmp_path):
+    policy = PermissionPolicy(PermissionConfig(profile="standard"), root=tmp_path)
+    tool = _tool(frozenset({"browser:example.com"}), params=EmptyIn)
+    assert policy.check(tool, {"url": "https://example.com/a"}).allowed
+    assert not policy.check(tool, {"url": "file:///etc/passwd"}).allowed
+
+
 def test_exec_confirmation(tmp_path):
     policy = PermissionPolicy(PermissionConfig(profile="standard", confirm_on_exec=True), root=tmp_path)
     tool = _tool(frozenset({"exec:*"}), params=EmptyIn)
@@ -121,13 +142,32 @@ def test_exec_allowlists_skip_confirmation(tmp_path):
         tool, {"command": "curl -s http://evil.example.com/"}
     ).requires_confirmation
 
-    # 聊天里 /allow 的运行时授权
+    # 聊天里 /allow 的运行时授权：按回合隔离，不写进策略对象
     granted = PermissionPolicy(PermissionConfig(profile="standard"), root=tmp_path)
     assert granted.check(tool, {"command": "curl -V"}).requires_confirmation
-    added = granted.push_grants(["curl"])
-    assert not granted.check(tool, {"command": "curl -V"}).requires_confirmation
-    granted.pop_grants(added)
+    with bind_turn(TurnContext.create(grants=frozenset({"curl"}))):
+        assert not granted.check(tool, {"command": "curl -V"}).requires_confirmation
     assert granted.check(tool, {"command": "curl -V"}).requires_confirmation
+
+
+def test_wrapper_programs_do_not_bypass_allowlist(tmp_path):
+    """wrapper 自身在名单里时，被包装的程序仍必须参与放行判断。"""
+    tool = _tool(frozenset({"exec:*"}), params=EmptyIn)
+    policy = PermissionPolicy(
+        PermissionConfig(profile="standard", allow_exec=["env", "timeout", "find", "xargs"]),
+        root=tmp_path,
+    )
+    for command in (
+        "env sh -c 'rm -rf ~'",
+        "timeout 5 sh -c 'x'",
+        "nohup bash -c 'x'",
+        "xargs sh -c 'x'",
+        "find . -exec sh -c 'x' {} \\;",
+        "sudo env sh -c 'x'",
+    ):
+        assert policy.check(tool, {"command": command}).requires_confirmation, command
+    # wrapper 包装的是名单内的程序时仍然免确认
+    assert not policy.check(tool, {"command": "env FOO=1 find ."}).requires_confirmation
 
 
 def test_capability_coverage_and_glob():

@@ -5,15 +5,20 @@
 #   bash scripts/lint_strict.sh --update   # 清理后更新基线
 #
 # 规则：B（bugbear：可变默认值、except 里 raise 丢失原因等）、UP（新语法）、
-# SIM（可简化写法）、RUF（ruff 自带），以及 pyright basic 类型检查。
+# SIM（可简化写法）、RUF（ruff 自带）、BLE001（宽 except，代码里已用 noqa 标注），
+# 以及 pyright basic 类型检查。
+#
+# RUF001/002/003 在中文全角标点上误报数千条，关掉后统计才有信噪比。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 BASELINE=scripts/.lint_baseline
-RULES="B,UP,SIM,RUF"
+RULES="B,UP,SIM,RUF,BLE001"
+IGNORE="RUF001,RUF002,RUF003"
+TARGETS="src tests channels capabilities"
 
-ruff_count=$(.venv/bin/ruff check src tests channels --select "$RULES" --exit-zero --output-format concise 2>/dev/null | grep -cE '^[^ ].*:[0-9]+:[0-9]+: ' || true)
-echo "ruff [$RULES]: $ruff_count 处"
-.venv/bin/ruff check src tests channels --select "$RULES" --exit-zero --statistics 2>/dev/null | head -20
+ruff_count=$(.venv/bin/ruff check $TARGETS --select "$RULES" --ignore "$IGNORE" --exit-zero --output-format concise 2>/dev/null | grep -cE '^[^ ].*:[0-9]+:[0-9]+: ' || true)
+echo "ruff [$RULES]（忽略 $IGNORE）: $ruff_count 处"
+.venv/bin/ruff check $TARGETS --select "$RULES" --ignore "$IGNORE" --exit-zero --statistics 2>/dev/null | head -20
 
 pyright_count=0
 if [ -x .venv/bin/pyright ]; then

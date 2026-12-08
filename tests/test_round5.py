@@ -42,6 +42,28 @@ def test_cli_new_session_still_ends_previous(make_kernel):
     assert ended == [first.session_id]
 
 
+def test_channel_turns_do_not_take_over_the_cli_session(make_kernel):
+    """渠道与定时任务的回合不能顶掉 CLI 的「当前会话」。
+
+    旧实现里 ``self.session`` 是进程级共享字段，谁最后跑谁写：CLI 的下一轮会接在渠道
+    的会话上，``end_session()`` 归档的也是「最后一个启动的会话」。
+    """
+    kernel = make_kernel(["一", "二", "三", "四"])
+    cli = asyncio.run(kernel.run("CLI 第一问", archive=False))
+    channel = asyncio.run(kernel.run("聊天 A", new_session=True, end_previous=False))
+    assert channel.session_id != cli.session_id
+
+    again = asyncio.run(kernel.run("CLI 第二问", archive=False))
+    assert again.session_id == cli.session_id
+    users = [m.content for m in kernel._sessions[cli.session_id].messages if m.role == "user"]
+    assert users == ["CLI 第一问", "CLI 第二问"]
+
+    ended: list[str] = []
+    kernel.events.subscribe("session_end", "test", lambda **kw: ended.append(kw["session"].id))
+    asyncio.run(kernel.run("CLI 新会话", archive=False, new_session=True))
+    assert ended == [cli.session_id]  # 渠道的会话不受影响
+
+
 def test_resident_sessions_are_bounded_and_restorable(make_kernel, monkeypatch):
     monkeypatch.setattr(app_mod, "MAX_RESIDENT_SESSIONS", 2)
     kernel = make_kernel([f"回复{i}" for i in range(6)])

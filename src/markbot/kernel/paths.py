@@ -85,8 +85,20 @@ class PathGuard:
             writable.append(resolved_home / "workspace")
             readable.append(resolved_home / "media")
         protected.extend(_resolve_dirs(extra_protected))
-        writable.extend(_resolve_dirs(extra_writable))
-        readable.extend(_resolve_dirs(extra_readable))
+        extra_writable_dirs = _resolve_dirs(extra_writable)
+        extra_readable_dirs = _resolve_dirs(extra_readable)
+        # 例外目录优先于受保护目录判定（见 denial）：一个覆盖受保护目录的例外条目
+        # 会把学习层、配置、信任表与会话归档整体开放给工具。启动即失败，不做静默放行。
+        for entry in (*extra_writable_dirs, *extra_readable_dirs):
+            covered = [base for base in protected if _within(base, entry)]
+            if covered:
+                raise ValueError(
+                    f"例外目录 {entry} 覆盖了受保护目录 {covered[0]}："
+                    "会把学习层、配置、信任表与会话归档暴露给工具。"
+                    "请改成受保护目录之外的某个具体子目录。"
+                )
+        writable.extend(extra_writable_dirs)
+        readable.extend(extra_readable_dirs)
         return cls(
             root=root,
             home=resolved_home,

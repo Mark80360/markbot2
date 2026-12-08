@@ -201,7 +201,7 @@ def _print_summary(kernel: Kernel) -> None:
         print(f"warning: {warning}", file=sys.stderr)
 
 
-def _print_banner(kernel: Kernel) -> None:
+def _print_banner(kernel: Kernel, project: str | None = None) -> None:
     """交互会话开头的概览：一眼看清用什么模型、什么权限、有哪些能力。"""
     if not style.enabled():
         _print_summary(kernel)
@@ -212,8 +212,8 @@ def _print_banner(kernel: Kernel) -> None:
         ("provider", type(kernel.provider).__name__),
         ("model", cfg.agent.model or "（未配置）"),
     ]
-    if _PROJECT_FLAG[0]:
-        rows.append(("项目", _PROJECT_FLAG[0]))
+    if project:
+        rows.append(("项目", project))
     rows.append(("权限", cfg.permissions.profile))
     rows.append(
         (
@@ -502,6 +502,34 @@ def _flag(argv: list[str], name: str) -> str | None:
     return None
 
 
+class _UsageError(Exception):
+    """命令行参数不合法；``main`` 与各子命令转成退出码 2。"""
+
+
+def _take_option(argv: list[str], name: str) -> tuple[str | None, list[str]]:
+    """取出 ``--name <值>``，返回 ``(值, 剩余参数)``；没有该选项时值为 ``None``。
+
+    手写 ``argv.index(name) + 1`` 在选项位于末尾或值非法时会抛 IndexError/ValueError，
+    变成一段堆栈而不是一句用法提示。
+    """
+    if name not in argv:
+        return None, argv
+    index = argv.index(name)
+    if index + 1 >= len(argv):
+        raise _UsageError(f"{name} 需要一个值")
+    return argv[index + 1], argv[:index] + argv[index + 2 :]
+
+
+def _take_int(argv: list[str], name: str, default: int) -> tuple[int, list[str]]:
+    raw, rest = _take_option(argv, name)
+    if raw is None:
+        return default, rest
+    try:
+        return int(raw), rest
+    except ValueError:
+        raise _UsageError(f"{name} 需要整数，收到 {raw!r}") from None
+
+
 def _toml_string(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
 
@@ -614,11 +642,16 @@ def cmd_init(argv: list[str]) -> int:
 
 # -------------------------------------------------------------------- commands
 def cmd_chat(argv: list[str]) -> int:
+    try:
+        project, argv = _take_option(argv, "--project")
+    except _UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     ui = ConsoleUI(interactive=True)
     kernel = _build(ui=ui, enforce_secrets=True)
     if kernel is None:
         return 2
-    _print_banner(kernel)
+    _print_banner(kernel, project)
     # 交互模式每次回合不归档；空闲线程负责把中途快照写入 sessions/
     run_lock = threading.Lock()
     if kernel.config.memory.enabled and kernel.config.memory.idle_archive_minutes > 0:
@@ -683,7 +716,7 @@ def cmd_chat(argv: list[str]) -> int:
                 result = asyncio.run(kernel.run_skill(name, extra.strip()))
         else:
             with run_lock:
-                result = asyncio.run(kernel.run(line, archive=False, project=_PROJECT_FLAG[0]))
+                result = asyncio.run(kernel.run(line, archive=False, project=project))
         elapsed = time.monotonic() - started
         if result.error:
             print(f"error: {result.error}", file=sys.stderr)
@@ -737,6 +770,11 @@ def _dependency_errors(root: Path) -> list[str]:
 def cmd_selftest(argv: list[str]) -> int:
     root = Path.cwd()
     failures: list[str] = []
+    try:
+        inject, argv = _take_option(argv, "--inject-failure")
+    except _UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     deps = _dependency_errors(root)
     if deps:
@@ -764,9 +802,8 @@ def cmd_selftest(argv: list[str]) -> int:
         except Exception as exc:  # noqa: BLE001
             failures.append(f"自检异常: {exc}")
 
-    if "--inject-failure" in argv:
-        index = argv.index("--inject-failure")
-        name = argv[index + 1] if index + 1 < len(argv) else "office"
+    if inject is not None:
+        name = inject
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(home=Path(tmp) / "home", project_root=root)
             kernel = Kernel.build(
@@ -1083,14 +1120,11 @@ def cmd_optimize(argv: list[str]) -> int:
     if cfg is None:
         return 2
     dry_run = "--dry-run" in argv
-    k = 1
-    if "--k" in argv:
-        index = argv.index("--k")
-        try:
-            k = int(argv[index + 1])
-        except (IndexError, ValueError):
-            print("error: --k 需要整数", file=sys.stderr)
-            return 2
+    try:
+        k, argv = _take_int(argv, "--k", 1)
+    except _UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         provider = build_provider(cfg, cfg.secrets)
     except ProviderError as exc:
@@ -1144,9 +1178,8 @@ def _gate_suites(cfg: Config, provider, argv: list[str]) -> dict:
     from markbot.cli.eval_cmd import SUITES, suite_runner
 
     names = list(getattr(cfg.optimizer, "gate_suites", []) or [])
-    if "--gate-suites" in argv:
-        index = argv.index("--gate-suites")
-        raw = argv[index + 1] if index + 1 < len(argv) else ""
+    raw, _ = _take_option(argv, "--gate-suites")
+    if raw is not None:
         names = [part.strip() for part in raw.split(",") if part.strip() and part.strip() != "none"]
     suites: dict = {}
     for name in dict.fromkeys(names):
@@ -1175,10 +1208,7 @@ def cmd_rollback(argv: list[str]) -> int:
         for item in items:
             print(f"- {item['name']}  {item['hash']}  {item['created_at']}")
         return 0
-    target = None
-    if "--to" in argv:
-        index = argv.index("--to")
-        target = argv[index + 1] if index + 1 < len(argv) else None
+    target, _ = _take_option(argv, "--to")
     try:
         restored = restore_snapshot(cfg.home / "learned", snapshots, target)
     except FileNotFoundError as exc:
@@ -1267,10 +1297,7 @@ def cmd_memory(argv: list[str]) -> int:
             names = list_memory_snapshots(home)
             print("\n".join(f"- {name}" for name in names) if names else "（无快照）")
             return 0
-        target = None
-        if "--to" in argv:
-            index = argv.index("--to")
-            target = argv[index + 1] if index + 1 < len(argv) else None
+        target, _ = _take_option(argv, "--to")
         try:
             changed = restore_memory_snapshot(home, learned, target, dry_run=True)
             if not changed:
@@ -1301,13 +1328,12 @@ def cmd_stats(argv: list[str]) -> int:
     """按天汇总 logs/events/*.jsonl：回合、失败、工具失败率、token、定时任务（ADR 0011）。"""
     from markbot.kernel.metrics import render_summary, summarize
 
-    days = 7
-    if "--days" in argv:
-        try:
-            days = max(1, int(argv[argv.index("--days") + 1]))
-        except (IndexError, ValueError):
-            print("用法: markbot stats [--days N] [--json]", file=sys.stderr)
-            return 2
+    try:
+        days, argv = _take_int(argv, "--days", 7)
+    except _UsageError as exc:
+        print(f"用法: markbot stats [--days N] [--json]（{exc}）", file=sys.stderr)
+        return 2
+    days = max(1, days)
     report = summarize(markbot_home(), days)
     if "--json" in argv:
         import json
@@ -1359,14 +1385,13 @@ def _load_raw_projects() -> dict:
 
 
 def cmd_serve(argv: list[str]) -> int:
-    port = 8787
-    if "--port" in argv:
-        index = argv.index("--port")
-        port = int(argv[index + 1])
-    host = "127.0.0.1"
-    if "--host" in argv:
-        index = argv.index("--host")
-        host = argv[index + 1]
+    try:
+        port, argv = _take_int(argv, "--port", 8787)
+        raw_host, argv = _take_option(argv, "--host")
+    except _UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    host = raw_host or "127.0.0.1"
     if not local_auth.is_loopback_host(host) and "--allow-remote" not in argv:
         print(
             f"error: 拒绝监听非回环地址 {host}：/chat 可以驱动工具执行。"
@@ -1411,8 +1436,6 @@ COMMANDS = {
 
 
 ALLOW_PLAINTEXT_FLAG = "--allow-plaintext-secrets"
-# chat / 一次性执行的 --project <名称>（ADR 0013）
-_PROJECT_FLAG: list[str | None] = [None]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1421,14 +1444,6 @@ def main(argv: list[str] | None = None) -> int:
         # 全局开关：写进环境变量，gateway 拉起的 serve 子进程也能继承
         args = [arg for arg in args if arg != ALLOW_PLAINTEXT_FLAG]
         os.environ[ALLOW_PLAINTEXT_ENV] = "1"
-    _PROJECT_FLAG[0] = None
-    if "--project" in args and (args[0] in ("chat",) or args[0] not in COMMANDS):
-        index = args.index("--project")
-        if index + 1 >= len(args):
-            print("error: --project 需要项目名", file=sys.stderr)
-            return 2
-        _PROJECT_FLAG[0] = args[index + 1]
-        args = args[:index] + args[index + 2 :]
     if args and args[0] in {"-h", "--help", "help"}:
         print(HELP)
         return 0
@@ -1436,13 +1451,19 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_chat([])
     command = args[0]
     if command in COMMANDS:
+        # chat 自己解析 --project（ADR 0013）；其余子命令不认这个选项
         return COMMANDS[command](args[1:])
+    try:
+        project, args = _take_option(args, "--project")
+    except _UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     prompt = " ".join(args)
     kernel = _build(ui=ConsoleUI(interactive=False), enforce_secrets=True)
     if kernel is None:
         return 2
     try:
-        result = asyncio.run(kernel.run(prompt, project=_PROJECT_FLAG[0]))
+        result = asyncio.run(kernel.run(prompt, project=project))
     finally:
         asyncio.run(kernel.shutdown())
     if result.error:

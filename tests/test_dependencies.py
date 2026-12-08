@@ -23,6 +23,9 @@ FORBIDDEN = {
     "extensions": ("markbot.kernel", "markbot.optimizer", "markbot.cli"),
     # 应用服务层：可以依赖 kernel/cron/memory，但不能反向依赖 CLI
     "server": ("markbot.cli",),
+    # server 装配 cron 调度器（http.py 直接构造 CronService），这条边是单向的：
+    # cron 反向依赖 server 就成环，必须挡住
+    "cron": ("markbot.server", "markbot.cli", "markbot.memory", "markbot.optimizer"),
     "optimizer": ("markbot.kernel", "markbot.cli", "markbot.memory"),
 }
 

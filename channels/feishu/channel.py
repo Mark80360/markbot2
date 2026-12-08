@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import ipaddress
 import json
 import sys
 import threading
@@ -67,12 +68,19 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from feishu_client import (
+    _transcription_endpoint,
+)
 from feishu_common import (
     AUTH_HEADER,
     default_config_path,
     gateway_log,
     log,
     markbot_home,
+)
+from feishu_gateway import (
+    Gateway,
+    _verify_token,
 )
 from feishu_settings import (
     Settings,
@@ -81,14 +89,6 @@ from feishu_settings import (
 from feishu_store import (
     Store,
 )
-from feishu_client import (
-    _transcription_endpoint,
-)
-from feishu_gateway import (
-    Gateway,
-    _verify_token,
-)
-
 
 # 订阅了但不需要处理的事件：不注册的话 SDK 每条都会打一行 ERROR「processor not found」。
 # 机器人自己加/删表情（处理中的 react_emoji）也会触发 reaction 事件（ADR 0009）。
@@ -157,6 +157,12 @@ def make_handler(gateway: Gateway, settings: Settings):
                 presented.encode(), gateway.auth_token.encode()
             )
 
+        def _is_loopback(self) -> bool:
+            try:
+                return ipaddress.ip_address(self.client_address[0]).is_loopback
+            except ValueError:
+                return False
+
         def _confirm_request(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             try:
@@ -184,8 +190,9 @@ def make_handler(gateway: Gateway, settings: Settings):
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path in ("/confirm-request", "/notify"):
-                # 内部回调只接受带本机令牌的请求，防止被冒充发消息或伪造确认
-                if not self._authorized():
+                # 内部回调只接受本机发来的、带本机令牌的请求：webhook 模式下面向公网的端口
+                # 与它们共用，局域网里的其他机器不该能冒充 MarkBot 发消息或伪造确认
+                if not self._is_loopback() or not self._authorized():
                     log(f"[http] 拒绝未鉴权的内部回调 {self.path} peer={self.client_address[0]}")
                     _json_response(self, 401, {"error": "unauthorized"})
                     return

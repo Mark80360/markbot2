@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import queue
 import threading
@@ -136,7 +137,8 @@ def _verify_token(settings: Settings, data: dict[str, Any]) -> bool:
         return True
     header = data.get("header") or {}
     token = str(header.get("token") or data.get("token") or "")
-    return token == expected
+    # 定时比较：token 是唯一的事件来源凭据，逐字节比较会泄露前缀
+    return hmac.compare_digest(token.encode(), expected.encode())
 
 
 class _StreamCard:

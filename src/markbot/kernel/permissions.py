@@ -41,6 +41,30 @@ _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SUBSTITUTION = re.compile(r"\$\(|`|<\(|>\(")
 _OPERATOR_CHARS = frozenset(";&|()<>")
 _PREFIX_TOKENS = frozenset({"!", "{", "}", "time"})
+# wrapper 程序：自身不是最终执行者，真实程序在它的参数里。值为「单独占用一个参数」的
+# 选项；其余选项按无值处理。放行判断必须把 wrapper 与被包装的程序都算上。
+_WRAPPERS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "timeout": frozenset(),
+    "nohup": frozenset(),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "-n", "-p"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "setsid": frozenset(),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "-p", "-h", "-r", "-t", "-T"}),
+    "su": frozenset({"-c", "--command", "-g", "-G", "-s", "-u"}),
+    "doas": frozenset({"-u", "-C", "-L"}),
+    "xargs": frozenset({"-I", "-i", "-n", "-P", "-d", "-s", "-a", "-E", "-L", "-l"}),
+    "taskset": frozenset({"-p"}),
+    "chrt": frozenset({"-p"}),
+}
+# 这些 wrapper 在程序之前还有一个裸位置参数（timeout 的时长）
+_WRAPPER_POSITIONAL = frozenset({"timeout"})
+# find 之类把被执行的程序放在这些标志之后
+_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_MAX_WRAPPER_DEPTH = 6
 MAX_INJECTED_SECRETS = 8
 
 
@@ -256,7 +280,6 @@ class PermissionPolicy:
         self.allow_exec = {str(p).strip().lower() for p in cfg.allow_exec if str(p).strip()}
         self.allow_commands = [str(c).strip() for c in cfg.allow_commands if str(c).strip()]
         self.secret_env = _normalize_secret_env(cfg.secret_env)
-        self._grants: set[str] = set()
 
     def injectable_secrets(self) -> list[str]:
         """可注入命令的密钥名（只有名称，没有值）。"""
@@ -305,24 +328,10 @@ class PermissionPolicy:
                 )
         return Decision(True, capability=Capability(SECRET, ",".join(wanted)))
 
-    def push_grants(self, programs: Iterable[str]) -> set[str]:
-        """加入运行时授权，返回本次新增项，便于回合结束后撤销。"""
-        added: set[str] = set()
-        for item in programs:
-            name = str(item).strip().lower()
-            if name and name not in self._grants:
-                self._grants.add(name)
-                added.add(name)
-        return added
-
-    def pop_grants(self, programs: Iterable[str]) -> None:
-        for item in programs:
-            self._grants.discard(str(item).strip().lower())
-
     def _program_exempt(self, program: str) -> bool:
-        # 静态放行 + 旧式全局授权（push_grants，仅兼容）+ 本回合授权（TurnContext，按回合隔离）
+        # 静态放行 + 本回合授权（TurnContext，按回合隔离）
         name = self._program_name(program)
-        return name in self.allow_exec or name in self._grants or name in turn_grants()
+        return name in self.allow_exec or name in turn_grants()
 
     def _exec_exempt(self, args: dict[str, Any], keys: _Keys | None = None) -> bool:
         """命中 allow_exec（程序名）或 allow_commands（命令前缀）时无需逐次确认。
@@ -374,83 +383,112 @@ class PermissionPolicy:
 
         fs_caps = [c for c in caps if c.kind in {FS_READ, FS_WRITE}]
         if fs_caps:
-            for raw_path in _values(args, keys.path):
-                denials = [self._path_denial(cap, raw_path) for cap in fs_caps]
-                if all(reason is not None for reason in denials):
-                    protected = next((r for r in denials if r and r.startswith("受保护")), None)
-                    detailed = next((r for r in denials if r), None)
-                    return Decision(False, protected or detailed or f"越权文件访问: {raw_path}")
-            if any(c.kind == FS_WRITE for c in fs_caps):
-                if self.profile == "strict":
-                    return Decision(False, "strict 模式禁止写文件")
-                if self.confirm_on_write and self.profile not in {"trusted", "unrestricted"}:
-                    return Decision(True, "写入需确认", requires_confirmation=True)
+            decision = self._check_fs(fs_caps, args, keys)
+            if decision is not None:
+                return decision
 
         for cap in caps:
             if cap.kind == NET:
-                if self.profile == "strict":
-                    return Decision(False, "strict 模式禁止网络访问")
-                for raw in _values(args, keys.url):
-                    host = _host_of(raw)
-                    if host and cap.value != "*" and host != cap.value:
-                        return Decision(False, f"网络访问不在能力范围内: {host}")
+                decision = self._check_net(cap, args, keys)
             elif cap.kind == EXEC:
-                if self.profile == "strict":
-                    return Decision(False, "strict 模式禁止执行命令")
-                # 与档位无关：命令里出现受保护路径（学习层、配置、日志等）直接拒绝
-                for command in _values(args, keys.command):
-                    reason = self.guard.scan_command(command)
-                    if reason is not None:
-                        return Decision(False, reason)
-                for program in _programs(args, keys.program):
-                    if not _program_allowed(cap, program):
-                        return Decision(False, f"不允许执行: {program}")
-                # 与档位、放行名单无关：看不透的命令（内联解释器、命令替换、提权等）总要确认；
-                # 例外只有 unrestricted（完全可信任）档位
-                risky = None if self.full_trust else _risky_reason(_values(args, keys.command))
-                if risky is not None:
-                    return Decision(True, f"{risky}，需确认", requires_confirmation=True)
-                if self.full_trust:
-                    needs_confirm = False
-                elif self.profile == "trusted":
-                    # 能力本身钉死了程序（exec:python）、且参数里没有自由命令的工具
-                    # （技能脚本：路径已校验在技能目录内、技能已声明 run_script）：
-                    # 能执行什么由能力决定而不是模型，trusted 档位下不再逐次确认
-                    pinned = cap.value != "*" and not _values(args, keys.command)
-                    needs_confirm = self.trusted_exec != "all" and not pinned
-                else:
-                    needs_confirm = self.confirm_on_exec
-                # 能力钉死程序（exec:git）且该程序在放行名单里：standard 档位也免确认（ADR 0013）
-                pinned_exempt = (
-                    cap.value != "*"
-                    and not _values(args, keys.command)
-                    and not _programs(args, keys.program)
-                    and self._program_exempt(cap.value.split(" ", 1)[0])
-                )
-                if (
-                    needs_confirm
-                    and not pinned_exempt
-                    and not self._exec_exempt(args, keys)
-                    and getattr(tool, "confirm_exec", True)
-                ):
-                    return Decision(True, "执行命令需确认", requires_confirmation=True)
+                decision = self._check_exec(cap, args, keys, tool)
             elif cap.kind == SECRET:
-                if self.profile == "strict":
-                    return Decision(False, "strict 模式禁止读取密钥")
+                decision = self._check_secret()
             elif cap.kind in {BROWSER, DESKTOP}:
-                # 具体动作（点击、输入、提交）的确认由工具自己按风险判断；这里只按档位总开关
-                if self.profile == "strict":
-                    label = "浏览器" if cap.kind == BROWSER else "桌面"
-                    return Decision(False, f"strict 模式禁止{label}控制")
-                if cap.kind == BROWSER and cap.value != "*":
-                    for raw in _values(args, keys.url):
-                        host = _host_of(raw)
-                        if host and host != cap.value and not host.endswith("." + cap.value):
-                            return Decision(False, f"浏览器访问不在能力范围内: {host}")
+                decision = self._check_device(cap, args, keys)
+            else:
+                continue
+            if decision is not None:
+                return decision
         return Decision(True)
 
-    def _path_allowed(self, cap: Capability, raw_path: str) -> bool:
-        return self._path_denial(cap, raw_path) is None
+    def _check_fs(
+        self, caps: list[Capability], args: dict[str, Any], keys: _Keys
+    ) -> Decision | None:
+        for raw_path in _values(args, keys.path):
+            denials = [self._path_denial(cap, raw_path) for cap in caps]
+            if all(reason is not None for reason in denials):
+                protected = next((r for r in denials if r and r.startswith("受保护")), None)
+                detailed = next((r for r in denials if r), None)
+                return Decision(False, protected or detailed or f"越权文件访问: {raw_path}")
+        if any(c.kind == FS_WRITE for c in caps):
+            if self.profile == "strict":
+                return Decision(False, "strict 模式禁止写文件")
+            if self.confirm_on_write and self.profile not in {"trusted", "unrestricted"}:
+                return Decision(True, "写入需确认", requires_confirmation=True)
+        return None
+
+    def _check_net(self, cap: Capability, args: dict[str, Any], keys: _Keys) -> Decision | None:
+        if self.profile == "strict":
+            return Decision(False, "strict 模式禁止网络访问")
+        for raw in _values(args, keys.url):
+            host = _host_of(raw)
+            # 解析不出 host（file:///x、//host/x、相对路径）不能当作"不在范围内"放行：
+            # 那会让 net:<域名> 的工具顺手拿到本机文件或任意协议
+            if cap.value != "*" and host != cap.value:
+                return Decision(False, f"网络访问不在能力范围内: {host or raw}")
+        return None
+
+    def _check_secret(self) -> Decision | None:
+        if self.profile == "strict":
+            return Decision(False, "strict 模式禁止读取密钥")
+        return None
+
+    def _check_device(self, cap: Capability, args: dict[str, Any], keys: _Keys) -> Decision | None:
+        # 具体动作（点击、输入、提交）的确认由工具自己按风险判断；这里只按档位总开关
+        if self.profile == "strict":
+            label = "浏览器" if cap.kind == BROWSER else "桌面"
+            return Decision(False, f"strict 模式禁止{label}控制")
+        if cap.kind == BROWSER and cap.value != "*":
+            for raw in _values(args, keys.url):
+                host = _host_of(raw)
+                if host != cap.value and not host.endswith("." + cap.value):
+                    return Decision(False, f"浏览器访问不在能力范围内: {host or raw}")
+        return None
+
+    def _check_exec(
+        self, cap: Capability, args: dict[str, Any], keys: _Keys, tool: Tool
+    ) -> Decision | None:
+        if self.profile == "strict":
+            return Decision(False, "strict 模式禁止执行命令")
+        # 与档位无关：命令里出现受保护路径（学习层、配置、日志等）直接拒绝
+        for command in _values(args, keys.command):
+            reason = self.guard.scan_command(command)
+            if reason is not None:
+                return Decision(False, reason)
+        for program in _programs(args, keys.program):
+            if not _program_allowed(cap, program):
+                return Decision(False, f"不允许执行: {program}")
+        # 与档位、放行名单无关：看不透的命令（内联解释器、命令替换、提权等）总要确认；
+        # 例外只有 unrestricted（完全可信任）档位
+        risky = None if self.full_trust else _risky_reason(_values(args, keys.command))
+        if risky is not None:
+            return Decision(True, f"{risky}，需确认", requires_confirmation=True)
+        if self._exec_needs_confirm(cap, args, keys, tool):
+            return Decision(True, "执行命令需确认", requires_confirmation=True)
+        return None
+
+    def _exec_needs_confirm(
+        self, cap: Capability, args: dict[str, Any], keys: _Keys, tool: Tool
+    ) -> bool:
+        """这次执行要不要用户逐次确认。"""
+        if not getattr(tool, "confirm_exec", True) or self.full_trust:
+            return False
+        # 能力本身钉死了程序（exec:git / exec:python）且参数里没有自由命令：能执行什么由
+        # 能力决定而不是模型。程序在放行名单里时任何档位都免确认（ADR 0013）；不在名单里
+        # 则只有 trusted 档位免确认（ADR 0008：技能脚本路径已校验在技能目录内）
+        pinned = cap.value != "*" and not _values(args, keys.command)
+        if (
+            pinned
+            and not _programs(args, keys.program)
+            and self._program_exempt(cap.value.split(" ", 1)[0])
+        ):
+            return False
+        if self.profile == "trusted":
+            needs_confirm = self.trusted_exec != "all" and not pinned
+        else:
+            needs_confirm = self.confirm_on_exec
+        return needs_confirm and not self._exec_exempt(args, keys)
 
     def _path_denial(self, cap: Capability, raw_path: str) -> str | None:
         """在 ``cap`` 范围内访问 ``raw_path`` 的拒绝原因；允许时返回 ``None``。"""
@@ -523,6 +561,10 @@ def command_programs(command: str) -> list[str] | None:
 
     按 shell 运算符（``; & | && || ( )`` 与换行）切分，每段取第一个非赋值词；
     重定向目标（``> file``）不算程序。引号内的 ``&`` / ``|`` 不会被误切。
+
+    wrapper（``env``、``timeout``、``sudo``、``xargs`` …）自身不是最终执行者，
+    真实程序在它的参数里：放行判断必须把两者都算上，否则 ``env sh -c 'rm -rf ~'``
+    会因为 ``env`` 在名单里而整条免确认。``find -exec`` 之后的程序同样计入。
     """
     if _SUBSTITUTION.search(command):
         return None
@@ -533,8 +575,8 @@ def command_programs(command: str) -> list[str] | None:
         tokens = list(lexer)
     except ValueError:
         return None
-    programs: list[str] = []
-    expect_program = True
+    segments: list[list[str]] = []
+    current: list[str] = []
     skip_next = False
     for token in tokens:
         if skip_next:
@@ -542,16 +584,67 @@ def command_programs(command: str) -> list[str] | None:
             continue
         if token and all(char in _OPERATOR_CHARS for char in token):
             if any(char in "<>" for char in token):
-                skip_next = True  # 重定向：下一个词是文件或描述符
-            else:
-                expect_program = True
+                skip_next = True  # 重定向：下一个词是文件或描述符，不开新段
+                continue
+            if current:
+                segments.append(current)
+                current = []
             continue
-        if not expect_program:
-            continue
-        if token in _PREFIX_TOKENS or _ASSIGNMENT.match(token):
-            continue
-        programs.append(PermissionPolicy._program_name(token))
-        expect_program = False
+        current.append(token)
+    if current:
+        segments.append(current)
+    programs: list[str] = []
+    for segment in segments:
+        found = _segment_programs(segment)
+        if found is None:
+            return None
+        programs.extend(found)
+    return programs
+
+
+def _segment_programs(words: list[str]) -> list[str] | None:
+    """单条简单命令里的全部程序名；看不透时返回 ``None``。"""
+    programs: list[str] = []
+    index = 0
+    total = len(words)
+    while index < total and (words[index] in _PREFIX_TOKENS or _ASSIGNMENT.match(words[index])):
+        index += 1
+    # wrapper 可以嵌套（sudo env sh -c …），限制层数避免异常输入绕圈
+    for _ in range(_MAX_WRAPPER_DEPTH):
+        if index >= total:
+            return programs or None
+        name = PermissionPolicy._program_name(words[index])
+        programs.append(name)
+        index += 1
+        if name not in _WRAPPERS:
+            break
+        value_flags = _WRAPPERS[name]
+        positional = 1 if name in _WRAPPER_POSITIONAL else 0
+        resolved = False
+        while index < total:
+            word = words[index]
+            if word.startswith("-"):
+                index += 2 if word in value_flags else 1
+                continue
+            if _ASSIGNMENT.match(word):
+                index += 1
+                continue
+            if positional:
+                positional -= 1
+                index += 1
+                continue
+            resolved = True
+            break
+        if not resolved:
+            return None  # wrapper 后面没有可识别的程序：按看不透处理
+    else:
+        return None  # wrapper 嵌套过深：按看不透处理
+    # find -exec / -execdir / -ok 之后的词是被执行的程序
+    for position, word in enumerate(words):
+        if word in _EXEC_FLAGS:
+            if position + 1 >= total:
+                return None
+            programs.append(PermissionPolicy._program_name(words[position + 1]))
     return programs
 
 
@@ -563,7 +656,9 @@ _RISKY_PROGRAMS = frozenset(
      "doas", "osascript"}
 )
 _INLINE_INTERPRETER = re.compile(
-    r"(?:^|[\s;&|(])(?:python[0-9.]*|node|nodejs|perl|ruby|php|deno|bun|lua)\s+"
+    # 前缀用负向回顾而不是字符类：/usr/bin/python3、./python、"python3" 都要能命中，
+    # 而 mypython / foo-python 这类名字不能误判。
+    r"(?<![\w-])(?:python[0-9.]*|node|nodejs|perl|ruby|php|deno|bun|lua)[\"']?\s+"
     r"(?:-[A-Za-z]*[ce]\b|--eval\b|-\s|-$)"
 )
 _DECODE_PIPE = re.compile(r"\b(?:base64|xxd|openssl)\b[^|]*\s(?:-d|-D|--decode|-r)\b")
@@ -624,20 +719,6 @@ def _programs(args: dict[str, Any], keys: set[str] | frozenset[str] = _EXEC_KEYS
         else:
             out.append(value)
     return out
-
-
-def _first_program(command: str) -> str:
-    """取命令里真正的可执行程序，跳过 ``TOKEN=xxx curl …`` 这类前置赋值。"""
-    try:
-        parts = shlex.split(command, posix=False)
-    except ValueError:
-        parts = command.split()
-    for part in parts:
-        token = part.strip("'\"")
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
-            continue
-        return token
-    return ""
 
 
 def _program_allowed(cap: Capability, program: str) -> bool:

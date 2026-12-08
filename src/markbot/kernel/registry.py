@@ -453,8 +453,12 @@ class RuntimeAssembler:
         try:
             for entry in manifest.resources.extensions:
                 target = (directory / entry).resolve()
-                if not str(target).startswith(str(directory.resolve())):
-                    raise CapabilityError(f"资源路径越界: {entry}")
+                # relative_to 而不是字符串前缀：``../foo-evil/x`` 会解析成兄弟目录，
+                # 前缀匹配放得过
+                try:
+                    target.relative_to(directory.resolve())
+                except ValueError:
+                    raise CapabilityError(f"资源路径越界: {entry}") from None
                 if target.is_dir():
                     load_extensions_from_dir(target, source=source, ui=self.ui, ceiling=ceiling)
                 elif target.suffix == ".py":

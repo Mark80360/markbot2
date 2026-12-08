@@ -142,7 +142,13 @@ class Kernel:
         for warning in self.warnings:
             self.logs.runtime_log("WARN", warning)
         self.prune_logs()
+        # 最近一个回合用过的会话：只用于内省（CLI 显示 session id、测试断言）
         self.session: Session | None = None
+        # 隐式身份调用方（CLI 交互、评测、一次性命令）的「当前会话」：既不传 session_id
+        # 也不传 new_session 的回合会续用它。渠道与定时任务总是显式传 session_id，或传
+        # new_session=True + end_previous=False，绝不写这里——否则并发回合互相覆盖，
+        # end_session() 归档的是「最后一个启动的会话」而不是调用方想要的那个。
+        self._current: Session | None = None
         self._sessions: dict[str, Session] = {}
         # 空闲归档用的时间戳：最近活动、最近一次成功归档（均为 time.time()）
         self._activity: dict[str, float] = {}
@@ -479,6 +485,7 @@ class Kernel:
         new_session: bool,
         session_id: str | None,
         persist_events: bool = True,
+        end_previous: bool = True,
     ) -> tuple[Session, bool]:
         images = self._request_images(request)
         if session_id:
@@ -507,10 +514,11 @@ class Kernel:
                     messages=len(restored.messages),
                 )
                 return restored, False
-        elif not new_session and self.session is not None:
-            self._attach_runtime(self.session)
-            self.session.append_user(request, images=images)
-            return self.session, False
+        elif not new_session and self._current is not None:
+            self._attach_runtime(self._current)
+            self._current.append_user(request, images=images)
+            self.session = self._current
+            return self._current, False
         session = Session(
             request,
             session_id=session_id,
@@ -523,6 +531,9 @@ class Kernel:
         )
         self._sessions[session.id] = session
         self.session = session
+        # 多会话并存的调用方（渠道开新聊天、定时任务）不认「当前会话」这个概念
+        if session_id is None and (end_previous or not new_session):
+            self._current = session
         return session, True
 
     async def run(
@@ -626,7 +637,7 @@ class Kernel:
                     ),
                     session_id=session_id,
                 )
-        if new_session and end_previous and self.session is not None:
+        if new_session and end_previous and self._current is not None:
             await self.end_session(archive=archive)
         injections: queue.Queue[str] = queue.Queue()
         with self._state_lock:
@@ -635,6 +646,7 @@ class Kernel:
                 new_session=new_session,
                 session_id=session_id,
                 persist_events=archive,
+                end_previous=end_previous,
             )
             self._running[session.id] = self._running.get(session.id, 0) + 1
             self._injections[session.id] = injections
@@ -778,6 +790,8 @@ class Kernel:
             self._archived_at[fresh.id] = time.time()
             if self.session is session:
                 self.session = fresh
+            if self._current is session:
+                self._current = fresh
         self.logs.runtime_log(
             "WARN", "内容审核无法恢复，已切换到新会话", old=session.id, new=fresh.id
         )
@@ -906,8 +920,11 @@ class Kernel:
             session = self._sessions.pop(session_id, None)
             self._activity.pop(session_id, None)
             self._archived_at.pop(session_id, None)
-            if session is not None and self.session is session:
-                self.session = None
+            if session is not None:
+                if self.session is session:
+                    self.session = None
+                if self._current is session:
+                    self._current = None
             return session is not None
 
     def _evict_sessions(self, *, keep: str, limit: int | None = None) -> list[str]:
@@ -915,7 +932,12 @@ class Kernel:
         limit = MAX_RESIDENT_SESSIONS if limit is None else limit
         if len(self._sessions) <= limit:
             return []
-        protected = {keep, self.session.id if self.session is not None else "", *self._running}
+        protected = {
+            keep,
+            self.session.id if self.session is not None else "",
+            self._current.id if self._current is not None else "",
+            *self._running,
+        }
         candidates = sorted(
             (
                 sid
@@ -1008,10 +1030,17 @@ class Kernel:
         return archived
 
     async def end_session(self, *, archive: bool = True):
-        session = self.session
+        """结束隐式身份调用方的「当前会话」（CLI 的 /new、退出与 shutdown）。
+
+        渠道与定时任务的会话每回合都归档快照，不需要也不应该由这里结束——它们从不写
+        ``_current``，所以并发场景下这里不会误伤别人的会话。
+        """
+        session = self._current
         if session is None:
             return None
-        self.session = None
+        self._current = None
+        if self.session is session:
+            self.session = None
         session.ended_at = now_iso()
         await self.events.emit(EventName.SESSION_END, session=session, result=None)
         self.logs.runtime_log("INFO", "会话结束", session=session.id)

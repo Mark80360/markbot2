@@ -17,6 +17,8 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
   `api.append_entry("context_providers", factory)` 注入；不要反向 import 具体渠道。
 - `extensions` 只依赖 `api`（以及库层 `memory`）；子进程一律走 `ctx.env`（`exec` / `exec_argv`）。
 - `server` 是应用服务层（HTTP 入口与后台线程），不依赖 `cli`；`cli` 只解析参数。
+- `server` 与 `cron` 同层但**只允许 `server -> cron`**（`server/http.py` 负责装配并启动
+  调度器）；`cron` 不得反向 import `server`，否则成环。`tests/test_dependencies.py` 守这条边。
 
 ## 回合不变量
 

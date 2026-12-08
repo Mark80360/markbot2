@@ -263,6 +263,26 @@ def test_no_plaintext_secrets_starts(tmp_path, monkeypatch):
     enforce_secret_policy(load_config(home=home, project_root=tmp_path))
 
 
+def test_project_settings_cannot_smuggle_plaintext_secrets(tmp_path, monkeypatch):
+    """项目 .markbot/settings.toml 的 [agent] api_key 同样会进 cfg，不能只看 config.toml。"""
+    monkeypatch.delenv(ALLOW_PLAINTEXT_ENV, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "project"
+    (project / ".markbot").mkdir(parents=True)
+    (project / ".markbot" / "settings.toml").write_text(
+        '[agent]\napi_key = "sk-project-should-not-leak"\n', encoding="utf-8"
+    )
+    cfg = load_config(home=home, project_root=project)
+    assert cfg.agent.api_key == "sk-project-should-not-leak"  # 项目覆盖仍然生效
+    with pytest.raises(PlaintextSecretsError) as info:
+        enforce_secret_policy(cfg)
+    message = str(info.value)
+    assert "agent.api_key" in message
+    assert "settings.toml" in message
+    assert "sk-project-should-not-leak" not in message
+
+
 def test_cli_chat_refuses_plaintext_secrets(tmp_path, monkeypatch, capsys):
     from markbot.cli.main import main
 

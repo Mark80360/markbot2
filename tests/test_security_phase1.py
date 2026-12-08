@@ -78,6 +78,65 @@ def test_grants_only_accept_program_names():
     assert _sanitize_grants("curl") == ([], ["curl"])
 
 
+# ------------------------------------------------------------ HTTP 路由表
+
+
+def test_only_health_and_metrics_skip_auth():
+    """免令牌的端点只有两个（都只含计数与耗时）；新增路由默认要令牌。"""
+    from markbot.server.http import _GET_ROUTES, _POST_ROUTES
+
+    public = [route.pattern for route in (*_GET_ROUTES, *_POST_ROUTES) if not route.auth]
+    assert public == [("health",), ("metrics",)]
+
+
+@pytest.mark.parametrize(
+    "method,parts,expected",
+    [
+        ("GET", ["health"], ("health",)),
+        ("GET", ["metrics"], ("metrics",)),
+        ("GET", ["projects"], ("projects",)),
+        ("GET", ["tasks"], ("tasks",)),
+        ("GET", ["tasks", "t1"], ("tasks", "t1")),
+        ("GET", ["tasks", "t1", "events"], ("tasks", "t1", "events")),
+        ("GET", ["sessions", "s1", "status"], ("sessions", "s1", "status")),
+        ("POST", ["confirm"], ("confirm",)),
+        ("POST", ["chat"], ("chat",)),
+        ("POST", ["commands"], ("commands",)),
+        ("POST", ["tasks"], ("tasks",)),
+        ("POST", ["tasks", "t1", "cancel"], ("tasks", "t1", "cancel")),
+        ("POST", ["tasks", "t1", "detach"], ("tasks", "t1", "detach")),
+        ("POST", ["sessions", "s1", "cancel"], ("sessions", "s1", "cancel")),
+    ],
+)
+def test_route_table_matches_documented_endpoints(method, parts, expected):
+    from markbot.server.http import _GET_ROUTES, _POST_ROUTES, _match
+
+    routes = _GET_ROUTES if method == "GET" else _POST_ROUTES
+    for route in routes:
+        captured = _match(route.pattern, parts)
+        if captured is not None:
+            # 动态段按顺序抓出来，拼回字面段后应与请求路径逐段相同
+            assert _match(route.pattern, parts) == [p for p in expected if p not in route.pattern]
+            return
+    raise AssertionError(f"{method} /{'/'.join(parts)} 没有匹配到任何路由")
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["tasks", "t1", "unknown"],
+        ["tasks", "t1", "events", "extra"],
+        ["chat", "extra"],
+        [],
+    ],
+)
+def test_unknown_paths_do_not_match(parts):
+    from markbot.server.http import _GET_ROUTES, _POST_ROUTES, _match
+
+    for route in (*_GET_ROUTES, *_POST_ROUTES):
+        assert _match(route.pattern, parts) is None
+
+
 # ------------------------------------------------------------ 密钥文件
 
 

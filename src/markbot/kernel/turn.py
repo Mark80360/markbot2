@@ -54,10 +54,6 @@ _CURRENT: contextvars.ContextVar[TurnContext | None] = contextvars.ContextVar(
 )
 
 
-def current_turn() -> TurnContext | None:
-    return _CURRENT.get()
-
-
 def turn_grants() -> frozenset[str]:
     turn = _CURRENT.get()
     return turn.grants if turn is not None else frozenset()
@@ -205,7 +201,6 @@ __all__ = [
     "RunGate",
     "TurnContext",
     "bind_turn",
-    "current_turn",
     "session_scope",
     "turn_grants",
     "turn_ui",

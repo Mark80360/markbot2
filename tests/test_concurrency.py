@@ -80,7 +80,6 @@ def test_kernel_run_does_not_mutate_shared_ui_or_grants(make_kernel):
     result = asyncio.run(kernel.run("hi", ui=NullUI(), grants=["curl"], new_session=True))
     assert result.stopped_reason == "completed"
     assert kernel.loop._ui is original_ui
-    assert kernel.policy._grants == set()
     assert not kernel.is_running(result.session_id)
 
 

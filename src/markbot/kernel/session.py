@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -599,21 +598,12 @@ def _redact_value(value: Any) -> Any:
     return value
 
 
-def copy_tree(src: Path, dst: Path) -> None:
-    if not Path(src).exists():
-        return
-    if Path(dst).exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst)
-
-
 __all__ = [
     "COMPACTION_PREFIX",
     "COMPACTION_SUFFIX",
     "REDACTED",
     "Session",
     "clear_registered_secrets",
-    "copy_tree",
     "new_session_id",
     "now_iso",
     "project_messages",

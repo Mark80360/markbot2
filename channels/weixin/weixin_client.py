@@ -44,6 +44,7 @@ from weixin_common import (
     VIDEO_EXTS,
     VOICE_EXTS,
     _preview,
+    _register_channel_secrets,
     base_info,
     log,
     split_weixin_message,
@@ -118,6 +119,12 @@ class WeixinClient:
     def token(self) -> str:
         return self._token
 
+    def _adopt_token(self, token: str) -> None:
+        """记下新 token 并登记脱敏：扫码登录与读取 account.json 得到的 token 都不在配置里，
+        不登记的话 gateway_log 里按值遮蔽对它们无效。"""
+        self._token = token
+        _register_channel_secrets(token)
+
     @property
     def poll_timeout_s(self) -> int:
         return self._poll_timeout_s
@@ -136,7 +143,7 @@ class WeixinClient:
             return False
         stored_token = str(data.get("token") or "").strip()
         if stored_token and not self._settings.token:
-            self._token = stored_token
+            self._adopt_token(stored_token)
         base_url = str(data.get("base_url") or "").strip().rstrip("/")
         if base_url:
             self._base_url = base_url
@@ -353,7 +360,7 @@ class WeixinClient:
                 if not token:
                     log("微信确认扫码但没有返回 bot_token")
                     return False
-                self._token = token
+                self._adopt_token(token)
                 base_url = str(data.get("baseurl") or "").strip().rstrip("/")
                 if base_url:
                     self._base_url = base_url

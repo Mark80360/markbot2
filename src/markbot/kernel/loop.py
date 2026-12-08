@@ -36,7 +36,6 @@ from markbot.kernel.providers.base import (
     ContentRejectedError,
     ModelReply,
     Provider,
-    ProviderError,
     describe_error,
 )
 from markbot.kernel.session import redact_known
@@ -732,7 +731,6 @@ class AgentLoop:
                     "相关细节可能不完整；需要时可重新提供。）"
                 )
                 payload = await self._context.build(session, self._tools.schemas())
-        raise ProviderError("模型调用失败")
 
     async def _remove_rejected_messages(self, session: Any) -> list[dict[str, Any]]:
         """定位并占位替换触发审核的消息（当前这条用户输入不参与，避免吞掉请求）。"""

@@ -185,7 +185,9 @@ def setup(api: ExtensionAPI) -> None:
             description="执行技能目录内声明的脚本",
             params=RunScriptIn,
             handler=run_skill_script,
-            capabilities=frozenset({"exec:python"}),
+            # 后缀白名单（见 handler）只允许 .py / .sh / .bash：声明必须覆盖两个解释器，
+            # 只写 exec:python 会让策略对实际会跑的 bash 视而不见
+            capabilities=frozenset({"exec:python", "exec:bash"}),
             timeout_s=120.0,
         )
     )

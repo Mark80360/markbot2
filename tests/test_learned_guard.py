@@ -121,6 +121,26 @@ def test_local_execution_uses_guard(layout):
         env.write_text(str(home / "media" / "a.png"), "x")
 
 
+def test_extra_dirs_covering_protected_are_rejected(layout):
+    """例外目录优先于受保护目录判定，覆盖受保护目录的条目必须启动即失败。"""
+    home, project = layout
+    for entry in (home, home.parent):
+        with pytest.raises(ValueError, match="覆盖了受保护目录"):
+            PathGuard.build(project, home=home, extra_writable=[str(entry)])
+        with pytest.raises(ValueError, match="覆盖了受保护目录"):
+            PathGuard.build(project, home=home, extra_readable=[str(entry)])
+
+
+def test_extra_dirs_outside_protected_still_work(layout):
+    home, project = layout
+    outside = layout[1].parent / "elsewhere"
+    guard = PathGuard.build(project, home=home, extra_writable=[str(outside)])
+    assert guard.denial(outside / "a.txt", write=True) is None
+    # 受保护目录仍然拒绝
+    assert guard.denial(home / "learned" / "x.md", write=True) is not None
+    assert guard.denial(home / "secrets.toml", write=True) is not None
+
+
 def test_fs_tool_can_write_workspace(layout):
     home, project = layout
     source = SourceSet(name="builtin", origin="builtin")
