@@ -20,6 +20,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 
@@ -160,11 +161,56 @@ def _atomic_write(path: Path, text: str) -> None:
 _PUNCT = re.compile(r"[\s，。；：、,.;:!?！？（）()\[\]【】\"'“”‘’·-]+")
 # 包含关系去重的最短长度：太短的片段（「中文」）容易误判
 DEDUP_MIN_CHARS = 8
+# replaces 模糊匹配：最短比较长度与相似度阈值。太短的条目（「用户偏好：回复用中文」）
+# 只差一两个字，模糊匹配容易替换到相邻的同类条目，因此低于该长度不做模糊匹配。
+FUZZY_MIN_CHARS = 12
+FUZZY_MIN_RATIO = 0.75
 
 
 def _canon(text: str) -> str:
     """比较用的规范形式：去掉空白与标点，统一大小写。"""
     return _PUNCT.sub("", str(text or "")).lower()
+
+
+def _locate_replace(lines: list[str], needle: str) -> tuple[list[int], str]:
+    """按 ``replaces`` 定位要替换的条目，返回 ``(命中的行号, 写后校验用的 needle)``。
+
+    三级匹配：原文片段 -> 忽略空白与标点 -> 模糊相似（只取最像的一条）。
+    模型重述旧条目时措辞不会与原文逐字相同，严格子串匹配会让整批整理失败。
+    """
+    if not needle:
+        return [], ""
+    hits = [
+        index
+        for index, line in enumerate(lines)
+        if _is_bullet(line) and needle in _clean_line(line)
+    ]
+    if hits:
+        return hits, needle
+    canon = _canon(needle)
+    if len(canon) < FUZZY_MIN_CHARS:
+        return [], needle
+    relaxed = [
+        index
+        for index, line in enumerate(lines)
+        if _is_bullet(line) and canon in _canon(_clean_line(line))
+    ]
+    if relaxed:
+        # 校验用命中的旧正文，确认它真的被替换掉了
+        return relaxed, _clean_line(lines[relaxed[0]])
+    best, best_score = -1, 0.0
+    for index, line in enumerate(lines):
+        if not _is_bullet(line):
+            continue
+        body = _canon(_clean_line(line))
+        if len(body) < FUZZY_MIN_CHARS:
+            continue
+        score = SequenceMatcher(None, canon, body).ratio()
+        if score > best_score:
+            best, best_score = index, score
+    if best >= 0 and best_score >= FUZZY_MIN_RATIO:
+        return [best], _clean_line(lines[best])
+    return [], needle
 
 
 def _merge_lines(
@@ -177,32 +223,30 @@ def _merge_lines(
     verified_by: str = "",
     sources: tuple[str, ...] | list[str] = (),
     project_rev: str = "",
+    strict_replace: bool = True,
 ) -> tuple[list[str], list[str], str, str]:
     """把一条事实并入行列表。
 
     返回 ``(新行, 被替换的旧行, needle, state)``，state 为
     ``appended`` / ``replaced`` / ``same`` / ``missing``。
-    ``replaces`` 按正文片段定位；``key`` 按元数据冲突键定位（新键直接追加）。
+    ``replaces`` 按正文片段定位（容忍标点差异与重述）；``key`` 按元数据冲突键定位。
+    ``strict_replace=False`` 时 ``replaces`` 未命中不再报错，按普通追加处理，
+    避免离线整理因为一条对不上就整批回滚。
     """
     needle = _normalize(replaces)
     entry = f"- {annotate(fact, lifespan, key=key, verified_by=verified_by,
                           sources=sources, project_rev=project_rev)}"
-    if needle:
-        hits = [
-            index
-            for index, line in enumerate(lines)
-            if _is_bullet(line) and needle in _clean_line(line)
-        ]
-        if not hits:
-            return lines, [], needle, "missing"
-    elif key:
-        hits = [
+    hits, needle = _locate_replace(lines, needle)
+    if not hits and key:
+        key_hits = [
             index
             for index, line in enumerate(lines)
             if _is_bullet(line) and split_meta(line.strip())[1].get("key") == key
         ]
-    else:
-        hits = []
+        if key_hits:
+            hits, needle = key_hits, ""
+    if not hits and needle and strict_replace:
+        return lines, [], needle, "missing"
     if hits:
         removed = [_clean_line(lines[index]) for index in hits]
         dropped = set(hits)
@@ -339,6 +383,7 @@ class MemoryStore:
         sources: tuple[str, ...] | list[str] = (),
         project_rev: str = "",
         session_id: str = "",
+        strict_replace: bool = True,
     ) -> Receipt:
         fact = _normalize(text)
         if not fact:
@@ -351,6 +396,7 @@ class MemoryStore:
             "verified_by": _normalize(verified_by),
             "sources": tuple(str(item) for item in sources),
             "project_rev": _normalize(project_rev),
+            "strict_replace": strict_replace,
         }
         if target == "wiki":
             if not _normalize(topic):

@@ -41,8 +41,8 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
 - 只保留跨会话稳定、以后仍有用的用户偏好、项目事实、决策与理由；
 - 进度播报、未确认的猜测、随时能查到的资料一律不要；
 - 同一事实只留一条；纠正旧事实时用 replaces 填旧表述，或给稳定 key 让同键旧条目被替换；
-- 输出前先对照「现有常驻记忆」：与其中某条讲的是同一件事时，用 replaces 填该条原文
-  （内容有更新就给出更新后的 text），不要再用另一种说法新增一条；
+- 输出前先对照「现有常驻记忆」与「现有 wiki 条目」：与其中某条讲的是同一件事时，
+  用 replaces 填该条原文（内容有更新就给出更新后的 text），不要再用另一种说法新增一条；
 - 项目/领域细节写 target=wiki 并给 topic（小写英文短横线）；
 - 同一流程出现两次以上时写 target=skill，topic 为技能名，steps 为可执行步骤；
   已有同名/同一件事的技能时沿用该技能名，不要另起一个新名字；
@@ -146,16 +146,31 @@ class Consolidator:
                         candidate["steps"],
                     )
                 else:
+                    kwargs = {
+                        "target": candidate["target"],
+                        "topic": candidate.get("topic", ""),
+                        "lifespan": candidate["lifespan"],
+                        "key": candidate.get("key", ""),
+                        "verified_by": "dream",
+                        "sources": sources,
+                    }
                     receipt = self.store.remember(
-                        candidate["text"],
-                        target=candidate["target"],
-                        topic=candidate.get("topic", ""),
-                        replaces=candidate.get("replaces", ""),
-                        lifespan=candidate["lifespan"],
-                        key=candidate.get("key", ""),
-                        verified_by="dream",
-                        sources=sources,
+                        candidate["text"], replaces=candidate.get("replaces", ""), **kwargs
                     )
+                    if (
+                        not receipt.ok
+                        and candidate.get("replaces")
+                        and "未找到要替换的旧内容" in receipt.message
+                    ):
+                        # 模型是凭会话摘录重述旧条目的，认不出来是常态：降级为追加，
+                        # 别为一条对不上就整批回滚、把游标永久卡住（ADR 0009 的同类取舍）
+                        _logger.warning(
+                            "记忆整理 replaces 未命中，已降级为追加 path=%s",
+                            candidate.get("topic") or "strategy/memory.md",
+                        )
+                        receipt = self.store.remember(
+                            candidate["text"], replaces="", strict_replace=False, **kwargs
+                        )
                 if not receipt.ok:
                     if "超出容量" in receipt.message:
                         # 容量不足是这条候选本身的问题，不是整批失败：回滚会让游标永远不推进，
@@ -238,7 +253,41 @@ class Consolidator:
             )
         return (
             "以下是已归档会话的摘录，请提炼可长期复用的记忆候选：\n\n"
-            f"{resident_block}{skill_block}{stale_block}{body}"
+            f"{resident_block}{skill_block}{self._wiki_block()}{stale_block}{body}"
+        )
+
+    def _wiki_block(self, chars: int = 3000, per_page: int = 8) -> str:
+        """现有 wiki 页面里的条目：模型看不到页面正文时，replaces 只能靠猜。"""
+        root = self.store.wiki_dir
+        if not root.exists():
+            return ""
+        blocks: list[str] = []
+        used = 0
+        for path in sorted(root.glob("*.md")):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            bodies = [
+                split_meta(line)[0].lstrip("-*+ ").strip()[:160]
+                for line in text.splitlines()
+                if line.lstrip().startswith(("- ", "* ", "+ "))
+            ]
+            bodies = [body for body in bodies if body][:per_page]
+            if not bodies:
+                continue
+            chunk = "- " + path.stem + "\n" + "\n".join(f"  - {body}" for body in bodies)
+            if used + len(chunk) > chars:
+                break
+            blocks.append(chunk)
+            used += len(chunk)
+        if not blocks:
+            return ""
+        return (
+            "### 现有 wiki 条目（与其中某条讲同一件事时，用 replaces 填该条原文，"
+            "并在 topic 里用上面对应的页面名，不要另起一条）\n"
+            + "\n".join(blocks)
+            + "\n\n"
         )
 
     def _resident_items(self, limit: int = 80) -> list[str]:

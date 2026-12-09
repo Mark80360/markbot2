@@ -330,6 +330,77 @@ def test_store_labels_entries_and_replaces_old_lines(tmp_path):
     assert "回复用英文" in text and "回复用中文" not in text
 
 
+def test_replace_tolerates_punctuation_and_paraphrase(tmp_path):
+    store = MemoryStore(tmp_path / "learned")
+    store.remember(
+        "Daily article 选题已写过：章鱼、Oklo 天然核反应堆",
+        target="wiki",
+        topic="daily-article-topics",
+        lifespan="permanent",
+    )
+    store.remember("Daily article 音频用 piper 合成", target="wiki", topic="daily-article-topics")
+    page = store.wiki_dir / "daily-article-topics.md"
+
+    # 标点/空格写法不同
+    relaxed = store.remember(
+        "Daily article 选题已写过：章鱼、Oklo 天然核反应堆、鲨鱼比树古老",
+        target="wiki",
+        topic="daily-article-topics",
+        replaces="Daily article 选题已写过章鱼和 Oklo天然核反应堆",
+    )
+    assert relaxed.ok and relaxed.changed and relaxed.removed
+    text = page.read_text(encoding="utf-8")
+    assert "鲨鱼比树古老" in text and text.count("Oklo") == 1
+
+    # 用自己的话重述旧条目
+    fuzzy = store.remember(
+        "Daily article 选题已写过：章鱼、Oklo 天然核反应堆、鲨鱼比树古老、水熊虫",
+        target="wiki",
+        topic="daily-article-topics",
+        replaces="Daily article 选题已写过这几个：章鱼、Oklo 天然核反应堆、鲨鱼比树古老",
+    )
+    assert fuzzy.ok and fuzzy.changed and fuzzy.removed
+    text = page.read_text(encoding="utf-8")
+    assert "水熊虫" in text and text.count("鲨鱼比树古老") == 1
+
+    # 完全不相关时仍然拒绝，交互工具才能提示模型改正
+    miss = store.remember(
+        "另一条事实",
+        target="wiki",
+        topic="daily-article-topics",
+        replaces="这条旧条目在这个页面里根本不存在",
+    )
+    assert not miss.ok and "未找到要替换的旧内容" in miss.message
+
+
+def test_consolidator_appends_when_replaces_misses(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    _write_session(home, "sess_C", [{"role": "user", "content": "文章控制在 500 字以内"}])
+    provider = _StaticProvider(
+        '[{"text": "冷知识文章正文控制在 500 字以内", "target": "wiki", '
+        '"topic": "daily-article-cold-knowledge", "lifespan": "durable", '
+        '"replaces": "原文里并不存在的旧条目"}]'
+    )
+    report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
+
+    assert report.written == 1 and report.cursor_advanced and not report.failed
+    page = learned / "memory" / "wiki" / "daily-article-cold-knowledge.md"
+    assert "500 字以内" in page.read_text(encoding="utf-8")
+
+
+def test_consolidator_prompt_lists_wiki_entries(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    MemoryStore(learned).remember("已写过：章鱼", target="wiki", topic="daily-article-topics")
+
+    prompt = Consolidator(learned, home=home, provider=_StaticProvider("[]"))._prompt(
+        [SessionBatch("sess_A", 2, 0)]
+    )
+    assert "现有 wiki 条目" in prompt
+    assert "daily-article-topics" in prompt and "已写过：章鱼" in prompt
+
+
 def test_compose_sections_drops_low_priority_with_marker():
     text = compose_sections(
         [
