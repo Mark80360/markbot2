@@ -383,6 +383,27 @@ def test_risky_reason():
     assert browser.risky_reason({"tag": "button", "type": "button", "text": "展开"}) is None
 
 
+def test_browser_runtime_is_rebuilt_after_timeout():
+    """超时后运行时必须能在下一次调用重建，而不是卡到进程重启。"""
+    runtime = browser._Runtime(browser.BrowserSettings(), {})
+
+    async def hang() -> None:
+        await asyncio.sleep(3600)
+
+    with pytest.raises(browser.BrowserError, match="超时"):
+        asyncio.run(runtime.call(hang(), 0.05))
+    assert runtime.wedged is True
+    stuck_loop = runtime.loop
+
+    async def ok() -> int:
+        return 7
+
+    assert asyncio.run(runtime.call(ok(), 5)) == 7
+    assert runtime.wedged is False
+    assert runtime.loop is not stuck_loop
+    runtime.loop.call_soon_threadsafe(runtime.loop.stop)
+
+
 def test_render_snapshot():
     data = {
         "title": "登录",

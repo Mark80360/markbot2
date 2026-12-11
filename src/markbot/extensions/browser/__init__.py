@@ -11,6 +11,8 @@
 - 浏览器跑在扩展私有的事件循环线程里（与 MCP 扩展相同的做法）：每个回合各自 ``asyncio.run``，
   Playwright 对象不能跨事件循环使用。持久化用户目录（默认 ``<home>/browser-profile``）保存登录态，
   空闲 ``idle_timeout_s`` 后关闭浏览器（登录态仍保留在用户目录里）。
+- 任一操作超时即把运行时标记为失效：下一次调用重建线程、事件循环与浏览器，
+  避免一次卡死拖到进程重启前都不可用。
 - 每个会话有自己的标签页；同一会话的操作串行执行。
 - 页面快照：可交互元素编号成 ``e1``、``e2``……（写进 ``data-markbot-ref`` 属性），模型用编号点击/输入，
   不用猜 CSS 选择器；再附上页面可见文本的开头。
@@ -261,10 +263,15 @@ class _Runtime:
         self.dirs: dict[str, Path] = {}
         self.last_used = time.monotonic()
         self._idle_task: asyncio.Task[Any] | None = None
+        # 超时后标记为失效：下一次调用重建线程、事件循环与浏览器，避免卡死一次就废掉整个进程
+        self.wedged = False
 
     # ---- 线程与事件循环
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._start_lock:
+            if self.wedged:
+                self._discard_loop()
+                self.wedged = False
             if self.loop is not None and self.thread is not None and self.thread.is_alive():
                 return self.loop
             loop = asyncio.new_event_loop()
@@ -281,6 +288,29 @@ class _Runtime:
             self.loop = loop
             return loop
 
+    def _discard_loop(self) -> None:
+        """丢弃当前线程与事件循环（调用方持有 ``_start_lock``）。
+
+        卡死的协程可能永远不返回，所以这里只做「放手」：不再复用这个循环，
+        下一次调用会在新线程里重新启动浏览器。旧线程是 daemon，进程退出不受影响。
+        """
+        loop, self.loop = self.loop, None
+        self.thread = None
+        self._idle_task = None
+        self.context = None
+        self.pw = None
+        self.pages.clear()
+        self.active.clear()
+        self.locks.clear()
+        self.blocked.clear()
+        self.downloads.clear()
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:  # noqa: BLE001 - 循环已关闭或已卡死，都不影响重建
+                pass
+        logger.info("已丢弃卡死的浏览器运行时（下一次操作会重新启动浏览器）")
+
     async def call(self, coro: Any, timeout: float) -> Any:
         """在浏览器线程里执行协程，从调用方的事件循环等待结果。"""
         loop = self._ensure_loop()
@@ -289,7 +319,12 @@ class _Runtime:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
         except asyncio.TimeoutError as exc:
             future.cancel()
-            raise BrowserError(f"浏览器操作超时（{int(timeout)}s）") from exc
+            self.wedged = True
+            logger.warning("浏览器操作超时（%ss），运行时标记为失效，下次调用会重启浏览器", int(timeout))
+            raise BrowserError(
+                f"浏览器操作超时（{int(timeout)}s），等待期间无任何响应；浏览器运行时已标记失效，"
+                "下次调用会自动重启浏览器，可以直接重试一次"
+            ) from exc
 
     # ---- 浏览器
     async def _ensure_context(self, home: Path | None) -> Any:
@@ -324,19 +359,33 @@ class _Runtime:
         try:
             self.context = await self.pw.chromium.launch_persistent_context(str(profile), **kwargs)
         except Exception as exc:
-            await self.pw.stop()
-            self.pw = None
+            await self._stop_playwright()
             raise BrowserError(
                 f"浏览器启动失败: {exc}。如果提示找不到浏览器，运行 playwright install chromium，"
                 '或在 [tools.browser] 设置 channel = "msedge" / "chrome"；'
                 "同一个 user_data_dir 同时只能被一个浏览器使用"
             ) from exc
+        except BaseException:
+            # 取消/中断（CancelledError 是 BaseException）：也要清掉半启动的 playwright，
+            # 否则残留的 driver 与浏览器会让后续每一次启动都卡住
+            await self._stop_playwright()
+            raise
         self.context.on("close", lambda *_: self._on_closed())
         await self.context.route("**/*", self._route)
         if self._idle_task is None or self._idle_task.done():
             self._idle_task = asyncio.ensure_future(self._idle_watch())
         logger.info("浏览器已启动 profile=%s headless=%s", profile, self.settings.headless)
         return self.context
+
+    async def _stop_playwright(self) -> None:
+        """尽力停掉 playwright driver，并清空 ``self.pw``（清理失败不掩盖原始错误）。"""
+        pw, self.pw = self.pw, None
+        if pw is None:
+            return
+        try:
+            await pw.stop()
+        except BaseException as exc:  # noqa: BLE001 - 清理路径，失败只记录
+            logger.warning("playwright 停止失败: %s", exc)
 
     def _on_closed(self) -> None:
         self.context = None
@@ -381,16 +430,16 @@ class _Runtime:
         self.pw = None
         self.pages.clear()
         self.active.clear()
-        try:
-            if context is not None:
+        if context is not None:
+            try:
                 await context.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if pw is not None:
+            except Exception as exc:  # noqa: BLE001 - 关不掉也要继续停 driver，但要留下证据
+                logger.warning("关闭浏览器失败（可能有残留进程占用 user_data_dir）: %s", exc)
+        if pw is not None:
+            try:
                 await pw.stop()
-        except Exception:  # noqa: BLE001
-            pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("停止 playwright 失败: %s", exc)
 
     async def close_session(self, sid: str) -> int:
         pages = self.pages.pop(sid, [])
