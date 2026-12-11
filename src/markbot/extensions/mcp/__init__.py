@@ -1,6 +1,6 @@
 """MCP 客户端扩展。
 
-对 MCP（Model Context Protocol）的接入遵循以下约定，与 nanobot 的实现保持一致：
+对 MCP（Model Context Protocol）的接入遵循以下约定，与 markbot 的实现保持一致：
 
 - 每个 MCP 工具映射为 ``mcp_<server>_<tool>``，名称进入模型前做字符清洗与 64 字符截断；
 - ``enabled_tools`` 是工具白名单：``["*"]`` 表示注册全部能力（工具/资源/提示），

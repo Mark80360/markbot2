@@ -38,7 +38,7 @@ TEXT_LIMIT = 3500
 CARD_TEXT_LIMIT = 12000
 CONFIRM_TTL_S = 180.0
 
-# 出站媒体按扩展名决定飞书消息类型（与 nanobot 对齐）。
+# 出站媒体按扩展名决定飞书消息类型（与 markbot 对齐）。
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tiff", ".tif"}
 AUDIO_EXTS = {".opus", ".ogg", ".oga"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi"}

@@ -1,4 +1,4 @@
-"""离线整理器（nanobot Dream 的等价物）。
+"""离线整理器（markbot Dream 的等价物）。
 
 数据流：``sessions/*/events.jsonl``（经 ``SessionLog`` 投影为轨迹与压缩段）-> 模型产出候选事实
 （纯 JSON）-> ``MemoryStore`` 写入。模型拿不到任何工具，也不接触文件系统，

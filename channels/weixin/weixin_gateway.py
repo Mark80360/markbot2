@@ -513,7 +513,7 @@ class Gateway:
         return f"weixin:{user_id}"
 
     def _collect_content(self, msg: dict[str, Any]) -> tuple[str, list[str]]:
-        """把 item_list 转成提示词文本与已下载的媒体路径（与 nanobot 的写法对齐）。"""
+        """把 item_list 转成提示词文本与已下载的媒体路径（与 markbot 的写法对齐）。"""
         parts: list[str] = []
         media: list[str] = []
         for item in msg.get("item_list") or []:

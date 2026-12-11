@@ -1,6 +1,6 @@
 """定时任务数据模型。
 
-参考 nanobot 的 ``CronJob`` / ``CronSchedule``，去掉渠道绑定、WebUI 元数据与
+参考 markbot 的 ``CronJob`` / ``CronSchedule``，去掉渠道绑定、WebUI 元数据与
 多进程合并逻辑：markbot 的调度只在本机一个进程里跑，到点后复用 ``Kernel``
 执行一个普通回合。
 """

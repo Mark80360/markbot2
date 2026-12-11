@@ -1,6 +1,6 @@
 """微信 iLink 客户端：HTTP 长轮询收发、扫码登录、媒体上传下载、语音转写。
 
-协议对齐 ``@tencent-weixin/openclaw-weixin`` v2.4.6（与 nanobot 的 weixin 渠道一致）：
+协议对齐 ``@tencent-weixin/openclaw-weixin`` v2.4.6（与 markbot 的 weixin 渠道一致）：
 
 - 登录：``ilink/bot/get_bot_qrcode`` + ``ilink/bot/get_qrcode_status`` 轮询扫码状态；
 - 收消息：``ilink/bot/getupdates`` 长轮询，返回 ``msgs`` 与新的 ``get_updates_buf``；

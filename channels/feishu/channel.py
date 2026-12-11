@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """飞书渠道：飞书事件 → MarkBot HTTP /chat → 飞书消息。
 
-功能参考 nanobot 的飞书渠道：
+功能参考 markbot 的飞书渠道：
 - 文本 / 富文本(post) / 卡片(interactive) / 分享卡片解析；
 - 图片、文件、语音下载到本地，路径写进提示词交给 agent；
 - 入站语音可选调用 /audio/transcriptions 转写，结果随提示词一起交给 agent；

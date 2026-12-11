@@ -116,13 +116,13 @@ def _string_list(value: object) -> list[str]:
 
 
 def _requirements(data: dict[str, Any]) -> dict[str, Any]:
-    """读取 ``requires``；兼容 ``metadata.markbot`` / ``metadata.nanobot``。"""
+    """读取 ``requires``；兼容 ``metadata.markbot`` / ``metadata.markbot``。"""
     requires = data.get("requires")
     if isinstance(requires, dict):
         return requires
     metadata = data.get("metadata")
     if isinstance(metadata, dict):
-        for key in ("markbot", "nanobot"):
+        for key in ("markbot", "markbot"):
             payload = metadata.get(key)
             if isinstance(payload, dict) and isinstance(payload.get("requires"), dict):
                 return payload["requires"]

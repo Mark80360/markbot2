@@ -1,6 +1,6 @@
 """微信个人号渠道公共部分：常量、日志、MarkBot home、本机令牌与文本处理。
 
-协议参考 nanobot 的 weixin 渠道（iLink HTTP 长轮询，``@tencent-weixin/openclaw-weixin``
+协议参考 markbot 的 weixin 渠道（iLink HTTP 长轮询，``@tencent-weixin/openclaw-weixin``
 v2.4.6）。渠道是独立进程，不 import markbot 的 kernel，只复用日志与本机令牌。
 """
 
@@ -179,7 +179,7 @@ def _string_list(value: Any) -> tuple[str, ...]:
 
 # ---------------------------------------------------------------- 出站文本
 def sanitize_weixin_markdown(content: str) -> str:
-    """去掉微信客户端渲染很差的写法（与 nanobot 的 sanitize 对齐）。
+    """去掉微信客户端渲染很差的写法（与 markbot 的 sanitize 对齐）。
 
     微信把普通文本里的裸尖括号当标记，可能把它后面的内容整段吞掉，所以代码块之外
     一律换成全角；代码块与行内代码保持原样，避免破坏内容。

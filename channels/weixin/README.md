@@ -1,7 +1,7 @@
 # 微信个人号渠道
 
 把个人微信的消息转发给 MarkBot，并把回复发回微信。协议对齐
-`@tencent-weixin/openclaw-weixin` v2.4.6（与 nanobot 的 weixin 渠道一致）：
+`@tencent-weixin/openclaw-weixin` v2.4.6（与 markbot 的 weixin 渠道一致）：
 iLink HTTP 长轮询，不需要公网地址，也不需要本地微信客户端。
 
 ```text
