@@ -401,10 +401,13 @@ def execute_chat(
         turn_ui = None
         hook_url, _ = _hook_url(confirm_hook)
         if hook_url:
+            # 确认等待必须短于工具超时：否则工具先在 60s 超时返回，用户随后回复也没人接收
+            tool_timeout = float(getattr(kernel.config.agent, "tool_timeout_s", 60.0) or 60.0)
             turn_ui = _ChatConfirmUI(
                 hook_url,
                 str(confirm_hook.get("chat_id") or ""),
                 str(confirm_hook.get("user_id") or ""),
+                timeout_s=max(10.0, tool_timeout - 10.0),
                 token=auth_token,
             )
         # 渠道把“主动发消息”的回调地址带进来，cron 工具据此决定结果投递到哪

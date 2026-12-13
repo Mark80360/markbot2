@@ -746,6 +746,22 @@ class MemoryStore:
     def skill_path(self, name: str) -> Path:
         return self.root / "skills" / _skill_slug(name) / "SKILL.md"
 
+    def read_page(self, topic: str) -> dict:
+        """读取 wiki 页正文（``topic`` 按 slug 归一）；空 ``topic`` 读常驻记忆。
+
+        学习层对文件工具不开放，模型只能靠 ``memory_search`` 的片段拼凑整页内容，
+        于是反复去 ``cat``/``read_file`` 被权限策略拒绝。这里提供唯一的整页读取入口。
+        """
+        if not _normalize(topic):
+            text = self._read_or_empty(self.resident_path)
+            return {"path": RESIDENT_REL, "topic": "", "text": text}
+        slug = _slug(topic)
+        rel = f"{WIKI_REL}/{slug}.md"
+        path = self.root / rel
+        if not allowed_path(rel) or not path.exists():
+            return {"path": rel, "topic": slug, "text": ""}
+        return {"path": rel, "topic": slug, "text": self._read(path)}
+
     @_learned_locked
     def remember_skill(
         self,

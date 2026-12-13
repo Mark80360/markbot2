@@ -113,7 +113,16 @@ def scratch_dir(env: Any, session: Any) -> Path | None:
     session_id = getattr(session, "id", None)
     if home is None or not session_id:
         return None
-    return Path(home) / "sessions" / str(session_id) / "scratch"
+    path = Path(home) / "sessions" / str(session_id) / "scratch"
+    # <env> 里承诺了这个目录可读写，模型会直接 cd 进去；不存在就等于骗它一次
+    # （2026-12-12/13 的定时任务都撞过 cd: .../scratch: 没有那个文件或目录）。
+    # 子代理会话不落盘（events_dir=None），也不要替它建目录。
+    if getattr(session, "persists_events", False):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return path
 
 
 # 对话渠道能力说明：模型不知道自己在哪个渠道时，会臆测「不能发图片」（2026-11-23 日志）

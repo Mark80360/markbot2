@@ -57,6 +57,13 @@ class ForgetIn(BaseModel):
     topic: str = Field(default="", description="删除整个 wiki 页（与 text 二选一）")
 
 
+class ReadIn(BaseModel):
+    topic: str = Field(
+        default="",
+        description="wiki 页名（如 daily-article-workspace，也接受 memory/wiki/xxx.md）；留空读常驻记忆",
+    )
+
+
 class EmptyIn(BaseModel):
     pass
 
@@ -219,11 +226,27 @@ def setup(api: ExtensionAPI) -> None:
             location = hit["path"] + (f":{hit['line']}" if hit["line"] else "")
             line = f"- [{label}] {location} — {hit['text']}"
             if used + len(line) > MAX_SEARCH_CHARS:
-                lines.append("…（结果已截断，可用 read_file 精读）")
+                lines.append("…（结果已截断，可用 memory_read 读整页）")
                 break
             lines.append(line)
             used += len(line)
         return ToolResult(content="\n".join(lines), details={"hits": hits})
+
+    async def read(ctx, args: ReadIn) -> ToolResult:
+        if _memory_off(ctx):
+            return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
+        store = _store(ctx)
+        if store is None:
+            return ToolResult.error("当前会话没有长期记忆目录（learned/）")
+        topic = args.topic.strip()
+        if "/" in topic:
+            # 也接受 memory_search 返回的路径写法
+            topic = topic.rsplit("/", 1)[-1]
+            topic = topic[:-3] if topic.endswith(".md") else topic
+        page = store.read_page(topic)
+        if not page["text"]:
+            return ToolResult.error(f"未找到记忆页: {topic or '常驻记忆'}")
+        return ToolResult(content=f"{page['path']}\n\n{page['text']}", details=page)
 
     async def forget(ctx, args: ForgetIn) -> ToolResult:
         if _memory_off(ctx):
@@ -310,6 +333,17 @@ def setup(api: ExtensionAPI) -> None:
             description="检索已沉淀的长期记忆与 wiki 页，返回命中路径与片段",
             params=SearchIn,
             handler=search,
+        )
+    )
+    api.register_tool(
+        Tool(
+            name="memory_read",
+            description=(
+                "读取一页长期记忆的完整正文（wiki 页或常驻记忆）。"
+                "memory_search 只给片段；需要看全文时用这个，不要用 read_file/cat 直接读 learned/ 下的文件"
+            ),
+            params=ReadIn,
+            handler=read,
         )
     )
     api.register_tool(

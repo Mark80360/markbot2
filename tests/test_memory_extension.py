@@ -48,6 +48,7 @@ def test_memory_tools_require_learned_dir(tmp_path):
         "memory_search": {"query": "x"},
         "memory_forget": {"text": "x"},
         "memory_status": {},
+        "memory_read": {"topic": "x"},
     }
     for name, kwargs in calls.items():
         result = _call(tools[name], ctx, **kwargs)
@@ -108,6 +109,14 @@ def test_remember_search_status_and_duplicates(tmp_path):
     status = _call(tools["memory_status"], ctx)
     assert "常驻记忆" in status.content
     assert status.details["resident"]["chars"] > 0
+
+    # 整页读取：memory_search 只给片段，memory_read 才能拿到全文
+    page = _call(tools["memory_read"], ctx, topic="发布")
+    assert not page.is_error
+    assert "蓝绿发布" in page.content
+    resident = _call(tools["memory_read"], ctx, topic="")
+    assert "用户喜欢简洁回答" in resident.content
+    assert _call(tools["memory_read"], ctx, topic="没有这一页").is_error
 
 
 def test_remember_skill_requires_topic_and_steps(tmp_path):

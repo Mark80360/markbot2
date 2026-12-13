@@ -12,7 +12,8 @@
   Playwright 对象不能跨事件循环使用。持久化用户目录（默认 ``<home>/browser-profile``）保存登录态，
   空闲 ``idle_timeout_s`` 后关闭浏览器（登录态仍保留在用户目录里）。
 - 任一操作超时即把运行时标记为失效：下一次调用重建线程、事件循环与浏览器，
-  避免一次卡死拖到进程重启前都不可用。
+  避免一次卡死拖到进程重启前都不可用；重建前会在有界时间内关掉旧浏览器，
+  否则旧 chromium 占着 user_data_dir 的 profile 锁，新启动会同样卡死。
 - 每个会话有自己的标签页；同一会话的操作串行执行。
 - 页面快照：可交互元素编号成 ``e1``、``e2``……（写进 ``data-markbot-ref`` 属性），模型用编号点击/输入，
   不用猜 CSS 选择器；再附上页面可见文本的开头。
@@ -246,6 +247,24 @@ class BrowserError(RuntimeError):
     pass
 
 
+# 回收旧运行时的上限：比工具超时小得多，避免把「已卡死」拖成第二次超时
+SHUTDOWN_TIMEOUT_S = 4.0
+
+
+async def _close_runtime(context: Any, pw: Any) -> None:
+    """关闭被丢弃的浏览器与 playwright（清理失败只记录，不掩盖调用方的结果）。"""
+    if context is not None:
+        try:
+            await context.close()
+        except Exception as exc:  # noqa: BLE001 - 清理路径
+            logger.warning("关闭旧浏览器失败（可能有残留进程占用 user_data_dir）: %s", exc)
+    if pw is not None:
+        try:
+            await pw.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("停止旧 playwright 失败: %s", exc)
+
+
 class _Runtime:
     def __init__(self, settings: BrowserSettings, config: Any) -> None:
         self.settings = settings
@@ -265,6 +284,9 @@ class _Runtime:
         self._idle_task: asyncio.Task[Any] | None = None
         # 超时后标记为失效：下一次调用重建线程、事件循环与浏览器，避免卡死一次就废掉整个进程
         self.wedged = False
+        # 被丢弃但还没关掉的旧运行时：(事件循环, context, playwright)。
+        # 必须真的关掉，否则旧 chromium 会一直占着 user_data_dir 的 profile 锁。
+        self._retiring: list[tuple[Any, Any, Any]] = []
 
     # ---- 线程与事件循环
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -274,13 +296,22 @@ class _Runtime:
                 self.wedged = False
             if self.loop is not None and self.thread is not None and self.thread.is_alive():
                 return self.loop
+            if self.loop is not None:
+                # 线程已退出但 context/pw 还挂着：先回收，避免旧浏览器继续占 profile 锁
+                self._discard_loop()
             loop = asyncio.new_event_loop()
             ready = threading.Event()
 
             def run() -> None:
                 asyncio.set_event_loop(loop)
                 ready.set()
-                loop.run_forever()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:  # noqa: BLE001 - 关循环失败不影响进程
+                        pass
 
             self.thread = threading.Thread(target=run, daemon=True, name="markbot-browser")
             self.thread.start()
@@ -293,8 +324,10 @@ class _Runtime:
 
         卡死的协程可能永远不返回，所以这里只做「放手」：不再复用这个循环，
         下一次调用会在新线程里重新启动浏览器。旧线程是 daemon，进程退出不受影响。
+        旧的浏览器与 playwright 交给 :meth:`_reap_retired` 在有界时间内真正关掉。
         """
         loop, self.loop = self.loop, None
+        context, pw = self.context, self.pw
         self.thread = None
         self._idle_task = None
         self.context = None
@@ -305,15 +338,40 @@ class _Runtime:
         self.blocked.clear()
         self.downloads.clear()
         if loop is not None:
-            try:
-                loop.call_soon_threadsafe(loop.stop)
-            except Exception:  # noqa: BLE001 - 循环已关闭或已卡死，都不影响重建
-                pass
+            self._retiring.append((loop, context, pw))
         logger.info("已丢弃卡死的浏览器运行时（下一次操作会重新启动浏览器）")
+
+    async def _reap_retired(self) -> None:
+        """在旧循环里关掉被丢弃的浏览器，再停掉那个循环（有界等待，不阻塞调用方）。
+
+        不关的话，旧 chromium 会继续占用 ``user_data_dir`` 的 profile 锁，
+        下一次 ``launch_persistent_context`` 就会一直卡住——2026-12-11 起连续两天
+        每次 ``browser_open`` 都恰好 60s 超时就是这个原因。
+        """
+        while self._retiring:
+            loop, context, pw = self._retiring.pop(0)
+            if loop.is_closed():
+                continue
+            if loop.is_running():
+                try:
+                    future = asyncio.run_coroutine_threadsafe(_close_runtime(context, pw), loop)
+                    await asyncio.wait_for(asyncio.wrap_future(future), SHUTDOWN_TIMEOUT_S)
+                except Exception as exc:  # noqa: BLE001 - 循环卡死也要继续重建
+                    logger.warning("关闭旧浏览器运行时失败（%s），继续重建", exc)
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except Exception:  # noqa: BLE001 - 循环已关闭或已卡死，都不影响重建
+                    pass
+            else:
+                try:
+                    loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def call(self, coro: Any, timeout: float) -> Any:
         """在浏览器线程里执行协程，从调用方的事件循环等待结果。"""
         loop = self._ensure_loop()
+        await self._reap_retired()
         future = asyncio.run_coroutine_threadsafe(coro, loop)
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
@@ -322,8 +380,10 @@ class _Runtime:
             self.wedged = True
             logger.warning("浏览器操作超时（%ss），运行时标记为失效，下次调用会重启浏览器", int(timeout))
             raise BrowserError(
-                f"浏览器操作超时（{int(timeout)}s），等待期间无任何响应；浏览器运行时已标记失效，"
-                "下次调用会自动重启浏览器，可以直接重试一次"
+                f"浏览器操作超时（{int(timeout)}s），等待期间无任何响应。已回收运行时，"
+                "下一次调用会重启浏览器；若重启后仍超时，说明环境本身有问题"
+                "（残留 chromium 占着 user_data_dir，或 headless=false 时没有可用的 Xvfb/DISPLAY），"
+                "请先人工排查，不要连续重试"
             ) from exc
 
     # ---- 浏览器
@@ -355,6 +415,14 @@ class _Runtime:
             kwargs["proxy"] = {"server": self.settings.proxy}
         if not self.settings.headless and self.settings.display:
             kwargs["env"] = {**os.environ, "DISPLAY": str(self.settings.display)}
+        # 启动前先留一条诊断：卡在这里时日志里至少能看到用的哪个 profile / 显示
+        logger.info(
+            "正在启动浏览器 profile=%s channel=%s headless=%s display=%s",
+            profile,
+            self.settings.channel or "-",
+            self.settings.headless,
+            kwargs.get("env", {}).get("DISPLAY", os.environ.get("DISPLAY", "-")),
+        )
         self.pw = await async_playwright().start()
         try:
             self.context = await self.pw.chromium.launch_persistent_context(str(profile), **kwargs)

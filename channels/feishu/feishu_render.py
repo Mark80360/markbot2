@@ -13,7 +13,6 @@ from feishu_parse import (
     _extract_interactive_content,
 )
 
-
 # ---------------------------------------------------------------- Markdown → 飞书
 _TABLE_RE = re.compile(
     r"((?:^[ \t]*\|.+\|[ \t]*\n)(?:^[ \t]*\|[-:\s|]+\|[ \t]*\n)(?:^[ \t]*\|.+\|[ \t]*\n?)+)",
@@ -102,6 +101,17 @@ def _split_headings(content: str) -> list[dict[str, Any]]:
     return elements or [{"tag": "markdown", "content": content}]
 
 
+def _collapse_blank_lines(content: str) -> str:
+    """把连续空行压成一个（跳过代码块），避免飞书消息中间出现大片空白。"""
+    parts = _CODE_BLOCK_RE.split(content)
+    for index in range(0, len(parts), 2):
+        part = parts[index]
+        while "\n\n\n" in part:
+            part = part.replace("\n\n\n", "\n\n")
+        parts[index] = part
+    return "".join(parts)
+
+
 def images_to_links(content: str) -> str:
     """把外链 Markdown 图片改成普通链接。
 
@@ -118,7 +128,7 @@ def images_to_links(content: str) -> str:
 
 
 def _build_card_elements(content: str) -> list[dict[str, Any]]:
-    content = images_to_links(content)
+    content = _collapse_blank_lines(images_to_links(content))
     protected = content
     code_blocks: list[str] = []
     for match in _CODE_BLOCK_RE.finditer(content):
@@ -191,7 +201,7 @@ def _detect_msg_format(content: str) -> str:
 
 def _markdown_to_post(content: str) -> str:
     paragraphs: list[list[dict[str, Any]]] = []
-    for line in content.strip().split("\n"):
+    for line in _collapse_blank_lines(content).strip().split("\n"):
         elements: list[dict[str, Any]] = []
         last_end = 0
         for match in _MD_LINK_RE.finditer(line):

@@ -508,7 +508,7 @@ class AgentLoop:
             if task is not None and hasattr(task, "uncancel"):
                 task.uncancel()
             result = TurnResult(
-                text="".join(delivered).strip(),
+                text=self._stream_text(delivered),
                 tool_calls=tool_calls_made,
                 stopped_reason="cancelled",
                 error="已被用户取消",
@@ -519,7 +519,7 @@ class AgentLoop:
         except Exception as exc:  # noqa: BLE001 - 顶层必须兜住
             result = TurnResult(
                 # 流式阶段已经交付给用户的文本不能因为随后报错而丢掉。
-                text="".join(delivered).strip(),
+                text=self._stream_text(delivered),
                 tool_calls=tool_calls_made,
                 # 内容审核拒绝且恢复失败：单独标出，Kernel 会换新会话避免该会话永久不可用
                 stopped_reason="moderation" if isinstance(exc, ContentRejectedError) else "error",
@@ -559,15 +559,33 @@ class AgentLoop:
     @staticmethod
     def _step_stream(deliver: Any, delivered: list[str]) -> Any:
         """本步的流式回调：前面已有输出时，本步第一段文本前补一个空行分隔。"""
-        pending_separator = [bool("".join(delivered).strip())]
+        text = "".join(delivered)
+        # 上一步正文常常本来就以换行结尾，再硬补 "\n\n" 会叠成 3~7 个连续空行
+        # （2026-12-13 14:44 飞书那条回复就是这样）。已有分隔就不再补。
+        if not text.strip() or text.endswith("\n\n"):
+            separator = ""
+        elif text.endswith("\n"):
+            separator = "\n"
+        else:
+            separator = "\n\n"
+        pending_separator: list[str | None] = [separator]
 
         def on_step_delta(chunk: str) -> None:
-            if pending_separator[0] and chunk:
-                pending_separator[0] = False
-                deliver("\n\n")
+            if chunk and pending_separator[0] is not None:
+                separator, pending_separator[0] = pending_separator[0], None
+                if separator:
+                    deliver(separator)
             deliver(chunk)
 
         return on_step_delta
+
+    @staticmethod
+    def _stream_text(delivered: list[str]) -> str:
+        """流式累计文本收敛成最终答复：连续空行压成一个，去掉首尾空白。"""
+        text = "".join(delivered)
+        while "\n\n\n" in text:
+            text = text.replace("\n\n\n", "\n\n")
+        return text.strip()
 
     @staticmethod
     def _finalize_tool_slots(slots: list[ToolResult | None]) -> list[ToolResult]:
