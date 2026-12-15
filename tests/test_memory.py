@@ -6,6 +6,9 @@ import os
 import subprocess
 import sys
 from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
 
 from markbot.kernel.compaction import spill_tool_result
 from markbot.kernel.context import Section, compose_sections
@@ -456,6 +459,29 @@ def test_restore_snapshot_previews_before_writing(tmp_path):
     restore_snapshot(home, learned)
     text = store.resident_path.read_text(encoding="utf-8")
     assert "回复用中文" in text and "回复用英文" not in text
+
+
+def test_snapshot_read_failure_is_not_silently_skipped(tmp_path, monkeypatch):
+    """快照读失败必须中止整理：跳过会让回滚把原文件当成「本轮新建」删掉。"""
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    store.remember("用户偏好：回复用中文")
+    target = store.resident_path.resolve()
+    original = target.read_bytes()
+
+    consolidator = Consolidator(learned, home=home, provider=_StaticProvider("[]"))
+    real_read = Path.read_text
+
+    def flaky(self, *args, **kwargs):
+        if Path(self).resolve() == target:
+            raise OSError("文件被占用")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    with pytest.raises(OSError):
+        consolidator._snapshot()
+    assert target.read_bytes() == original
 
 
 def test_provenance_and_key_conflict_replacement(tmp_path):

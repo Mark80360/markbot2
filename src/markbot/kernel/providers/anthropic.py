@@ -186,6 +186,8 @@ class _AnthropicStream:
         self.text: list[str] = []
         self.tools: dict[int, dict[str, str]] = {}
         self.usage: dict[str, int] = {}
+        # 收到 message_stop 才说明这是一条完整的流；连接提前关闭时保持 False
+        self.finished = False
 
     @staticmethod
     def _index(event: dict[str, Any]) -> int:
@@ -200,6 +202,8 @@ class _AnthropicStream:
             raise stream_error(event.get("error"))
         if kind == "message_start":
             self.usage.update(int_items((event.get("message") or {}).get("usage")))
+        elif kind == "message_stop":
+            self.finished = True
         elif kind == "message_delta":
             self.usage.update(int_items(event.get("usage")))
         elif kind == "content_block_start":

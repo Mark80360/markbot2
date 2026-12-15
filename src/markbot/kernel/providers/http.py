@@ -48,6 +48,19 @@ class StreamAccumulator(Protocol):
         """流结束后的完整回复；什么都没收到时返回 ``None``（按「模型返回为空」重试）。"""
         ...
 
+    @property
+    def finished(self) -> bool:
+        """是否收到了协议级结束事件（finish_reason / message_stop）。
+
+        连接被提前正常关闭时该值为 ``False``，已累积的内容不能当作完整回复。
+        """
+        ...
+
+
+def _is_done_line(line: str) -> bool:
+    """OpenAI 流式协议的结束标记行（``data: [DONE]``）。"""
+    return line.startswith("data:") and line[5:].strip() == "[DONE]"
+
 
 def sse_event(line: str) -> dict[str, Any] | None:
     """解析一行 SSE：返回事件 JSON；``[DONE]``、空行、非 data 行返回 ``None``。"""
@@ -235,7 +248,11 @@ async def stream_sse(
                             retry_after = _retry_after(resp)
                             min_delay_s = RATE_LIMIT_MIN_DELAY_S
                     else:
+                        saw_done = False
                         async for line in resp.aiter_lines():
+                            if _is_done_line(line):
+                                saw_done = True
+                                continue
                             event = sse_event(line)
                             if event is None:
                                 continue
@@ -245,8 +262,17 @@ async def stream_sse(
                                 on_delta(text)
                         reply = acc.result()
                         if reply is not None:
-                            return reply
-                        last_error = "模型返回为空"
+                            if saw_done or acc.finished:
+                                return reply
+                            # 连接正常关闭但没有结束事件：内容可能被服务端截断，
+                            # 不能当成完整回复交给用户
+                            if emitted:
+                                raise ProviderError(
+                                    "流式输出不完整：连接在结束事件前关闭，已输出内容无法重放"
+                                )
+                            last_error = "流式输出不完整：缺少结束事件"
+                        else:
+                            last_error = "模型返回为空"
         except RETRYABLE_EXC as exc:
             if emitted:
                 raise ProviderError(

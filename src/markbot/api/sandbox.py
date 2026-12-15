@@ -48,7 +48,15 @@ class ProcessResult:
             text = f"{text}\n[stderr]\n{self.stderr}" if text else self.stderr
         if self.timed_out:
             text += "\n[timeout]"
-        return text[:limit]
+        total = len(text)
+        if total <= limit:
+            return text
+        # 静默截断会让模型把半截输出当成完整结果：把真实总长和截断位置说清楚
+        return (
+            f"{text[:limit]}\n"
+            f"[输出已截断：总长 {total} 字符，这里只显示前 {limit} 字符。"
+            "需要完整内容时缩小命令范围，或把输出重定向到文件后用 read_file 分段读取]"
+        )
 
 
 def build_env(

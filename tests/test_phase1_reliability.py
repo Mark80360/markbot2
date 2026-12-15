@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import threading
 import time
 from pathlib import Path
@@ -317,6 +318,135 @@ def test_restart_marks_running_tasks_interrupted(tmp_path):
 def test_events_for_unknown_task(tmp_path):
     manager, _ = _manager(tmp_path, lambda *a: None)
     assert manager.events("task_missing") is None
+
+
+def test_persist_cannot_regress_completed_state(tmp_path, monkeypatch):
+    """旧快照晚于终态落盘时，磁盘状态不能退回 running（重启会被误报中断）。"""
+    import markbot.server.tasks as tasks_module
+
+    manager, _ = _manager(tmp_path, lambda *a: None)
+    record = tasks_module.TaskRecord(
+        task_id="task_race",
+        session_id="s",
+        prompt_preview="p",
+        created_at=time.time(),
+        state="running",
+        started_at=time.time(),
+    )
+    with manager._cond:
+        manager._records[record.task_id] = record
+        manager._events[record.task_id] = []
+        manager._last_poll[record.task_id] = time.time()
+
+    original = tasks_module.os.replace
+    first = {"pending": True}
+
+    def slow_replace(src, dst):
+        if first["pending"]:
+            first["pending"] = False
+            time.sleep(0.3)  # 让 detach 的快照卡在替换前
+        return original(src, dst)
+
+    monkeypatch.setattr(tasks_module.os, "replace", slow_replace)
+    worker = threading.Thread(target=manager.detach, args=(record.task_id,))
+    worker.start()
+    time.sleep(0.05)
+    manager._finish(
+        record.task_id, state="completed", text="done", error=None, stopped_reason="completed"
+    )
+    worker.join()
+
+    on_disk = json.loads(
+        (tmp_path / "home" / "tasks" / "task_race.json").read_text(encoding="utf-8")
+    )
+    assert on_disk["state"] == "completed"
+
+
+def test_recover_keeps_active_task_beyond_recent_200(tmp_path):
+    """活动任务不能被最近的 200 条历史记录挤出恢复集合。"""
+    import markbot.server.tasks as tasks_module
+
+    task_dir = tmp_path / "home" / "tasks"
+    task_dir.mkdir(parents=True)
+    now = time.time()
+    for index in range(205):
+        record = tasks_module.TaskRecord(
+            task_id=f"task_{index:04d}",
+            session_id="s",
+            prompt_preview=f"p{index}",
+            created_at=now - 300 + index,
+            state="running" if index == 0 else "completed",
+            finished_at=None if index == 0 else now,
+        )
+        (task_dir / f"task_{index:04d}.json").write_text(
+            json.dumps(record.as_dict()), encoding="utf-8"
+        )
+
+    manager, _ = _manager(tmp_path, lambda *a: None)
+    recovered = manager.get("task_0000")
+    assert recovered is not None and recovered.state == "interrupted"
+    assert any(item.task_id == "task_0000" for item in manager.recovered)
+
+
+def test_finished_task_with_dead_client_is_redelivered(tmp_path, monkeypatch):
+    """渠道在上次轮询后崩溃：结束后没人取 done，补投窗口到期就把结果推回去。"""
+    import markbot.server.tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "UNCLAIMED_AFTER_S", 1.0)
+
+    def runner(record, args, on_delta, on_event):
+        time.sleep(0.05)
+        return _Result(text="补投结果", stopped_reason="completed", error=None,
+                       session_id=record.session_id)
+
+    manager, delivered = _manager(tmp_path, runner)
+    record = manager.submit(prompt="x", session_id="s",
+                            notify={"url": "http://127.0.0.1:1/notify", "chat_id": "oc_dead"})
+    _wait_state(manager, record.task_id)
+    assert delivered == []  # 结束瞬间仍以为客户端在等
+    assert _wait_for(lambda: delivered)  # 窗口到期后补投
+    assert "补投结果" in delivered[0][1]
+
+
+def test_restart_redelivers_finished_but_undelivered_task(tmp_path):
+    """上次进程退出时结果没送到：重启后补投，而不是永久丢失。"""
+    import markbot.server.tasks as tasks_module
+
+    task_dir = tmp_path / "home" / "tasks"
+    task_dir.mkdir(parents=True)
+    now = time.time()
+    record = tasks_module.TaskRecord(
+        task_id="task_done",
+        session_id="s",
+        prompt_preview="p",
+        created_at=now - 10,
+        state="completed",
+        finished_at=now - 5,
+        text="之前没送到",
+        notify={"url": "http://127.0.0.1:1/notify", "chat_id": "oc_x"},
+    )
+    (task_dir / "task_done.json").write_text(json.dumps(record.as_dict()), encoding="utf-8")
+
+    manager, delivered = _manager(tmp_path, lambda *a: None)
+    assert [item.task_id for item in manager.pending_delivery] == ["task_done"]
+    assert manager.notify_recovered() == 1
+    assert "之前没送到" in delivered[0][1]
+
+
+def test_cron_reports_degraded_when_store_unreadable(tmp_path):
+    """调度线程活着但任务文件持续读不出来：健康状态必须是 degraded。"""
+    store = tmp_path / "cron" / "jobs.json"
+    store.parent.mkdir(parents=True)
+    store.write_text('{"version": 1, "jobs": []}', encoding="utf-8")
+    cron = CronService(store, max_delay_s=0.05)
+    cron.start_in_thread()
+    try:
+        assert _wait_for(lambda: cron._last_scan_ok is not None)
+        store.write_text("{ 坏文件", encoding="utf-8")
+        assert _wait_for(lambda: cron.health()["state"] == "degraded")
+        assert cron.is_running()
+    finally:
+        cron.stop()
 
 
 def test_parse_chat_request_validation():

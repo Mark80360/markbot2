@@ -12,9 +12,10 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from markbot.cron.types import (
@@ -31,6 +32,9 @@ from markbot.cron.types import (
 logger = logging.getLogger("markbot.cron")
 
 CronCallback = Callable[[CronJob], Awaitable[str]]
+
+# 连续读失败达到这个次数就认为调度已停摆，健康检查标 degraded
+LOAD_FAILURE_THRESHOLD = 3
 
 _SERVICE: "CronService | None" = None
 
@@ -123,6 +127,10 @@ class CronService:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
+        # 任务文件持续读不出来时线程还活着，但业务已经停摆：健康检查要能看见
+        self._load_failures = 0
+        self._last_load_error = ""
+        self._last_scan_ok: float | None = None
 
     # ------------------------------------------------------------- persistence
     @property
@@ -345,6 +353,28 @@ class CronService:
         thread = self._thread
         return thread is not None and thread.is_alive() and not self._stop_requested
 
+    def health(self) -> dict[str, Any]:
+        """调度器健康：线程活着不代表还能读任务，持续读取失败要标成 degraded。"""
+        with self._lock:
+            degraded = self._load_failures >= LOAD_FAILURE_THRESHOLD
+            return {
+                "state": "degraded" if degraded else ("ok" if self.is_running() else "down"),
+                "load_failures": self._load_failures,
+                "last_load_error": self._last_load_error,
+                "last_scan_ok": self._last_scan_ok,
+            }
+
+    def _note_load_ok(self) -> None:
+        with self._lock:
+            self._load_failures = 0
+            self._last_load_error = ""
+            self._last_scan_ok = time.time()
+
+    def _note_load_failure(self, exc: Exception) -> None:
+        with self._lock:
+            self._load_failures += 1
+            self._last_load_error = f"{type(exc).__name__}: {exc}"
+
     def running_jobs(self) -> list[str]:
         return sorted(self._inflight)
 
@@ -384,7 +414,8 @@ class CronService:
         self._running = True
         try:
             self._resume_jobs()
-        except CronStoreError:
+        except CronStoreError as exc:
+            self._note_load_failure(exc)
             logger.exception("定时任务文件读取失败，调度器未启动")
             self._running = False
             return
@@ -393,9 +424,12 @@ class CronService:
             while self._running and not self._stop_requested:
                 try:
                     delay = self._next_delay_s()
-                except CronStoreError:
+                except CronStoreError as exc:
+                    self._note_load_failure(exc)
                     logger.exception("定时任务文件读取失败，稍后重试")
                     delay = self.max_delay_s
+                else:
+                    self._note_load_ok()
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=delay)
                 except asyncio.TimeoutError:

@@ -134,7 +134,14 @@ class Consolidator:
 
         # 模型调用不占锁；只有落盘/回滚阶段与聊天串行，并与其它进程的学习层写入互斥
         with self._apply_guard(), learned_write_lock(self.store.root):
-            snapshot = self._snapshot()
+            try:
+                snapshot = self._snapshot()
+            except OSError as exc:
+                # 快照不完整就没法保证回滚能还原：宁可不写，也不制造删不掉的半成品
+                _logger.warning("记忆快照失败，本轮不写入 sessions=%d error=%s", len(batches), exc)
+                return ConsolidateReport(
+                    sessions=len(batches), incomplete=f"记忆快照失败，未写入: {exc}"
+                )
             self._write_plan(batches, candidates)
             report = ConsolidateReport(sessions=len(batches))
             sources = tuple(batch.session_id for batch in batches)
@@ -367,7 +374,8 @@ class Consolidator:
             except FileNotFoundError:
                 files[rel] = None
             except OSError as exc:
-                _logger.warning("记忆快照读取失败 path=%s error=%s", rel, exc)
+                # 跳过会让 _restore 把「快照里没有」当成「本轮新建」而删掉原文件
+                raise OSError(f"记忆快照读取失败 path={rel}: {exc}") from exc
         present = {rel: text for rel, text in files.items() if text is not None}
         root = self.home / "memory" / "snapshots"
         # 内容与最近一份快照完全相同就不再落盘：旧实现每轮整理都复制一整份 learned/

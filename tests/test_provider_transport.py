@@ -167,6 +167,52 @@ def test_stream_429_honours_retry_after(monkeypatch):
     assert delays == [7.0]
 
 
+def test_stream_without_end_marker_is_rejected(monkeypatch):
+    """连接正常关闭但没有结束事件：已输出的半截内容不能当完整回复。"""
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, content=_sse('{"choices":[{"delta":{"content":"half"}}]}'))
+
+    _mock(monkeypatch, handler)
+    provider = OpenAICompatProvider(api_key="k", model="m", max_retries=2, retry_backoff_s=0)
+    with pytest.raises(ProviderError) as excinfo:
+        asyncio.run(provider.complete({"messages": []}, on_delta=lambda _t: None))
+    assert "不完整" in str(excinfo.value)
+    assert calls["n"] == 1  # 已经输出过内容，不能重放
+
+
+def test_stream_finish_reason_counts_as_complete(monkeypatch):
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=_sse('{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}'),
+        )
+
+    _mock(monkeypatch, handler)
+    provider = OpenAICompatProvider(api_key="k", model="m", max_retries=0, retry_backoff_s=0)
+    assert asyncio.run(
+        provider.complete({"messages": []}, on_delta=lambda _t: None)
+    ).text == "ok"
+
+
+def test_anthropic_stream_without_message_stop_is_rejected(monkeypatch):
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=_sse(
+                '{"type":"content_block_delta","index":0,'
+                '"delta":{"type":"text_delta","text":"half"}}'
+            ),
+        )
+
+    _mock(monkeypatch, handler)
+    provider = AnthropicProvider(api_key="k", model="m", max_retries=0, retry_backoff_s=0)
+    with pytest.raises(ProviderError):
+        asyncio.run(provider.complete({"messages": []}, on_delta=lambda _t: None))
+
+
 def test_openai_non_stream_unparseable_is_retried(monkeypatch):
     calls = {"n": 0}
 

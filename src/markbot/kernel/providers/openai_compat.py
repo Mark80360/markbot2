@@ -204,6 +204,8 @@ class _OpenAIStream:
         self.text: list[str] = []
         self.tools: dict[int, dict[str, str]] = {}
         self.usage: dict[str, int] = {}
+        # 收到 finish_reason 才说明这是一条完整的流；连接提前关闭时保持 False
+        self.finished = False
 
     def feed(self, event: dict[str, Any]) -> str | None:
         if event.get("error"):
@@ -213,6 +215,8 @@ class _OpenAIStream:
         choices = event.get("choices") or []
         if not choices:
             return None
+        if choices[0].get("finish_reason"):
+            self.finished = True
         delta = choices[0].get("delta") or {}
         for raw_call in delta.get("tool_calls") or []:
             try:

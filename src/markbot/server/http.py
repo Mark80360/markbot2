@@ -642,20 +642,29 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _health(self) -> dict[str, Any]:
         deps = self.deps
+        status = deps.supervisor.overall()
         jobs = 0
+        cron_health: dict[str, Any] = {}
         if deps.cron is not None:
+            cron_health = deps.cron.health()
             try:
                 jobs = len(deps.cron.list_jobs())
             except Exception:  # noqa: BLE001 - 健康检查不能因坏文件失败
                 jobs = -1
+            # 线程活着但任务文件持续读不出来：业务已停摆，不能让顶层状态继续报 ok
+            if cron_health["state"] == "degraded" and status == "ok":
+                status = "degraded"
         return {
-            "status": deps.supervisor.overall(),
+            "status": status,
             "tools": len(deps.kernel.runtime.tools),
             "skills": len(deps.kernel.runtime.skills),
             "cron": {
                 "enabled": deps.cron is not None,
+                "state": cron_health.get("state", "disabled"),
                 "jobs": jobs,
                 "running": deps.cron.running_jobs() if deps.cron is not None else [],
+                "load_failures": cron_health.get("load_failures", 0),
+                "last_load_error": cron_health.get("last_load_error", ""),
             },
             "turns": deps.run_lock.stats(),
             "tasks": {"active": deps.tasks.active_count()},
@@ -999,8 +1008,14 @@ def run_server(
     auth_token: str,
 ) -> int:
     """启动 HTTP 入口并阻塞到退出；返回进程退出码。"""
-    deps = _assemble(kernel, auth_token)
+    # 先占住端口再装配：端口被占用时不能先去恢复任务、启动后台线程，
+    # 否则启动失败的实例会改写正在运行的实例的任务状态。
     server = ThreadingHTTPServer((host, port), _Handler)
+    try:
+        deps = _assemble(kernel, auth_token)
+    except Exception:
+        server.server_close()
+        raise
     server.deps = deps
     server.daemon_threads = True
     print(
@@ -1030,8 +1045,8 @@ def run_server(
             except (OSError, ValueError):
                 pass
 
-    if deps.tasks.recovered:
-        # 渠道可能和服务一起刚启动：稍等再通知被中断的任务
+    if deps.tasks.recovered or deps.tasks.pending_delivery:
+        # 渠道可能和服务一起刚启动：稍等再通知被中断的任务、补投没送到的结果
         threading.Timer(10.0, deps.tasks.notify_recovered).start()
     sd_notify("READY=1")
     exit_code = 0

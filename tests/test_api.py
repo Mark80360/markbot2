@@ -27,7 +27,9 @@ def test_process_result_ok_and_combined():
     assert timed_out.combined().endswith("[timeout]")
 
     long = ProcessResult(0, "x" * 30, "")
-    assert long.combined(limit=10) == "x" * 10
+    truncated = long.combined(limit=10)
+    assert truncated.startswith("x" * 10)
+    assert "总长 30 字符" in truncated and "前 10 字符" in truncated
 
 
 def test_build_env_only_allows_allowlist(monkeypatch):
