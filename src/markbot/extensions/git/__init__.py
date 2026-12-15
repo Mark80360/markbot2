@@ -206,7 +206,15 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.error(f"git worktree {args.action} 失败: {out}")
         return ToolResult(content=out or f"worktree {args.action} 完成: {target}")
 
-    def register(name: str, description: str, params, handler, *, read_only: bool) -> None:
+    def register(
+        name: str,
+        description: str,
+        params,
+        handler,
+        *,
+        read_only: bool,
+        expose: str = "deferred",
+    ) -> None:
         api.register_tool(
             Tool(
                 name=name,
@@ -216,10 +224,12 @@ def setup(api: ExtensionAPI) -> None:
                 capabilities=frozenset({"exec:git"}),
                 timeout_s=150.0,
                 concurrency_safe=read_only,
+                expose=expose,
             )
         )
 
-    register("git_status", "查看当前分支与工作区改动（git status）", StatusIn, git_status, read_only=True)
+    register("git_status", "查看当前分支与工作区改动（git status）", StatusIn, git_status,
+             read_only=True, expose="direct")
     register("git_diff", "查看改动差异（工作区 / 已暂存 / 与某个提交比较），可限定路径或只看统计",
              DiffIn, git_diff, read_only=True)
     register("git_log", "查看提交历史（简短格式）", LogIn, git_log, read_only=True)

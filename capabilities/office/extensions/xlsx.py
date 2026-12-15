@@ -105,6 +105,7 @@ def setup(api: ExtensionAPI) -> None:
             params=ListIn,
             handler=xlsx_list_sheets,
             capabilities=frozenset({"fs.read:./**"}),
+            expose="deferred",
         )
     )
     api.register_tool(
@@ -114,6 +115,7 @@ def setup(api: ExtensionAPI) -> None:
             params=ReadIn,
             handler=xlsx_read,
             capabilities=frozenset({"fs.read:./**"}),
+            expose="deferred",
         )
     )
     api.register_tool(
@@ -123,6 +125,7 @@ def setup(api: ExtensionAPI) -> None:
             params=WriteIn,
             handler=xlsx_write,
             capabilities=frozenset({"fs.write:./**"}),
+            expose="deferred",
         )
     )
 

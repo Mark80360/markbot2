@@ -24,6 +24,15 @@ _logger = logging.getLogger("markbot.memory")
 MAX_SEARCH_CHARS = 4_000
 
 
+def _search_limit(config) -> int:
+    section = (config or {}).get("memory") if isinstance(config, dict) else None
+    try:
+        value = int((section or {}).get("search_max_chars", MAX_SEARCH_CHARS) or MAX_SEARCH_CHARS)
+    except (TypeError, ValueError, AttributeError):
+        value = MAX_SEARCH_CHARS
+    return max(200, min(value, 20_000))
+
+
 class RememberIn(BaseModel):
     text: str = Field(description="要长期记住的一句话（事实、偏好或流程描述）")
     target: Literal["memory", "wiki", "skill"] = Field(
@@ -101,17 +110,41 @@ def _audit(ctx, level: str, message: str, **fields) -> None:
         logs.runtime_log(level, message, session=_session_id(ctx), **fields)
 
 
+def _resident_cap(section: dict, config: dict) -> int:
+    """常驻记忆的注入上限：配置值之外再加一道相对上下文窗口的安全阀。
+
+    配置里把 resident_max_chars 写成 10 万会让每轮请求都背一大段记忆；这里把上限
+    收紧到上下文窗口的 5%（按 1 token≈3 字符估算），至少 4k 字符。
+    """
+    try:
+        limit = int(section.get("resident_max_chars", 6_000) or 6_000)
+    except (TypeError, ValueError):
+        limit = 6_000
+    if limit <= 0:
+        limit = 6_000
+    agent = (config or {}).get("agent") if isinstance(config, dict) else None
+    try:
+        window = int((agent or {}).get("context_window", 0) or 0)
+    except (TypeError, ValueError, AttributeError):
+        window = 0
+    if window > 0:
+        cap = max(4_000, int(window * 0.05 * 3))
+        limit = min(limit, cap)
+    return limit
+
+
 def _context_factory(config):
     """常驻记忆提供者；``[memory]`` 关闭时沿用默认上限（与旧行为一致：仍注入常驻块）。"""
     section = dict((config or {}).get("memory") or {})
     enabled = bool(section.get("enabled", True))
+    resident_limit = _resident_cap(section, config or {})
 
     def factory(learned_dir):
         if not enabled:
             return MemoryProvider(learned_dir)
         return MemoryProvider(
             learned_dir,
-            resident_limit=int(section.get("resident_max_chars", 6_000)),
+            resident_limit=resident_limit,
             index_limit=int(section.get("index_max_chars", 2_000)),
             show_stale=bool(section.get("show_stale", True)),
         )
@@ -120,7 +153,9 @@ def _context_factory(config):
 
 
 def setup(api: ExtensionAPI) -> None:
-    api.append_entry(CONTEXT_PROVIDERS, _context_factory(getattr(api, "config", None)))
+    config = getattr(api, "config", None)
+    api.append_entry(CONTEXT_PROVIDERS, _context_factory(config))
+    search_max_chars = _search_limit(config)
 
     async def remember(ctx, args: RememberIn) -> ToolResult:
         if _memory_off(ctx):
@@ -225,7 +260,7 @@ def setup(api: ExtensionAPI) -> None:
             label = labels.get(hit["source"], hit["source"])
             location = hit["path"] + (f":{hit['line']}" if hit["line"] else "")
             line = f"- [{label}] {location} — {hit['text']}"
-            if used + len(line) > MAX_SEARCH_CHARS:
+            if used + len(line) > search_max_chars:
                 lines.append("…（结果已截断，可用 memory_read 读整页）")
                 break
             lines.append(line)

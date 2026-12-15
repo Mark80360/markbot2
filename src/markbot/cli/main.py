@@ -362,6 +362,8 @@ base_url = "{base_url}"                  # 覆盖默认接口地址；同一网�
 # api_key 不写在这里：放到 secrets.toml，或写 "env:OPENAI_API_KEY"
 max_tokens = 16384             # 单次回复的输出上限（不要填成上下文窗口大小）
 max_steps = 100
+max_turn_seconds = 600         # 单回合墙钟上限（秒）；到 70% 提醒收尾，到时停止并返回当前结果；0 = 不限
+explore_streak_limit = 8       # 同一工具连续调用多少步后提醒模型停止无谓试探
 tool_timeout_s = 60
 request_timeout_s = 120        # 单次模型请求超时
 max_retries = 2                # 模型请求失败后的重试次数（总尝试 = max_retries + 1）
@@ -369,7 +371,7 @@ retry_backoff_s = 2            # 重试退避基数，第 n 次重试等待 base
 parallel_tools = true
 context_window = 131072        # 模型上下文窗口（token），与输出上限 max_tokens 是两回事
 context_budget_ratio = 0.8     # 用量达到 context_window 的 80% 时触发上下文压缩
-tool_result_max_chars = 16000  # 单条工具结果超限落盘，上下文只留预览与路径
+tool_result_max_chars = 6000   # 单条工具结果超限落盘，上下文只留预览与路径
 
 """
 
@@ -441,8 +443,12 @@ auto_consolidate = true        # serve/gateway 空闲时自动整理（Dream）
 idle_minutes = 120             # Dream 整理周期（分钟）；0 表示关闭
 idle_archive_minutes = 15      # 长驻会话空闲多久后归档快照；0 表示关闭
 max_sessions_per_run = 20
-resident_max_chars = 6000      # memory.md 注入上限
+resident_max_chars = 6000      # memory.md 注入上限（超过上下文窗口 5% 时自动收紧）
 index_max_chars = 2000         # wiki 索引注入上限
+search_max_chars = 4096        # memory_search 单次返回的字符上限
+# 分节预算（可选）：skill_index_max_chars 控制技能索引上限
+# [memory.budget]
+# skill_index_max_chars = 8000
 notice_compaction = false      # 压缩是否在交互界面提示
 show_stale = true              # 过期条目是否注入（带"待复核"标注）
 

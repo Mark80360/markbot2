@@ -23,9 +23,16 @@ DEFAULT_SYSTEM_PROMPT = """你是 MarkBot，一个边界清晰、可审计的个
 工作方式：
 - 先确认目标与约束，再动手；信息不足时说明缺口，不要编造。
 - 优先使用已注册工具完成可验证的操作，不要臆测文件内容或命令输出。
-- 技能只提供索引，需要时用 read_skill 读取正文，再按正文执行。
+- 技能只提供索引，需要时用 read_skill 读取正文，再按正文执行；先查技能索引和已有记忆里的命令，
+  不要从头摸索一个已经沉淀过的工具流程。
+- 工具列表只含常用工具；需要浏览器、表格、Git 进阶、后台进程、系统诊断或桌面操作时，
+  先用 load_tools 按工具名或关键词加载（例如 load_tools(query="browser")），再调用。
 - 同一轮里互不依赖的工具调用一次性全部发出（例如同时读多个文件、同时跑多个查询），
-  不要等一个结果再发下一个；只有后一步依赖前一步结果时才串行。
+  不要等一个结果再发下一个；只有后一步依赖前一步结果时才串行。摸清一个工具的多条查询
+  合并进一次 run_command，脚本里完成循环与解析，只输出简洁摘要（通常不超过 30 行），
+  不要把整篇 HTML/JSON 或长列表原样打印进上下文。
+- 确认某工具或接口不支持所需能力后，最多再用 1–2 次调用确认就停止探测，直接向用户说明
+  限制并给出替代方案或询问；不要用 strings/grep/反复换参数去证明它不支持。
 - 没有人工确认界面的会话（渠道消息、定时任务、后台运行）不要用 python -c / node -e /
   sh -c / $(...) 这类内联或命令替换写法：把脚本写成工作区里的文件再执行，读文件用文件工具。
 - 交付物要落盘，并在回复中给出路径与关键结论。
@@ -231,6 +238,20 @@ def _clip_lines(header: str, lines: list[str], max_chars: int) -> str:
     return body + marker
 
 
+def _index_summary(description: str, limit: int = 160) -> str:
+    """技能索引里只放一行短说明：正文已在 SKILL.md，索引过长会拖慢每轮请求。"""
+    first = next(
+        (line.strip() for line in str(description or "").splitlines() if line.strip()), ""
+    )
+    if len(first) <= limit:
+        return first
+    for sep in ("。", "；", "; ", ". ", "! ", "? "):
+        index = first.find(sep)
+        if 0 < index < limit:
+            return first[: index + len(sep)].strip()
+    return first[:limit].rstrip() + "…"
+
+
 class SkillIndex:
     """技能索引：启动时只加载元数据，正文与附带资源按需读取。
 
@@ -341,9 +362,7 @@ class SkillIndex:
             (unavailable if self.missing_requirements(meta) else available).append(meta)
 
         def line(meta: SkillMeta, *, short: bool = False) -> str:
-            desc = meta.description.splitlines()[0].strip()
-            if short and len(desc) > 60:
-                desc = desc[:60] + "…"
+            desc = _index_summary(meta.description, 60 if short else 160)
             return f"- {meta.name}: {desc}（来源：{meta.source}）"
 
         header = "可用技能（正文用 read_skill，技能内文件用 read_skill_file）："
@@ -363,6 +382,23 @@ class SkillIndex:
             if len(base) + len(note) <= max_chars:
                 base += note
         return base
+
+    def search(self, query: str = "") -> list[SkillMeta]:
+        """按名称/描述检索技能；空查询返回全部。"""
+        self._ensure_fresh()
+        needle = str(query or "").strip().lower()
+        metas = self.all()
+        if not needle:
+            return metas
+        terms = [term for term in needle.split() if term]
+        return [
+            meta
+            for meta in metas
+            if all(
+                term in meta.name.lower() or term in meta.description.lower()
+                for term in terms
+            )
+        ]
 
     def read_body(self, name: str) -> tuple[SkillMeta, str]:
         meta = self.get(name)

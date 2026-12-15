@@ -1075,6 +1075,7 @@ def setup(api: ExtensionAPI) -> None:
                 capabilities=caps | {"fs.read:./**"} if name == "browser_upload" else caps,
                 timeout_s=op_timeout + 600 if name in {"browser_handoff", "browser_wait"} else op_timeout + 10,
                 concurrency_safe=False,
+                expose="deferred",
             )
         )
 

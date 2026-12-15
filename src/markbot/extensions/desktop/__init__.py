@@ -457,6 +457,7 @@ def setup(api: ExtensionAPI) -> None:
                 capabilities=tool_caps,
                 timeout_s=120.0,
                 concurrency_safe=False,
+                expose="deferred",
             )
         )
 

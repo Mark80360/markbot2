@@ -43,6 +43,8 @@ class OpenAICompatProvider:
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
+        # 部分第三方兼容网关不认 stream_options；400 提到它时自动降级并记住
+        self._stream_usage = True
 
     async def complete(
         self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
@@ -82,16 +84,35 @@ class OpenAICompatProvider:
                 backoff_s=self.retry_backoff_s,
             )
         body["stream"] = True
-        return await stream_sse(
-            url,
-            body,
-            headers,
-            new_accumulator=_OpenAIStream,
-            on_delta=on_delta,
-            timeout_s=self.timeout_s,
-            max_retries=self.max_retries,
-            backoff_s=self.retry_backoff_s,
-        )
+        # 标准 OpenAI 兼容端点只有显式要求才会在流尾带 usage；没有它缓存命中与成本都看不见
+        if self._stream_usage:
+            body["stream_options"] = {"include_usage": True}
+        try:
+            return await stream_sse(
+                url,
+                body,
+                headers,
+                new_accumulator=_OpenAIStream,
+                on_delta=on_delta,
+                timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                backoff_s=self.retry_backoff_s,
+            )
+        except ProviderError as exc:
+            if self._stream_usage and "stream_options" in str(exc).lower():
+                self._stream_usage = False
+                body.pop("stream_options", None)
+                return await stream_sse(
+                    url,
+                    body,
+                    headers,
+                    new_accumulator=_OpenAIStream,
+                    on_delta=on_delta,
+                    timeout_s=self.timeout_s,
+                    max_retries=self.max_retries,
+                    backoff_s=self.retry_backoff_s,
+                )
+            raise
 
 
 def _image_parts(paths: list[str]) -> tuple[list[dict[str, Any]], list[str]]:

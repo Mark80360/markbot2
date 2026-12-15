@@ -37,7 +37,11 @@ class AgentConfig:
     # 上下文压缩触发点：用量达到 context_window 的该比例时压缩（0.8 = 80%）。
     # 初版字符数与 token 预算（context_budget_chars / context_budget_tokens）已移除。
     context_budget_ratio: float = 0.8
-    tool_result_max_chars: int = 16_000
+    # 单回合墙钟上限（秒）：到 70% 提醒模型收尾，到时强制结束并返回当前结果；0 = 不限
+    max_turn_seconds: float = 600.0
+    # 同一工具连续调用多少步后提醒模型停止无谓试探（只提醒一次，不强制中断）
+    explore_streak_limit: int = 8
+    tool_result_max_chars: int = 6_000
     # 备用模型（ADR 0010）：[[agent.fallbacks]] provider/model/base_url/api_key("env:NAME")
     # 或 api_key_secret（[secrets] 里的名字）。主模型失败时按顺序切换。
     fallbacks: list[dict[str, Any]] = field(default_factory=list)
@@ -199,8 +203,14 @@ class MemoryConfig:
     max_sessions_per_run: int = 20
     resident_max_chars: int = 6_000
     index_max_chars: int = 2_000
+    search_max_chars: int = 4_096
     notice_compaction: bool = False
     show_stale: bool = True
+    # 分节预算（[memory.budget]）：skill_index_max_chars 由 ContextBuilder 使用；
+    # 保留为 dict 以兼容把若干预算项写在同一张表里的配置写法。
+    budget: dict[str, Any] = field(default_factory=dict)
+    # 时效天数（[memory.lifespan] durable_days / ephemeral_days），保留配置形状
+    lifespan: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -325,10 +335,20 @@ def _merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _apply(section: dict[str, Any], target: Any) -> None:
+def _apply(
+    section: Any,
+    target: Any,
+    *,
+    name: str = "",
+    warnings: list[str] | None = None,
+) -> None:
+    if not isinstance(section, dict):
+        return
     for key, value in section.items():
         if hasattr(target, key):
             setattr(target, key, value)
+        elif warnings is not None:
+            warnings.append(f"未知配置项 [{name}].{key} 已忽略（请检查拼写或版本）")
 
 
 def load_config(
@@ -370,22 +390,35 @@ def load_config(
         merged = _merge(merged, data)
         cfg.loaded.append(str(path))
 
-    _apply(merged.get("agent", {}), cfg.agent)
-    _apply(merged.get("permissions", {}), cfg.permissions)
-    _apply(merged.get("packages", {}), cfg.packages)
-    _apply(merged.get("ui", {}), cfg.ui)
-    _apply(merged.get("logging", {}), cfg.logging)
-    _apply(merged.get("optimizer", {}), cfg.optimizer)
-    _apply(merged.get("cron", {}), cfg.cron)
-    _apply(merged.get("memory", {}), cfg.memory)
-    _apply(merged.get("sessions", {}), cfg.sessions)
-    _apply(merged.get("shell", {}), cfg.shell)
-    _apply(merged.get("dev", {}), cfg.dev)
-    _apply(merged.get("subagents", {}), cfg.subagents)
+    for section_name, target in (
+        ("agent", cfg.agent),
+        ("permissions", cfg.permissions),
+        ("packages", cfg.packages),
+        ("ui", cfg.ui),
+        ("logging", cfg.logging),
+        ("optimizer", cfg.optimizer),
+        ("cron", cfg.cron),
+        ("memory", cfg.memory),
+        ("sessions", cfg.sessions),
+        ("shell", cfg.shell),
+        ("dev", cfg.dev),
+        ("subagents", cfg.subagents),
+        ("security", cfg.security),
+    ):
+        _apply(
+            merged.get(section_name, {}),
+            target,
+            name=section_name,
+            warnings=cfg.warnings,
+        )
     cfg.projects = load_projects(home, merged.get("projects"))
-    _apply(merged.get("security", {}), cfg.security)
     tools = merged.get("tools") if isinstance(merged.get("tools"), dict) else {}
-    _apply(tools.get("web", {}) if isinstance(tools.get("web"), dict) else {}, cfg.web)
+    _apply(
+        tools.get("web", {}) if isinstance(tools.get("web"), dict) else {},
+        cfg.web,
+        name="tools.web",
+        warnings=cfg.warnings,
+    )
     cfg.agent.api_key = resolve_secret_ref(cfg.agent.api_key)
     if not cfg.agent.context_window and cfg.agent.max_tokens > 16384:
         # max_tokens 是单次回复的输出上限，被当成上下文窗口会让压缩触发得太早

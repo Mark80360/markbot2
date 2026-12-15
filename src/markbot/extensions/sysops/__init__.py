@@ -398,6 +398,7 @@ def setup(api: ExtensionAPI) -> None:
                 timeout_s=timeout,
                 # kill_process 自己已做危险进程守卫，不再走通用 exec 确认
                 confirm_exec=(name != "kill_process"),
+                expose="deferred",
             )
         )
 

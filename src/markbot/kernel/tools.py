@@ -55,8 +55,23 @@ class ToolRegistry:
     def all(self) -> list[Tool]:
         return [self._tools[name] for name in self.names()]
 
-    def schemas(self, expose: tuple[str, ...] = ("direct",)) -> list[dict[str, Any]]:
-        return [tool.schema() for tool in self.all() if tool.expose in expose]
+    def schemas(
+        self, expose: tuple[str, ...] = ("direct",), active: Any = ()
+    ) -> list[dict[str, Any]]:
+        """返回发给模型的工具 schema。
+
+        ``expose="deferred"`` 的工具不常驻提示词，只有被本会话 ``load_tools`` 激活后
+        才出现在后续请求里（压缩上下文占用与工具选择噪音）；``hidden`` 永不下发。
+        """
+        active_names = set(active or ())
+        return [
+            tool.schema()
+            for tool in self.all()
+            if tool.expose in expose or (tool.expose == "deferred" and tool.name in active_names)
+        ]
+
+    def deferred_tools(self) -> list[Tool]:
+        return [tool for tool in self.all() if tool.expose == "deferred"]
 
     def __len__(self) -> int:
         return len(self._tools)
@@ -89,6 +104,118 @@ class CommandRegistry:
         return [self._commands[n][0] for n in self.names()]
 
 
+def tool_summary(tool: Tool, limit: int = 96) -> str:
+    """工具目录里的一行说明：截取描述的第一句，避免目录本身撑大上下文。"""
+    text = " ".join(str(tool.description or "").split())
+    if len(text) <= limit:
+        return text
+    for sep in ("。", "；", ". ", "; "):
+        index = text.find(sep)
+        if 0 < index < limit:
+            return text[: index + len(sep)].strip()
+    return text[:limit].rstrip() + "…"
+
+
+class SessionToolCatalog:
+    """会话级按需工具目录：让模型用 ``load_tools`` 激活 deferred 工具。
+
+    激活状态放在 ``session.metadata['_active_tools']``，只在当前回合有效；
+    ``Kernel._drive`` 在回合结束时清理，避免临时加载的 schema 永久占用后续回合。
+    """
+
+    ACTIVE_KEY = "_active_tools"
+
+    def __init__(self, registry: ToolRegistry, session: Any) -> None:
+        self.registry = registry
+        self.session = session
+
+    def active(self) -> list[str]:
+        metadata = getattr(self.session, "metadata", None)
+        if not isinstance(metadata, dict):
+            return []
+        value = metadata.get(self.ACTIVE_KEY) or []
+        return [str(item) for item in value]
+
+    def _store(self, names: list[str]) -> None:
+        metadata = getattr(self.session, "metadata", None)
+        if not isinstance(metadata, dict):
+            return
+        metadata[self.ACTIVE_KEY] = sorted(set(names))
+
+    def catalog(self, query: str = "") -> list[dict[str, str]]:
+        terms = [term for term in str(query or "").lower().split() if term]
+        rows: list[dict[str, str]] = []
+        for tool in self.registry.deferred_tools():
+            haystack = f"{tool.name} {tool.description}".lower()
+            if terms and not (
+                all(term in haystack for term in terms)
+                or any(term == tool.name or tool.name.startswith(term + "_") for term in terms)
+            ):
+                continue
+            rows.append({"name": tool.name, "summary": tool_summary(tool)})
+        return rows
+
+    def activate(self, *, names: list[str] | None = None, query: str = "") -> dict[str, Any]:
+        deferred = {tool.name: tool for tool in self.registry.deferred_tools()}
+        direct = {
+            tool.name
+            for tool in self.registry.all()
+            if tool.expose != "deferred"
+        }
+        active = set(self.active())
+        activated: list[str] = []
+        already: list[str] = []
+        unknown: list[str] = []
+        for raw in names or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if name in deferred:
+                matches = [name]
+            elif name in direct:
+                if name not in already:
+                    already.append(name)
+                continue
+            else:
+                matches = [
+                    key for key in deferred if key == name or key.startswith(name + "_")
+                ]
+            if not matches:
+                unknown.append(name)
+                continue
+            for key in matches:
+                if key in active:
+                    if key not in already:
+                        already.append(key)
+                elif key not in activated:
+                    activated.append(key)
+                    active.add(key)
+        query_text = str(query or "").strip()
+        if query_text:
+            terms = [term for term in query_text.lower().split() if term]
+            for key, tool in deferred.items():
+                haystack = f"{key} {tool.description}".lower()
+                if not (
+                    all(term in haystack for term in terms)
+                    or any(term == key or key.startswith(term + "_") for term in terms)
+                ):
+                    continue
+                if key in active:
+                    if key not in already and key not in activated:
+                        already.append(key)
+                elif key not in activated:
+                    activated.append(key)
+                    active.add(key)
+        if activated:
+            self._store(list(active))
+        return {
+            "activated": activated,
+            "already": already,
+            "unknown": unknown,
+            "catalog": self.catalog(query_text) if (not activated and not already) else [],
+        }
+
+
 class KernelToolContext:
     """实现 ``markbot.api.ToolContext``。"""
 
@@ -102,10 +229,13 @@ class KernelToolContext:
         env: ExecutionEnvironment | None = None,
         subagent: Any = None,
         vision: Any = None,
+        tool_catalog: Any = None,
     ) -> None:
         self.session = session
         self._subagent = subagent
         self._vision = vision
+        # load_tools 元工具通过它访问注册表并按会话激活 deferred 工具
+        self.tool_catalog = tool_catalog
         # 主模型能否直接看图（AgentLoop 按 ContextBuilder.vision 设置；ADR 0015）
         self.main_vision = False
         self.policy = policy
@@ -151,4 +281,11 @@ class KernelToolContext:
         return await self._ui.confirm(title, message)
 
 
-__all__ = ["CommandRegistry", "Conflict", "KernelToolContext", "ToolRegistry"]
+__all__ = [
+    "CommandRegistry",
+    "Conflict",
+    "KernelToolContext",
+    "SessionToolCatalog",
+    "ToolRegistry",
+    "tool_summary",
+]

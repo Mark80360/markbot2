@@ -26,8 +26,10 @@ class RunScriptIn(BaseModel):
     timeout_s: float = Field(default=30.0, ge=1, le=300)
 
 
-class EmptyIn(BaseModel):
-    pass
+class ListSkillsIn(BaseModel):
+    query: str = Field(
+        default="", description="按名称/描述关键词过滤；留空列出全部技能"
+    )
 
 
 def _index(ctx):
@@ -58,10 +60,14 @@ def _unknown_skill(skills, name: str) -> ToolResult:
 
 
 def setup(api: ExtensionAPI) -> None:
-    async def list_skills(ctx, args: EmptyIn) -> ToolResult:
+    async def list_skills(ctx, args: ListSkillsIn) -> ToolResult:
         skills = _index(ctx)
+        finder = getattr(skills, "search", None)
+        metas = finder(args.query) if callable(finder) else skills.all()
+        if args.query and not metas:
+            return ToolResult(content=f"没有匹配「{args.query}」的技能")
         lines = []
-        for meta in skills.all():
+        for meta in metas:
             missing = skills.missing_requirements(meta)
             suffix = f"（不可用：{'、'.join(missing)}）" if missing else ""
             lines.append(f"- {meta.name}: {meta.description}{suffix}（{meta.source}）")
@@ -158,8 +164,8 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="list_skills",
-            description="列出当前可用技能",
-            params=EmptyIn,
+            description="列出可用技能；可用 query 按名称/描述关键词检索（找相关技能时优先带 query）",
+            params=ListSkillsIn,
             handler=list_skills,
         )
     )

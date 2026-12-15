@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from markbot.api.events import EventName
@@ -301,6 +302,15 @@ class Kernel:
         window = int(getattr(self.config.agent, "context_window", 0) or 0)
         token_budget = max(1, window or int(self.config.agent.max_tokens or 0))
         budget_chars = token_budget * 3
+        memory_budget = getattr(self.config.memory, "budget", None)
+        skill_index_max = 8_000
+        if isinstance(memory_budget, dict):
+            try:
+                configured = int(memory_budget.get("skill_index_max_chars", 0) or 0)
+            except (TypeError, ValueError):
+                configured = 0
+            if configured > 0:
+                skill_index_max = configured
         context = ContextBuilder(
             self.runtime,
             budget_chars=budget_chars,
@@ -308,14 +318,19 @@ class Kernel:
             project=self._project_section,
             vision=self.vision,
             max_images=int(getattr(self.config.agent, "vision_max_images", 3) or 0),
+            skill_index_max=skill_index_max,
         )
         cfg = LoopConfig(
             max_steps=self.config.agent.max_steps,
+            max_turn_seconds=float(getattr(self.config.agent, "max_turn_seconds", 600.0) or 0.0),
             tool_timeout_s=self.config.agent.tool_timeout_s,
             parallel_tools=self.config.agent.parallel_tools,
             notice_compaction=self.config.memory.notice_compaction,
             tool_result_max_chars=self.config.agent.tool_result_max_chars,
             verify_reminder=self.config.dev.verify_reminder,
+            explore_streak_limit=int(
+                getattr(self.config.agent, "explore_streak_limit", 8) or 0
+            ),
         )
         return AgentLoop(
             self.provider,
@@ -384,11 +399,17 @@ class Kernel:
             self.policy,
             LoopConfig(
                 max_steps=steps,
+                max_turn_seconds=float(
+                    getattr(self.config.agent, "max_turn_seconds", 600.0) or 0.0
+                ),
                 tool_timeout_s=self.config.agent.tool_timeout_s,
                 parallel_tools=self.config.agent.parallel_tools,
                 notice_compaction=False,
                 tool_result_max_chars=self.config.agent.tool_result_max_chars,
                 verify_reminder=self.config.dev.verify_reminder,
+                explore_streak_limit=int(
+                    getattr(self.config.agent, "explore_streak_limit", 8) or 0
+                ),
             ),
             secrets=self.secrets,
             ui=self.ui,
@@ -701,8 +722,23 @@ class Kernel:
             for key in metadata:
                 previous[key] = session.metadata.get(key, _MISSING)
             session.metadata.update(metadata)
+        session.metadata.pop("_active_tools", None)
+
+        def on_progress(payload: dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(SimpleNamespace(type="progress", data=payload))
+            except Exception:  # noqa: BLE001 - 订阅者失败不影响回合
+                pass
+
         try:
-            result = await self.loop.run(session, on_delta=on_delta, injections=injections)
+            result = await self.loop.run(
+                session,
+                on_delta=on_delta,
+                injections=injections,
+                on_progress=on_progress if on_event is not None else None,
+            )
         finally:
             # 先关闭本回合的插话入口，再处理没被模型消费的插话：之后到达的 /btw
             # 会看到会话已不再可插话，而不是写进一个已经结束的回合。
@@ -723,6 +759,7 @@ class Kernel:
             if unsubscribe is not None:
                 unsubscribe()
             session.metadata.pop("_active_skills", None)
+            session.metadata.pop("_active_tools", None)
             for key, old in previous.items():
                 if old is _MISSING:
                     session.metadata.pop(key, None)

@@ -39,7 +39,7 @@ from markbot.kernel.providers.base import (
     describe_error,
 )
 from markbot.kernel.session import redact_known
-from markbot.kernel.tools import KernelToolContext, ToolRegistry
+from markbot.kernel.tools import KernelToolContext, SessionToolCatalog, ToolRegistry
 from markbot.kernel.turn import turn_ui
 
 
@@ -55,6 +55,10 @@ _logger = logging.getLogger("markbot.loop")
 # 本回合累计 usage：AgentLoop 被并发回合共享，不能放实例属性
 _TURN_USAGE: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
     "markbot_turn_usage", default=None
+)
+# 当前回合的进度回调（渠道/任务层拿它更新卡片与 /status），同样按 contextvar 隔离并发
+_TURN_PROGRESS: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "markbot_turn_progress", default=None
 )
 
 # 被上游内容安全策略拒绝的上下文用这条占位替换，保留消息结构（工具调用配对不破坏）。
@@ -146,16 +150,20 @@ def confirm_preview(args: Any, limit: int = CONFIRM_PREVIEW_CHARS) -> str:
 @dataclass
 class LoopConfig:
     max_steps: int = 30
+    # 单回合墙钟上限（秒）；0 = 不限。到 70% 先注入收尾提醒，到时强制收尾。
+    max_turn_seconds: float = 600.0
+    turn_reminder_ratio: float = 0.7
     tool_timeout_s: float = 60.0
     parallel_tools: bool = True
     notice_compaction: bool = True
-    tool_result_max_chars: int = 16_000
+    tool_result_max_chars: int = 6_000
     moderation_recovery: bool = True
     moderation_max_probes: int = 24
-    # 防跑飞护栏：重复调用、总调用数、连续权限拒绝。
+    # 防跑飞护栏：重复调用、总调用数、连续权限拒绝、同工具连续探索。
     repeat_tool_limit: int = 3
     max_tool_calls: int = 100
     permission_denial_limit: int = 3
+    explore_streak_limit: int = 8
     # 改了代码却没验证就要结束时，提醒模型验证一次（ADR 0012）
     verify_reminder: bool = True
 
@@ -164,6 +172,18 @@ VERIFY_REMINDER = (
     "[系统提醒] 你在本轮修改了代码（{files}），但还没有运行测试或检查。"
     "请先用 run_tests / run_checks 验证改动并修复发现的问题；"
     "如果确实无法或不需要验证，直接说明原因后结束。"
+)
+
+TURN_REMINDER = (
+    "[系统提醒] 本回合已耗时 {elapsed:.0f}s（上限 {limit:.0f}s）。请立即收尾："
+    "基于已有信息给出结论或交付物，不要再发起新的探索性调用；"
+    "确实还缺关键信息时说明缺什么、下一步怎么做。"
+)
+
+EXPLORE_REMINDER = (
+    "[系统提醒] 已连续 {count} 步调用 {tool} 探索。若是在确认某个能力或接口是否支持，"
+    "拿到 1–2 次证据后就该停止探测，直接向用户说明限制并给出替代方案；"
+    "已有足够信息就收尾回复，不要再反复换参数重试。"
 )
 
 INJECTION_PREFIX = "[用户插话]"
@@ -322,9 +342,21 @@ class AgentLoop:
         """本回合的 UI（TurnContext）优先；没有时用构造时注入的默认 UI。"""
         return turn_ui(self._ui)
 
-    async def run(self, session, on_delta: Any = None, injections: Any = None) -> TurnResult:
+    async def run(
+        self,
+        session,
+        on_delta: Any = None,
+        injections: Any = None,
+        on_progress: Any = None,
+    ) -> TurnResult:
         await self._events.emit(EventName.TURN_START, session=session)
         self._log("INFO", "回合开始", session=session.id)
+        begin_turn = getattr(self._context, "begin_turn", None)
+        if callable(begin_turn):
+            try:
+                begin_turn(session)
+            except Exception:  # noqa: BLE001 - 冻结失败不影响回合
+                _logger.warning("冻结回合环境失败", exc_info=True)
         if self._logs:
             request = session.messages[-1].content if session.messages else session.request
             self._logs.begin_turn(session.id, request)
@@ -336,6 +368,10 @@ class AgentLoop:
         call_signatures: dict[tuple[str, str], int] = {}
         denial_streak = 0
         reminded = False
+        turn_reminded = False
+        explore_reminded = False
+        last_tool_name: str | None = None
+        same_tool_streak = 0
         result = TurnResult(session_id=session.id)
         started = time.monotonic()
         turn_started_at = time.time()
@@ -343,6 +379,7 @@ class AgentLoop:
         session_usage = {"tokens_in": 0, "tokens_out": 0, "tokens_cached": 0}
         # 子代理在同一个任务里嵌套运行：结束后必须恢复外层回合的累计
         usage_token = _TURN_USAGE.set(session_usage)
+        progress_token = _TURN_PROGRESS.set(on_progress)
 
         def deliver(chunk: str) -> None:
             """记录已交付给调用方的流式文本；异常时用它兜底 TurnResult.text。"""
@@ -353,12 +390,58 @@ class AgentLoop:
 
         try:
             while steps < self._cfg.max_steps:
+                elapsed = time.monotonic() - started
+                if self._cfg.max_turn_seconds > 0 and elapsed >= self._cfg.max_turn_seconds:
+                    text = self._stream_text(delivered)
+                    notice = (
+                        f"任务执行超过 {self._cfg.max_turn_seconds:g}s 上限，已停止并返回当前结果。"
+                        "如果还需要继续，请把任务拆成更小的步骤再发一次。"
+                    )
+                    result = TurnResult(
+                        text=f"{text}\n\n{notice}".strip() if text else notice,
+                        tool_calls=tool_calls_made,
+                        stopped_reason="timeout",
+                        error=f"回合超过时间上限 {self._cfg.max_turn_seconds:g}s",
+                        session_id=session.id,
+                        usage=last_usage,
+                    )
+                    self._log(
+                        "WARN",
+                        "turn time budget exhausted",
+                        session=session.id,
+                        elapsed_s=round(elapsed, 1),
+                        limit_s=self._cfg.max_turn_seconds,
+                    )
+                    self._status("回合超时，已停止并返回当前结果")
+                    break
+                if (
+                    self._cfg.max_turn_seconds > 0
+                    and not turn_reminded
+                    and elapsed >= self._cfg.max_turn_seconds * self._cfg.turn_reminder_ratio
+                    and steps < self._cfg.max_steps - 1
+                ):
+                    turn_reminded = True
+                    session.append_user(
+                        TURN_REMINDER.format(
+                            elapsed=elapsed, limit=self._cfg.max_turn_seconds
+                        )
+                    )
+                    self._log(
+                        "INFO",
+                        "回合接近时间上限，提醒收尾",
+                        session=session.id,
+                        elapsed_s=round(elapsed, 1),
+                    )
+                    self._status("接近时间上限，提醒模型收尾")
                 steps += 1
                 session.steps = steps
                 # 只有在上一条 assistant 的 tool 结果全部写回后才消费插话，
                 # 因此不会把 user 消息插进 tool_calls 与 tool 结果之间。
                 self._apply_injections(session, injections)
-                payload = await self._context.build(session, self._tools.schemas())
+                self._emit_progress(session, "thinking", step=steps)
+                payload = await self._context.build(
+                    session, self._tool_schemas(session)
+                )
                 payload = await self._maybe_compact(session, payload)
                 self._observe_context(session, payload)
                 outcome = await self._events.emit(
@@ -475,6 +558,36 @@ class AgentLoop:
                 results = self._spill_large_results(session, reply.tool_calls, results)
                 session.append_tool_results(reply.tool_calls, results)
                 denial_streak = self._update_denials(denial_streak, results)
+                names = {str(call.name) for call in reply.tool_calls}
+                if len(names) == 1:
+                    only = next(iter(names))
+                    same_tool_streak = same_tool_streak + 1 if only == last_tool_name else 1
+                    last_tool_name = only
+                else:
+                    same_tool_streak = 0
+                    last_tool_name = None
+                if (
+                    self._cfg.explore_streak_limit > 0
+                    and not explore_reminded
+                    and same_tool_streak >= self._cfg.explore_streak_limit
+                    and steps < self._cfg.max_steps - 1
+                ):
+                    explore_reminded = True
+                    session.append_user(
+                        EXPLORE_REMINDER.format(
+                            count=same_tool_streak, tool=last_tool_name or "工具"
+                        )
+                    )
+                    self._log(
+                        "INFO",
+                        "连续探索提醒",
+                        session=session.id,
+                        tool=last_tool_name,
+                        streak=same_tool_streak,
+                    )
+                    self._status(
+                        f"提醒：已连续 {same_tool_streak} 步调用 {last_tool_name}，注意及时收尾"
+                    )
                 if denial_streak >= self._cfg.permission_denial_limit:
                     result = TurnResult(
                         tool_calls=tool_calls_made,
@@ -534,6 +647,13 @@ class AgentLoop:
                 getattr(self._provider, "name", "-"),
             )
         finally:
+            end_turn = getattr(self._context, "end_turn", None)
+            if callable(end_turn):
+                try:
+                    end_turn(session)
+                except Exception:  # noqa: BLE001
+                    _logger.warning("清理回合环境失败", exc_info=True)
+            _TURN_PROGRESS.reset(progress_token)
             _TURN_USAGE.reset(usage_token)
             result.total_usage = dict(session_usage)
             await self._events.emit(EventName.TURN_END, session=session, result=result)
@@ -611,6 +731,30 @@ class AgentLoop:
         if callable(status):
             status(message)
 
+    @staticmethod
+    def _emit_progress(session: Any, kind: str, **fields: Any) -> None:
+        """向调用方（任务/渠道）发过程进度；失败不影响回合。"""
+        callback = _TURN_PROGRESS.get()
+        if callback is None:
+            return
+        payload = {
+            "session_id": getattr(session, "id", ""),
+            "kind": kind,
+            "step": int(getattr(session, "steps", 0) or 0),
+            **fields,
+        }
+        try:
+            callback(payload)
+        except Exception:  # noqa: BLE001 - 进度回调失败不能让回合失败
+            _logger.debug("进度回调失败", exc_info=True)
+
+    def _tool_schemas(self, session: Any) -> list[dict[str, Any]]:
+        metadata = getattr(session, "metadata", None)
+        active = ()
+        if isinstance(metadata, dict):
+            active = metadata.get(SessionToolCatalog.ACTIVE_KEY) or ()
+        return self._tools.schemas(active=active)
+
     def _apply_injections(self, session: Any, injections: Any) -> int:
         """安全点消费插话：返回本次写入会话的条数。"""
         items = drain_injections(injections)
@@ -654,7 +798,7 @@ class AgentLoop:
             self._status(
                 f"上下文已压缩：移除 {compacted.removed} 条，保留 {compacted.kept} 条"
             )
-        return await self._context.build(session, self._tools.schemas())
+        return await self._context.build(session, self._tool_schemas(session))
 
     def _observe_context(self, session: Any, payload: dict[str, Any]) -> None:
         """上下文用量观测：只记字符数与比例，不记正文。"""
@@ -748,7 +892,9 @@ class AgentLoop:
                     f"（提示：有 {len(removed)} 条上下文触发上游内容安全策略，已移除后重试，"
                     "相关细节可能不完整；需要时可重新提供。）"
                 )
-                payload = await self._context.build(session, self._tools.schemas())
+                payload = await self._context.build(
+                    session, self._tool_schemas(session)
+                )
 
     async def _remove_rejected_messages(self, session: Any) -> list[dict[str, Any]]:
         """定位并占位替换触发审核的消息（当前这条用户输入不参与，避免吞掉请求）。"""
@@ -1023,6 +1169,7 @@ class AgentLoop:
             self._status(f"权限拒绝: {call.name}（{decision.reason}）")
             return ToolResult.error(f"permission denied: {decision.reason}", denied=True)
 
+        self._emit_progress(session, "tool", tool=call.name)
         ctx = KernelToolContext(
             session=session,
             policy=policy,
@@ -1031,6 +1178,7 @@ class AgentLoop:
             env=env,
             subagent=self._subagent,
             vision=self._vision,
+            tool_catalog=SessionToolCatalog(self._tools, session),
         )
         ctx.main_vision = bool(getattr(self._context, "vision", False))
         if decision.requires_confirmation:

@@ -248,6 +248,7 @@ def _read_head(path: Path, limit: int) -> str:
 
 # ------------------------------------------------------------------ 重复读取去重（ADR 0013）
 _STALE_READ = "[同一文件的同一范围在后面被重新读取过，此处旧内容已省略，以后面的读取结果为准]"
+_STALE_RESULT = "[同上一条同内容工具结果，此处重复内容已省略，以最后一次结果为准]"
 _DEDUPE_MIN_CHARS = 500
 
 
@@ -283,6 +284,33 @@ def dedupe_reads(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and len(str(message.get("content") or "")) >= _DEDUPE_MIN_CHARS
         ):
             message = {**message, "content": _STALE_READ}
+        out.append(message)
+    return out
+
+
+def dedupe_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """相同内容的工具结果只保留最后一次，降低长回合里重复读取/重复输出的上下文成本。
+
+    与 :func:`dedupe_reads` 一样只改本次请求的副本，不修改会话事件。
+    """
+    seen: dict[tuple[str, str], int] = {}
+    for index, message in enumerate(messages):
+        if message.get("role") != "tool" or message.get("is_error") or message.get("images"):
+            continue
+        content = str(message.get("content") or "")
+        if len(content) < _DEDUPE_MIN_CHARS:
+            continue
+        key = (str(message.get("name") or ""), content)
+        seen[key] = index
+    if not seen:
+        return messages
+    out: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if message.get("role") == "tool" and not message.get("is_error") and not message.get("images"):
+            content = str(message.get("content") or "")
+            key = (str(message.get("name") or ""), content)
+            if len(content) >= _DEDUPE_MIN_CHARS and seen.get(key) != index:
+                message = {**message, "content": _STALE_RESULT}
         out.append(message)
     return out
 
@@ -327,12 +355,17 @@ class ContextBuilder:
         project: Callable[..., str] | None = None,
         vision: bool = False,
         max_images: int = DEFAULT_MAX_IMAGES,
+        skill_index_max: int = SKILL_INDEX_MAX,
     ) -> None:
         self.runtime = runtime
         # 多模态（ADR 0015）：模型能否看图、每次请求最多带几张
         self.vision = vision
         self.max_images = max_images
         self.budget_chars = budget_chars
+        self.skill_index_max = max(1000, int(skill_index_max or SKILL_INDEX_MAX))
+        # 一个回合内的环境说明只渲染一次：时间跨分钟变化会让 system 前缀失效，
+        # provider 侧 prefix cache 整轮作废（2026-12-16 日志：44 步里 9 次缓存未命中）。
+        self._frozen_env: dict[str, str] = {}
         # ``strategy.memory`` 只是启动快照；常驻块必须每轮从 learned/ 重新渲染，
         # 否则本回合写入、下回合读不到。未显式传入时取扩展注册的第一个提供者。
         if memory is None:
@@ -346,7 +379,7 @@ class ContextBuilder:
         return {
             "system": self._compose_system(session),
             "messages": prepare_images(
-                dedupe_reads(session.messages_for_model()),
+                dedupe_tool_results(dedupe_reads(session.messages_for_model())),
                 vision=self.vision,
                 max_images=self.max_images,
             ),
@@ -369,14 +402,36 @@ class ContextBuilder:
             text = text[:20_000] + "\n[… 技能正文过长，已截断]"
         return text
 
+    def begin_turn(self, session: Any) -> None:
+        """冻结本回合的运行环境说明（含当前时间），保证回合内 system 前缀稳定可缓存。"""
+        session_id = getattr(session, "id", None)
+        if not session_id or self.environment is None:
+            return
+        try:
+            self._frozen_env[str(session_id)] = self._render_environment(session)
+        except Exception as exc:  # noqa: BLE001 - 冻结失败退回逐轮渲染
+            _logger.warning("运行环境说明冻结失败: %s", exc)
+            self._frozen_env.pop(str(session_id), None)
+
+    def end_turn(self, session: Any) -> None:
+        session_id = getattr(session, "id", None)
+        if session_id:
+            self._frozen_env.pop(str(session_id), None)
+
+    def _render_environment(self, session: Any = None) -> str:
+        try:
+            return self.environment(session)
+        except TypeError:
+            return self.environment()
+
     def _environment(self, session: Any = None) -> str:
         if self.environment is None:
             return ""
+        session_id = getattr(session, "id", None)
+        if session_id and str(session_id) in self._frozen_env:
+            return self._frozen_env[str(session_id)]
         try:
-            try:
-                return self.environment(session)
-            except TypeError:
-                return self.environment()
+            return self._render_environment(session)
         except Exception as exc:  # noqa: BLE001 - 环境说明失败不影响组装
             _logger.warning("运行环境说明生成失败: %s", exc)
             return ""
@@ -410,9 +465,9 @@ class ContextBuilder:
             Section("prompts", "\n\n".join(strategy.prompts), priority=60),
             Section(
                 "skills",
-                self.runtime.skills.index_prompt(max_chars=SKILL_INDEX_MAX),
+                self.runtime.skills.index_prompt(max_chars=self.skill_index_max),
                 priority=50,
-                cap=SKILL_INDEX_MAX,
+                cap=self.skill_index_max,
                 allow_partial=True,
             ),
         ]
@@ -471,6 +526,7 @@ __all__ = [
     "ContextProvider",
     "ContextProviderFactory",
     "dedupe_reads",
+    "dedupe_tool_results",
     "environment_block",
     "project_brief",
     "providers_from_runtime",

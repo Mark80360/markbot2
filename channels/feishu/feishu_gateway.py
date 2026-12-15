@@ -161,10 +161,43 @@ class _StreamCard:
         self._sequence = 1
         self._last_edit = 0.0
         self._failed = False
+        self._status = ""
 
     def _render(self) -> str:
         """卡片不接受本地图片路径（飞书要求 image_key），推送前先剔除媒体 Markdown。"""
-        return strip_local_media_markdown(self._text)
+        if self._text.strip():
+            return strip_local_media_markdown(self._text)
+        return f"⏳ {self._status}" if self._status else ""
+
+    def set_status(self, text: str) -> None:
+        """正文还没开始输出时，用卡片显示一行进度（第几步、当前工具、已用时）。"""
+        if self._failed or not str(text or "").strip() or self._text.strip():
+            return
+        self._status = str(text).strip()
+        content = self._render()
+        now = time.monotonic()
+        if self._card_id is None:
+            card_id = self._client.create_stream_card(
+                self._chat_id, self._reply_to, self._reply_in_thread
+            )
+            if not card_id:
+                self._failed = True
+                return
+            self._card_id = card_id
+            if self._client.update_stream_card(card_id, content, self._sequence):
+                self._last_edit = now
+                self._pushed = content
+            else:
+                self._failed = True
+            return
+        if now - self._last_edit < STREAM_EDIT_INTERVAL:
+            return
+        self._sequence += 1
+        if self._client.update_stream_card(self._card_id, content, self._sequence):
+            self._last_edit = now
+            self._pushed = content
+        else:
+            self._failed = True
 
     def feed(self, delta: str) -> None:
         """收到一段增量文本：必要时创建卡片，并按节流更新内容。"""
@@ -283,11 +316,13 @@ class _TaskPump:
         session_id: str,
         on_delta: Any,
         submitted: float | None = None,
+        on_progress: Any = None,
     ) -> None:
         self._call = call
         self.task_id = task_id
         self.session_id = session_id
         self._on_delta = on_delta
+        self._on_progress = on_progress
         self._after = 0
         self._submitted = time.monotonic() if submitted is None else submitted
 
@@ -344,6 +379,18 @@ class _TaskPump:
                     text = event.get("text")
                     if isinstance(text, str) and text:
                         self._on_delta(text)
+                elif kind == "progress" and self._on_progress is not None:
+                    text = event.get("text")
+                    if not isinstance(text, str) or not text:
+                        step = event.get("steps") or 0
+                        tool = event.get("current_tool") or ""
+                        elapsed = event.get("elapsed_s") or 0
+                        text = f"第 {step} 步" + (f" · {tool}" if tool else "")
+                        text += f" · 已用 {elapsed:g}s"
+                    try:
+                        self._on_progress(text)
+                    except Exception:  # noqa: BLE001 - 进度展示失败不影响任务
+                        pass
                 elif kind == "done":
                     log(
                         f"任务完成 {self.task_id} 耗时={time.monotonic() - self._submitted:.1f}s "
@@ -865,6 +912,7 @@ class Gateway:
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
                 on_delta=stream.feed if stream is not None else None,
+                on_progress=getattr(stream, "set_status", None) if stream is not None else None,
             )
             pump = result.get("handoff")
             if pump is not None:
@@ -1281,6 +1329,7 @@ class Gateway:
         reply_to: str | None = None,
         reply_in_thread: bool = False,
         on_delta: Any = None,
+        on_progress: Any = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"prompt": prompt}
         if session_id:
@@ -1308,6 +1357,13 @@ class Gateway:
         payload["channel"] = "feishu"
         if getattr(self._settings, "async_tasks", True) and self._tasks_supported:
             try:
+                if on_progress is not None:
+                    return self._run_task(
+                        payload,
+                        chat_key=chat_key,
+                        on_delta=on_delta,
+                        on_progress=on_progress,
+                    )
                 return self._run_task(payload, chat_key=chat_key, on_delta=on_delta)
             except _TasksUnsupported:
                 self._tasks_supported = False
@@ -1415,7 +1471,12 @@ class Gateway:
         return status, parsed if isinstance(parsed, dict) else {"data": parsed}
 
     def _run_task(
-        self, payload: dict[str, Any], *, chat_key: str, on_delta: Any
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str,
+        on_delta: Any,
+        on_progress: Any = None,
     ) -> dict[str, Any]:
         """提交异步任务并在工作线程里内联泵事件。
 
@@ -1471,6 +1532,7 @@ class Gateway:
             session_id=session_id,
             on_delta=on_delta,
             submitted=submitted,
+            on_progress=on_progress,
         )
         result = pump.run(budget_s=soft_limit, queue_budget_s=queue_limit)
         if result is not None:

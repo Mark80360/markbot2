@@ -78,6 +78,7 @@ class TaskRecord:
     delivered: bool = False
     cancel_requested: bool = False
     tool_calls: int = 0
+    steps: int = 0
     current_tool: str | None = None
     # 提交时同一会话里排在它前面的任务数；大于 0 表示还没轮到它执行
     queued_ahead: int = 0
@@ -204,6 +205,32 @@ class TaskManager:
             elif kind == "tool_result":
                 with self._cond:
                     record.current_tool = None
+            elif kind == "progress":
+                payload = data if isinstance(data, dict) else {}
+                tool = payload.get("tool")
+                step = payload.get("step")
+                with self._cond:
+                    if isinstance(step, int) and step > record.steps:
+                        record.steps = step
+                    if tool:
+                        record.current_tool = str(tool)
+                    elapsed = round(
+                        _now() - (record.started_at or record.created_at), 1
+                    )
+                    text = f"第 {record.steps} 步"
+                    if record.current_tool:
+                        text += f" · {record.current_tool}"
+                    text += f" · 已用 {elapsed:g}s"
+                self._emit(
+                    task_id,
+                    {
+                        "type": "progress",
+                        "steps": record.steps,
+                        "current_tool": record.current_tool,
+                        "elapsed_s": elapsed,
+                        "text": text,
+                    },
+                )
 
         try:
             result = self._runner(record, args, on_delta, on_event)

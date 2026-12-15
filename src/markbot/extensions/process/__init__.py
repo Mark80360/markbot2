@@ -283,7 +283,7 @@ def setup(api: ExtensionAPI) -> None:
     api.on(EventName.SHUTDOWN, _on_shutdown)
     api.on(EventName.TURN_END, _on_turn_end)
 
-    common = {"concurrency_safe": False}
+    common = {"concurrency_safe": False, "expose": "deferred"}
     api.register_tool(
         Tool(
             name="process_start",
@@ -305,6 +305,7 @@ def setup(api: ExtensionAPI) -> None:
             params=ReadIn,
             handler=process_read,
             timeout_s=45.0,
+            expose="deferred",
         )
     )
     api.register_tool(
@@ -331,6 +332,7 @@ def setup(api: ExtensionAPI) -> None:
             description="列出本会话启动的后台进程及状态",
             params=EmptyIn,
             handler=process_list,
+            expose="deferred",
         )
     )
 

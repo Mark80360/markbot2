@@ -80,6 +80,7 @@ def build_cron_tool(service_provider: ServiceProvider) -> Tool:
         params=CronIn,
         handler=handler,
         source="builtin",
+        expose="deferred",
     )
 
 
