@@ -19,7 +19,9 @@ from markbot.kernel.providers.echo import ScriptedProvider
 from markbot.kernel.providers.http import usage_items
 from markbot.kernel.providers.openai_compat import OpenAICompatProvider, _OpenAIStream
 from markbot.kernel.runtime_view import (
+    DEFAULT_GUARDRAILS,
     DEFAULT_SYSTEM_PROMPT,
+    MINIMAL_GUARDRAILS,
     MINIMAL_SYSTEM_PROMPT,
     SkillIndex,
     Strategy,
@@ -456,6 +458,37 @@ def test_minimal_prompt_and_stable_prefix():
     guided_payload = asyncio.run(guided.build(session, []))
     assert DEFAULT_SYSTEM_PROMPT in guided_payload["system"]
     assert "工作方式" in guided_payload["system"]
+
+
+def test_minimal_prompt_uses_compact_guardrails_and_turn_budget():
+    runtime = SimpleNamespace(
+        learned_dir=None,
+        entries={},
+        strategy=Strategy(system_prompt=DEFAULT_SYSTEM_PROMPT, guardrails=DEFAULT_GUARDRAILS),
+        skills=SkillIndex(),
+    )
+
+    def system_for(style: str) -> str:
+        builder = ContextBuilder(
+            runtime,
+            budget_chars=100_000,
+            environment=lambda session=None: "<env>now</env>",
+            prompt_style=style,
+            turn_budget_seconds=600,
+        )
+        session = Session("修复", append_request=False)
+        session.append_user("修复")
+        return asyncio.run(builder.build(session, []))["system"]
+
+    minimal = system_for("minimal")
+    assert MINIMAL_GUARDRAILS in minimal
+    assert DEFAULT_GUARDRAILS not in minimal
+    assert "工具失败时如实报告错误" not in minimal
+    assert "<budget>" in minimal and "600s" in minimal
+
+    guided = system_for("guided")
+    assert DEFAULT_GUARDRAILS in guided
+    assert "<budget>" in guided and "600s" in guided
 
 
 def test_history_dedupe_is_opt_in(tmp_path):

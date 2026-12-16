@@ -91,6 +91,7 @@ FEISHU_APP_SECRET = "..."
 
 ```toml
 prompt_style = "auto"        # auto | guided | minimal；真实模型默认 minimal（少教学、少提醒）
+max_turn_seconds = 600       # 单回合墙钟上限（秒）；0 = 不限；>0 时向模型说明本回合时间上限
 thinking = "off"             # Anthropic：off | enabled | adaptive
 thinking_budget_tokens = 0   # enabled 时的思考预算；0 = 自动（至少 1024，且小于 max_tokens）
 reasoning_effort = ""        # OpenAI 兼容网关：low | medium | high 等；留空不发送
@@ -100,8 +101,8 @@ history_dedupe = false       # 改写历史去重会破坏 prompt cache，默认
 ```
 
 `prompt_style = "guided"` 保留面向较弱模型的教学规则与验证/探索提醒；
-`"minimal"` 只保留环境/工具事实与安全契约，模型工具循环中的推理状态会在当前进程内原样回传，
-但不会写入会话归档或交互日志。
+`"minimal"` 只保留环境/工具事实与安全硬契约（使用精简版 guardrails），不注入教学式工作规则和重复提醒，
+模型工具循环中的推理状态会在当前进程内原样回传，但不会写入会话归档或交互日志。
 
 真实模型默认隐藏 `echo` 等测试工具；激活 deferred 工具时新 schema 追加在列表末尾，
 不重排已缓存的常驻工具前缀。
@@ -579,7 +580,8 @@ trust_repo_from_git = true        # 仓库内置包已提交且无未提交改�
 ```
 
 - 每轮请求的系统提示里会注入 `<env>` 块：当前时间与时区、操作系统、命令 shell、工作目录，
-  模型不需要再调用工具查时间，也会按正确的 shell 语法写命令。
+  模型不需要再调用工具查时间，也会按正确的 shell 语法写命令；`max_turn_seconds > 0` 时还会在
+  易变分节注入 `<budget>` 块说明本回合时间上限，模型可据此规划节奏。
 - `fetch_url` 省略协议头时先试 `https://`，失败再退回 `http://`；二进制内容（PDF、图片等）
   不再按文本解码；`verify_tls = false` 只对 `allow_private` 里的主机生效。
 - 明文密钥：`config.toml` 里有明文 `api_key` / `[secrets]` 时，`markbot chat`、一次性执行、
@@ -853,6 +855,8 @@ markbot rollback               # 回滚到最新快照
 7. 评估期间 `learned/` 被其它写入方修改过则放弃晋升（ADR 0005）。
 
 候选里不会写入会话原文（用户请求只用于生成候选，不进入系统提示或技能正文）。
+未定制系统提示时，优化器不会写入 `learned/strategy/system_prompt.md`（默认提示由代码提供，真实模型自动走 `minimal`）；
+候选没有实际改进时保持原文，不会追加合成约束。
 
 候选被拒绝时保存在 `~/.markbot/optimizer/rejected/`，每轮审计写入 `~/.markbot/logs/optimizer.jsonl`。
 

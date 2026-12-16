@@ -344,10 +344,7 @@ def register_search(api: Any) -> None:
     api.register_tool(
         Tool(
             name="web_search",
-            description=(
-                "搜索网络，返回标题、链接、摘要与日期。查找最新信息、资料出处时使用；"
-                "新闻类问题设置 recency；找到相关结果后用 fetch_url 打开阅读"
-            ),
+            description="搜索网络，返回标题、链接、摘要与日期；新闻类问题可设置 recency。",
             params=SearchIn,
             handler=web_search,
             capabilities=frozenset({"net:*"}),

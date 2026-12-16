@@ -64,10 +64,8 @@ def setup(api: ExtensionAPI) -> None:
         Tool(
             name="load_tools",
             description=(
-                "按需加载未常驻的工具定义（浏览器 browser_*、表格 xlsx_*、Git 进阶 git_*、"
+                "加载未常驻的工具定义（浏览器 browser_*、表格 xlsx_*、Git 进阶 git_*、"
                 "后台进程 process_*、系统诊断 sysops_*、桌面 desktop_*、cron 等）。"
-                "需要这些能力时先调用本工具（如 load_tools(query=\"browser\") 或 "
-                "load_tools(names=[\"browser_open\"])），返回后再调用具体工具。"
             ),
             params=LoadToolsIn,
             handler=load_tools,

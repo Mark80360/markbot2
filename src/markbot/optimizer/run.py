@@ -21,7 +21,8 @@ PROPOSER_SYSTEM = """你是 MarkBot 的离线优化器。你会看到当前学�
 - 只输出一个 ```markdown 代码块，内容是完整的 system_prompt.md。
 - 不得新增权限、工具或外部依赖。
 - 不得要求绕过确认、不得编造工具结果。
-- 保持简洁，优先写可验证的行为约束。
+- 写目标、必要背景与完成标准；不要堆砌「必须/禁止」清单，也不要规定固定步骤或验证仪式。
+- 没有实际改进就保持原文，不要为了凑改动添加套话。
 """
 
 
@@ -135,28 +136,30 @@ def summarize_sessions(store: SessionStore, metas: list[Any], limit: int = 3) ->
 
 def _fallback_prompt(current: str, summary: str) -> str:
     # 不把会话摘要写进系统提示：摘要里有用户请求原文，晋升后会永久进入每一轮上下文
-    base = current.strip() or "你是 MarkBot，一个边界清晰、可审计的个人助手。"
-    if "## 经验约束" in base:
+    base = current.strip()
+    if base:
         return base + "\n"
     return (
-        f"{base}\n\n## 经验约束\n\n"
-        "- 先确认目标与约束，再调用工具；信息不足时说明缺口。\n"
-        "- 工具失败时如实报告，并改用可验证的替代路径。\n"
-        "- 交付物落盘，回复中给出路径与关键结论。\n"
+        "你是 MarkBot，一个在本机运行、可审计的个人助手。\n"
+        "- 以用户当前请求、项目约定与工具返回的事实为准；信息不足先查证，不要编造。\n"
+        "- 交付物落盘，并在回复中给出路径与关键结论。\n"
     )
 
 
 async def propose_inv(current_tree: dict[str, str], summary: str, provider: ProviderLike) -> dict[str, str]:
     current = current_tree.get("strategy/system_prompt.md", "")
+    if not current.strip():
+        # 默认系统提示由代码提供（真实模型自动走 minimal）；学习层不主动写入覆盖
+        return dict(current_tree)
     prompt = (
-        f"当前 system_prompt.md:\n\n{current or '（空）'}\n\n"
+        f"当前 system_prompt.md:\n\n{current}\n\n"
         f"最近会话摘要:\n\n{summary}\n\n"
         "请输出改进后的完整 system_prompt.md。"
     )
     improved = _fenced(await _ask(provider, prompt)) or _fallback_prompt(current, summary)
-    if improved.strip() == current.strip():
-        improved = improved.rstrip() + "\n\n- 保持工具结果与结论可验证。"
     tree = dict(current_tree)
+    if improved.strip() == current.strip():
+        return tree
     tree["strategy/system_prompt.md"] = improved.strip() + "\n"
     return tree
 
@@ -166,21 +169,17 @@ def propose_dom(current_tree: dict[str, str], summary: str, domain: str) -> dict
     body = (
         "---\n"
         f"name: {name}\n"
-        f"description: {json.dumps(f'{domain} 领域的可复用执行清单。当任务属于 {domain} 领域时使用。', ensure_ascii=False)}\n"
+        f"description: {json.dumps(f'{domain} 领域的任务执行参考。当任务属于 {domain} 领域时使用。', ensure_ascii=False)}\n"
         "allowed-tools: []\n"
         "---\n\n"
         f"# {name}\n\n"
-        "1. 先确认输入文件与期望产出。\n"
-        "2. 用工具读取源数据，不臆测内容。\n"
-        "3. 产出结构化结果并落盘。\n"
-        "4. 在回复中给出路径与校验结论。\n"
+        f"## 目标\n完成 {domain} 领域请求，产出可验证的结果。\n\n"
+        "## 完成标准\n"
+        "- 结论基于工具实际读取的数据，不臆测内容。\n"
+        "- 产出结构化结果并落盘，回复中给出路径与验证结论。\n"
     )
     tree = dict(current_tree)
     tree[f"skills/{name}/SKILL.md"] = body
-    memory = tree.get("strategy/memory.md", "").rstrip()
-    note = f"- 领域 {domain}：优先复用 {name} 技能的执行清单。"
-    if note not in memory:
-        tree["strategy/memory.md"] = (memory + "\n" + note).strip() + "\n"
     return tree
 
 
@@ -247,9 +246,22 @@ async def optimize(
         scored.append((kind, await suite.score(directory)))
     emit("回归评分：" + "，".join(f"{kind}={score}" for kind, score in scored))
 
-    eligible = [(kind, score) for kind, score in scored if score.ratio >= base_score.ratio]
+    base_tree = tree_hash(base_dir)
+    changed = [
+        (kind, score)
+        for kind, score in scored
+        if tree_hash(candidate_dirs[kind]) != base_tree
+    ]
+    if not changed:
+        report.reasons.append("候选与当前 harness 完全相同")
+        for kind, _ in scored:
+            _reject(home, run_id, kind, candidate_dirs[kind])
+        _audit(home, report)
+        return report
+
+    eligible = [(kind, score) for kind, score in changed if score.ratio >= base_score.ratio]
     if not eligible:
-        report.reasons.append(f"所有候选都低于基线 {base_score}")
+        report.reasons.append(f"所有有改动的候选都低于基线 {base_score}")
         for kind, _ in scored:
             _reject(home, run_id, kind, candidate_dirs[kind])
         _audit(home, report)
@@ -259,12 +271,6 @@ async def optimize(
     report.selected = kind
     report.candidate_score = str(cand_score)
     candidate_dir = candidate_dirs[kind]
-
-    if tree_hash(candidate_dir) == tree_hash(base_dir):
-        report.reasons.append("候选与当前 harness 完全相同")
-        _reject(home, run_id, kind, candidate_dir)
-        _audit(home, report)
-        return report
 
     gate = await evaluate(
         candidate_dir,

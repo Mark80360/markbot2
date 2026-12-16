@@ -128,7 +128,7 @@ def setup(api: ExtensionAPI) -> None:
             name="write_report",
             description=(
                 "生成交付报告（Markdown）：自动汇总本会话改过的文件与测试/检查结果，加上你写的摘要、背景、"
-                "说明、风险与后续。开发任务完成时调用，并在回复里附上报告链接"
+                "说明、风险与后续。"
             ),
             params=ReportIn,
             handler=write_report,

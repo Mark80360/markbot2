@@ -347,8 +347,7 @@ def setup(api: ExtensionAPI) -> None:
         Tool(
             name="run_tests",
             description=(
-                "运行项目测试并返回结构化结果（通过/失败数、失败用例、输出尾部）。"
-                "修改代码后用它验证；可只运行指定文件"
+                "运行项目测试并返回结构化结果（通过/失败数、失败用例、输出尾部）；可只运行指定文件"
             ),
             params=RunTestsIn,
             handler=run_tests,

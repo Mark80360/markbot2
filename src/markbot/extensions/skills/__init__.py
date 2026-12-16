@@ -164,7 +164,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="list_skills",
-            description="列出可用技能；可用 query 按名称/描述关键词检索（找相关技能时优先带 query）",
+            description="列出可用技能；可用 query 按名称/描述关键词检索",
             params=ListSkillsIn,
             handler=list_skills,
         )

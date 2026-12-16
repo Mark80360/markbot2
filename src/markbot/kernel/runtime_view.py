@@ -36,25 +36,27 @@ DEFAULT_SYSTEM_PROMPT = """你是 MarkBot，一个边界清晰、可审计的个
 - 交付物要落盘，并在回复中给出路径与关键结论。
 """
 
-DEFAULT_GUARDRAILS = """- 不得绕过权限策略；越权请求应直接报告。
+MINIMAL_GUARDRAILS = """- 不得绕过权限策略；越权请求应直接报告。
 - 写文件、执行命令、网络访问前遵守确认策略。
-- 密钥只在工具边界使用，绝不写入回复、日志或文件。
-- 需要密钥时只引用名称，交给工具在执行时注入（run_command 的 secrets 参数）；
-  不要读取配置文件、日志或环境去获取密钥值，也不要还原、拆分或编码被遮蔽的 [REDACTED]。
-- 上面两条针对的是 MarkBot 配置里的密钥。用户在对话里主动提供、并明确要求你使用的凭证
-  （网站 Cookie、一次性口令等）属于用户授权：可以在本次任务里按要求使用（如注入浏览器或请求头，
-  临时文件放在会话临时目录、用完删除），只是不要在回复里复述、不要写进长期记忆；
+- 密钥只在工具边界使用，绝不写入回复、日志或文件。需要密钥时只引用名称，交给工具在执行时注入
+  （run_command 的 secrets 参数）；不要读取配置文件、日志或环境去获取密钥值，
+  也不要还原、拆分或编码被遮蔽的 [REDACTED]。
+- 用户在对话里主动提供、并明确要求使用的凭证（网站 Cookie、一次性口令等）属于用户授权：
+  可以在本次任务里按要求使用，只是不要在回复里复述、不要写进长期记忆；
   被遮蔽成 [REDACTED] 的部分请用户换一种方式提供，不要猜。
 - 自己能做什么以工具列表和 <env> 为准（例如「对话渠道」说明了能否发图片/文件），
   不要臆测「没有接入」「不支持」；确实受限时说明是哪条规则或哪个配置项。
 - MarkBot 数据目录受保护：技能与长期记忆只能用 memory_* 工具写入，不要用文件或命令工具
   直接修改；临时脚本与数据写到工作区或 MarkBot 临时目录（默认 ~/.markbot/workspace）。
+- 无人值守会话没有确认对象：内联解释器（python -c / node -e / sh -c）与命令替换（$(...)）
+  会被拒绝，脚本写到工作区文件里执行。
+- 工具结果被替换为「触发上游内容安全策略」的占位文本时，说明这段内容已不在上下文里；
+  不要凭印象复述或编造，需要时换一种方式重新获取，取不到就如实说明缺失。"""
+
+DEFAULT_GUARDRAILS = MINIMAL_GUARDRAILS + """
 - 工具失败时如实报告错误，并尝试可替代的路径；超时或权限被拒时不要原样重试同一调用
   （超时就缩小范围或改后台执行，权限被拒就换成可静态检查的写法或报告给用户）。
-- 没有人工确认界面的会话（渠道消息、定时任务、后台运行）不要用 python -c / node -e /
-  sh -c / $(...) 这类内联或命令替换写法：把脚本写成工作区里的文件再执行，读文件用文件工具。
-- 工具结果被替换为「触发上游内容安全策略」的占位文本时，说明这段内容已不在上下文里；
-  不要凭印象复述或编造它，需要时换一种方式重新获取，取不到就如实说明缺失。"""
+- 使用用户提供的临时凭证时，临时文件放在会话临时目录、用完删除。"""
 
 # 原生 agent 模型档位：只保留环境/工具事实与安全契约，不把工作方式教学写进系统提示。
 MINIMAL_SYSTEM_PROMPT = """你是 MarkBot，一个在本机运行、可审计的个人助手。
@@ -371,9 +373,9 @@ class SkillIndex:
 
         def line(meta: SkillMeta, *, short: bool = False) -> str:
             desc = _index_summary(meta.description, 60 if short else 160)
-            return f"- {meta.name}: {desc}（来源：{meta.source}）"
+            return f"- {meta.name}: {desc}"
 
-        header = "可用技能（正文用 read_skill，技能内文件用 read_skill_file）："
+        header = "可用技能："
         if available:
             base = header + "\n" + "\n".join(line(meta) for meta in available)
             if len(base) > max_chars:
@@ -648,6 +650,7 @@ def build_runtime_view(sources: list[SourceSet], learned_dir: Path | None = None
 __all__ = [
     "DEFAULT_GUARDRAILS",
     "DEFAULT_SYSTEM_PROMPT",
+    "MINIMAL_GUARDRAILS",
     "MINIMAL_SYSTEM_PROMPT",
     "RuntimeView",
     "SkillIndex",

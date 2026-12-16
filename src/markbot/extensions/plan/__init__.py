@@ -90,10 +90,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="todo_write",
-            description=(
-                "写入/更新本次任务的步骤清单（整体替换）。多步骤任务开始时先列计划，"
-                "每开始一项标 in_progress，完成后立即标 completed"
-            ),
+            description="写入/更新本次任务的步骤清单（整体替换）。",
             params=WriteIn,
             handler=todo_write,
         )

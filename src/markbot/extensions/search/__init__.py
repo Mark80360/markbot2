@@ -278,10 +278,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="grep_search",
-            description=(
-                "在文件内容里搜索正则/文本，返回 路径:行号:内容（遵守 .gitignore）。"
-                "找函数定义、调用点、配置项时优先用它，而不是 run_command grep"
-            ),
+            description="在文件内容里搜索正则/文本，返回 路径:行号:内容（遵守 .gitignore）。",
             params=GrepIn,
             handler=grep_search,
             capabilities=frozenset({"fs.read:./**"}),

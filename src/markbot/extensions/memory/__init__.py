@@ -356,7 +356,6 @@ def setup(api: ExtensionAPI) -> None:
                 "把用户明确要求记住、或已确认的稳定事实/流程写入长期记忆"
                 "（memory 常驻、wiki 知识页、skill 可复用流程）。"
                 "同一主题用 key 去重；覆盖旧条目会先征得用户确认。"
-                "写入后必须告知具体文件路径；未确认的推断不要写入"
             ),
             params=RememberIn,
             handler=remember,
@@ -373,10 +372,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="memory_read",
-            description=(
-                "读取一页长期记忆的完整正文（wiki 页或常驻记忆）。"
-                "memory_search 只给片段；需要看全文时用这个，不要用 read_file/cat 直接读 learned/ 下的文件"
-            ),
+            description="读取一页长期记忆的完整正文（wiki 页或常驻记忆）；memory_search 只返回片段",
             params=ReadIn,
             handler=read,
         )

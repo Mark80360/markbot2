@@ -18,7 +18,9 @@ from typing import Any, Protocol, runtime_checkable
 
 from markbot.api.media import DEFAULT_MAX_IMAGES, prepare_images
 from markbot.kernel.runtime_view import (
+    DEFAULT_GUARDRAILS,
     DEFAULT_SYSTEM_PROMPT,
+    MINIMAL_GUARDRAILS,
     MINIMAL_SYSTEM_PROMPT,
     RuntimeView,
 )
@@ -362,6 +364,7 @@ class ContextBuilder:
         skill_index_max: int = SKILL_INDEX_MAX,
         prompt_style: str = "guided",
         history_dedupe: bool = False,
+        turn_budget_seconds: float = 0.0,
     ) -> None:
         self.runtime = runtime
         # 多模态（ADR 0015）：模型能否看图、每次请求最多带几张
@@ -370,6 +373,7 @@ class ContextBuilder:
         self.prompt_style = prompt_style if prompt_style in {"guided", "minimal"} else "guided"
         # 默认不改写历史消息：改写较早的 tool 结果会破坏 provider 的前缀缓存
         self.history_dedupe = bool(history_dedupe)
+        self.turn_budget_seconds = max(0.0, float(turn_budget_seconds or 0.0))
         self.budget_chars = budget_chars
         self.skill_index_max = max(1000, int(skill_index_max or SKILL_INDEX_MAX))
         # 一个回合内的环境说明只渲染一次：时间跨分钟变化会让 system 前缀失效，
@@ -459,6 +463,15 @@ class ContextBuilder:
             _logger.warning("项目说明生成失败: %s", exc)
             return ""
 
+    def _budget_section(self) -> str:
+        if self.turn_budget_seconds <= 0:
+            return ""
+        return (
+            "<budget>\n"
+            f"本回合时间上限: {self.turn_budget_seconds:g}s（超过后中止并返回当前结果）\n"
+            "</budget>"
+        )
+
     def _system_prompt(self) -> str:
         strategy = self.runtime.strategy
         system_prompt = strategy.system_prompt
@@ -470,6 +483,16 @@ class ContextBuilder:
             system_prompt = MINIMAL_SYSTEM_PROMPT
         return system_prompt
 
+    def _guardrails(self) -> str:
+        strategy = self.runtime.strategy
+        guardrails = strategy.guardrails
+        if (
+            self.prompt_style == "minimal"
+            and guardrails.strip() == DEFAULT_GUARDRAILS.strip()
+        ):
+            guardrails = MINIMAL_GUARDRAILS
+        return guardrails
+
     def _compose_system_parts(self, session: Any) -> list[dict[str, Any]]:
         strategy = self.runtime.strategy
         resident = self.memory.render() if self.memory is not None else strategy.memory
@@ -477,7 +500,7 @@ class ContextBuilder:
         # 易变分节（环境、项目、任务清单、记忆等）在后，减少改动导致的前缀缓存失效。
         stable = [
             Section("system_prompt", self._system_prompt(), priority=100, hard=True),
-            Section("guardrails", strategy.guardrails, priority=99, hard=True),
+            Section("guardrails", self._guardrails(), priority=99, hard=True),
             Section("tool_notes", strategy.tool_notes, priority=94),
             Section("prompts", "\n\n".join(strategy.prompts), priority=93),
             Section(
@@ -490,7 +513,8 @@ class ContextBuilder:
         ]
         work_rules = _work_rules(session) if self.prompt_style == "guided" else ""
         volatile = [
-            Section("environment", self._environment(session), priority=90),
+            Section("environment", self._environment(session), priority=91),
+            Section("budget", self._budget_section(), priority=90),
             Section("project", self._project(session), priority=89),
             Section("work_rules", work_rules, priority=88),
             Section(

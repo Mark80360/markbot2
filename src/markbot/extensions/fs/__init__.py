@@ -339,7 +339,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="write_file",
-            description="写入文本文件（整体覆盖）。修改已有文件请优先用 edit_file / apply_patch",
+            description="写入文本文件（整体覆盖）。",
             params=WriteIn,
             handler=write_file,
             capabilities=frozenset({"fs.write:./**"}),
@@ -350,7 +350,6 @@ def setup(api: ExtensionAPI) -> None:
             name="edit_file",
             description=(
                 "精确修改文件：把唯一出现的 old_string 替换为 new_string（保留原换行风格，返回 diff）。"
-                "改代码时优先使用；修改前先 read_file 确认原文"
             ),
             params=EditIn,
             handler=edit_file,

@@ -154,15 +154,18 @@ def test_optimize_promotes_and_is_rollbackable(tmp_path):
             provider=EchoProvider(),
             run_case=run_case,
             # 单元测试只放 1 条用例；真实运行默认要求 >= 10 条
-            settings=OptimizerSettings(max_tasks_per_run=5, min_eval_cases=1),
+            settings=OptimizerSettings(
+                max_tasks_per_run=5, min_eval_cases=1, approve_skills=True
+            ),
             emit=lambda *_: None,
         )
     )
     assert report.promoted, report.reasons
-    assert report.selected in {"inv", "dom"}
+    assert report.selected == "dom"
     tree = read_tree(learned)
-    assert "strategy/system_prompt.md" in tree
-    assert "经验约束" in tree["strategy/system_prompt.md"]
+    # 没有实际改进时不改写已有系统提示，也不追加合成约束
+    assert tree["strategy/system_prompt.md"] == "base\n"
+    assert "skills/general-playbook/SKILL.md" in tree
     assert (learned / "manifest.json").exists()
     assert list_snapshots(home / "snapshots")
 
@@ -261,6 +264,17 @@ def test_proposals_do_not_embed_session_text(tmp_path):
     tree = propose_dom({}, f"request: {secret_request}", "office")
     assert all(secret_request not in text for text in tree.values())
     assert secret_request not in _fallback_prompt("base", f"request: {secret_request}")
+
+
+def test_propose_inv_leaves_default_prompt_to_code():
+    from markbot.optimizer.run import propose_inv
+
+    class _Provider:
+        async def complete(self, payload):
+            raise AssertionError("默认系统提示不应触发学习层改写")
+
+    tree = asyncio.run(propose_inv({}, "summary", _Provider()))
+    assert tree == {}
 
 
 def test_llm_judge_is_scored_when_judge_given():
