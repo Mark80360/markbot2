@@ -87,6 +87,25 @@ FEISHU_APP_SECRET = "..."
 - 默认地址：Anthropic 为 `https://api.anthropic.com`，OpenAI 兼容为 `https://api.openai.com/v1`。
 - 离线体验无需密钥：把 `provider` 改成 `echo`。
 
+原生 agent 模型相关的配置（都在 `[agent]`）：
+
+```toml
+prompt_style = "auto"        # auto | guided | minimal；真实模型默认 minimal（少教学、少提醒）
+thinking = "off"             # Anthropic：off | enabled | adaptive
+thinking_budget_tokens = 0   # enabled 时的思考预算；0 = 自动（至少 1024，且小于 max_tokens）
+reasoning_effort = ""        # OpenAI 兼容网关：low | medium | high 等；留空不发送
+parallel_tool_calls = true   # false 时显式要求 provider 不要并行调用工具
+history_dedupe = false       # 改写历史去重会破坏 prompt cache，默认关闭
+# expose_debug_tools = false  # 是否暴露 echo 等测试工具；默认真实模型隐藏、离线/测试保留
+```
+
+`prompt_style = "guided"` 保留面向较弱模型的教学规则与验证/探索提醒；
+`"minimal"` 只保留环境/工具事实与安全契约，模型工具循环中的推理状态会在当前进程内原样回传，
+但不会写入会话归档或交互日志。
+
+真实模型默认隐藏 `echo` 等测试工具；激活 deferred 工具时新 schema 追加在列表末尾，
+不重排已缓存的常驻工具前缀。
+
 ```toml
 [agent]
 provider = "echo"

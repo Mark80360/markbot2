@@ -17,7 +17,11 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from markbot.api.media import DEFAULT_MAX_IMAGES, prepare_images
-from markbot.kernel.runtime_view import RuntimeView
+from markbot.kernel.runtime_view import (
+    DEFAULT_SYSTEM_PROMPT,
+    MINIMAL_SYSTEM_PROMPT,
+    RuntimeView,
+)
 
 _logger = logging.getLogger("markbot.context")
 
@@ -356,11 +360,16 @@ class ContextBuilder:
         vision: bool = False,
         max_images: int = DEFAULT_MAX_IMAGES,
         skill_index_max: int = SKILL_INDEX_MAX,
+        prompt_style: str = "guided",
+        history_dedupe: bool = False,
     ) -> None:
         self.runtime = runtime
         # 多模态（ADR 0015）：模型能否看图、每次请求最多带几张
         self.vision = vision
         self.max_images = max_images
+        self.prompt_style = prompt_style if prompt_style in {"guided", "minimal"} else "guided"
+        # 默认不改写历史消息：改写较早的 tool 结果会破坏 provider 的前缀缓存
+        self.history_dedupe = bool(history_dedupe)
         self.budget_chars = budget_chars
         self.skill_index_max = max(1000, int(skill_index_max or SKILL_INDEX_MAX))
         # 一个回合内的环境说明只渲染一次：时间跨分钟变化会让 system 前缀失效，
@@ -376,10 +385,15 @@ class ContextBuilder:
         self.project = project
 
     async def build(self, session: Any, tool_schemas: list[dict[str, Any]]) -> dict[str, Any]:
+        messages = session.messages_for_model()
+        if self.history_dedupe:
+            messages = dedupe_tool_results(dedupe_reads(messages))
+        blocks = self._compose_system_parts(session)
         return {
-            "system": self._compose_system(session),
+            "system": "\n\n".join(block["text"] for block in blocks if block["text"]),
+            "system_blocks": blocks,
             "messages": prepare_images(
-                dedupe_tool_results(dedupe_reads(session.messages_for_model())),
+                messages,
                 vision=self.vision,
                 max_images=self.max_images,
             ),
@@ -445,40 +459,73 @@ class ContextBuilder:
             _logger.warning("项目说明生成失败: %s", exc)
             return ""
 
-    def _compose_system(self, session: Any) -> str:
+    def _system_prompt(self) -> str:
+        strategy = self.runtime.strategy
+        system_prompt = strategy.system_prompt
+        if (
+            self.prompt_style == "minimal"
+            and system_prompt.strip() == DEFAULT_SYSTEM_PROMPT.strip()
+        ):
+            # 学习层/包显式覆盖过的系统提示不替换，尊重调用方的定制
+            system_prompt = MINIMAL_SYSTEM_PROMPT
+        return system_prompt
+
+    def _compose_system_parts(self, session: Any) -> list[dict[str, Any]]:
         strategy = self.runtime.strategy
         resident = self.memory.render() if self.memory is not None else strategy.memory
-        sections = [
-            Section("system_prompt", strategy.system_prompt, priority=100, hard=True),
-            Section("guardrails", strategy.guardrails, priority=95, hard=True),
-            Section("environment", self._environment(session), priority=90),
-            Section("project", self._project(session), priority=89),
-            Section("todos", _todos_section(session), priority=88),
-            Section("work_rules", _work_rules(session), priority=87),
-            Section(
-                "active_skills",
-                self._active_skills(session),
-                priority=85,
-            ),
-            Section("memory", resident, priority=70),
-            Section("tool_notes", strategy.tool_notes, priority=65),
-            Section("prompts", "\n\n".join(strategy.prompts), priority=60),
+        # 稳定前缀在前：系统提示、安全契约、工具说明、策略 prompt、技能索引。
+        # 易变分节（环境、项目、任务清单、记忆等）在后，减少改动导致的前缀缓存失效。
+        stable = [
+            Section("system_prompt", self._system_prompt(), priority=100, hard=True),
+            Section("guardrails", strategy.guardrails, priority=99, hard=True),
+            Section("tool_notes", strategy.tool_notes, priority=94),
+            Section("prompts", "\n\n".join(strategy.prompts), priority=93),
             Section(
                 "skills",
                 self.runtime.skills.index_prompt(max_chars=self.skill_index_max),
-                priority=50,
+                priority=92,
                 cap=self.skill_index_max,
                 allow_partial=True,
             ),
         ]
-        text = compose_sections(sections, self.budget_chars)
-        _logger.debug(
-            "上下文组装 chars=%d budget=%d sections=%s",
-            len(text),
-            self.budget_chars,
-            ",".join(str(len(section.text)) for section in sections),
+        work_rules = _work_rules(session) if self.prompt_style == "guided" else ""
+        volatile = [
+            Section("environment", self._environment(session), priority=90),
+            Section("project", self._project(session), priority=89),
+            Section("work_rules", work_rules, priority=88),
+            Section(
+                "active_skills",
+                self._active_skills(session),
+                priority=87,
+            ),
+            Section("memory", resident, priority=86),
+            Section("todos", _todos_section(session), priority=85),
+        ]
+        # 给易变分节预留最低预算，避免小窗口下技能索引把环境/记忆/任务清单挤掉
+        reserve = min(
+            sum(len(section.text.strip()) for section in volatile),
+            self.budget_chars // 2,
         )
-        return text
+        stable_text = compose_sections(stable, max(1, self.budget_chars - reserve))
+        remaining = max(0, self.budget_chars - len(stable_text))
+        volatile_text = compose_sections(volatile, remaining)
+        blocks: list[dict[str, Any]] = []
+        if stable_text:
+            blocks.append({"text": stable_text, "cache": True})
+        if volatile_text:
+            blocks.append({"text": volatile_text, "cache": False})
+        _logger.debug(
+            "上下文组装 chars=%d budget=%d stable=%d volatile=%d sections=%s",
+            sum(len(block["text"]) for block in blocks),
+            self.budget_chars,
+            len(stable_text),
+            len(volatile_text),
+            ",".join(str(len(section.text)) for section in [*stable, *volatile]),
+        )
+        return blocks
+
+    def _compose_system(self, session: Any) -> str:
+        return "\n\n".join(block["text"] for block in self._compose_system_parts(session))
 
 
 _MARKS = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]", "cancelled": "[-]"}

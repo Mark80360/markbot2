@@ -305,12 +305,27 @@ class Session:
             data["images"] = paths
         self._append_event("user_message", data)
 
-    def append_assistant(self, text: str, tool_calls: list[Any] | None = None) -> None:
+    def append_assistant(
+        self,
+        text: str,
+        tool_calls: list[Any] | None = None,
+        native_blocks: list[dict[str, Any]] | None = None,
+    ) -> None:
         records = [
             ToolCallRecord(id=c.id, name=c.name, arguments=dict(c.args or {}))
             for c in (tool_calls or [])
         ]
-        self.messages.append(Message(role="assistant", content=text or "", tool_calls=records))
+        native = [
+            dict(block) for block in (native_blocks or []) if isinstance(block, dict)
+        ]
+        self.messages.append(
+            Message(
+                role="assistant",
+                content=text or "",
+                tool_calls=records,
+                native_blocks=native,
+            )
+        )
         self._append_event(
             "assistant_message",
             {
@@ -397,7 +412,13 @@ class Session:
         )
 
     def messages_for_model(self) -> list[dict[str, Any]]:
-        return [msg.model_dump() for msg in self.messages]
+        out: list[dict[str, Any]] = []
+        for msg in self.messages:
+            data = msg.model_dump()
+            if msg.native_blocks:
+                data["native_blocks"] = [dict(block) for block in msg.native_blocks]
+            out.append(data)
+        return out
 
     def final_text(self) -> str:
         for msg in reversed(self.messages):

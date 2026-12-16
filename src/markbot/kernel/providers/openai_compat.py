@@ -12,6 +12,7 @@ from markbot.kernel.providers.base import (
     ProviderError,
     ToolCall,
     make_tool_call,
+    normalize_finish_reason,
 )
 from markbot.kernel.providers.http import (
     post_json,
@@ -35,6 +36,8 @@ class OpenAICompatProvider:
         timeout_s: float = 120.0,
         max_retries: int = 2,
         retry_backoff_s: float = 2.0,
+        reasoning_effort: str = "",
+        parallel_tool_calls: bool = True,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -43,6 +46,8 @@ class OpenAICompatProvider:
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
+        self.reasoning_effort = str(reasoning_effort or "").strip()
+        self.parallel_tool_calls = bool(parallel_tool_calls)
         # 部分第三方兼容网关不认 stream_options；400 提到它时自动降级并记住
         self._stream_usage = True
 
@@ -68,6 +73,10 @@ class OpenAICompatProvider:
                 }
                 for tool in tools
             ]
+            if not self.parallel_tool_calls:
+                body["parallel_tool_calls"] = False
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -138,6 +147,32 @@ def _with_images(text: str, paths: list[str]) -> Any:
     return [{"type": "text", "text": text or "（图片）"}, *parts]
 
 
+_REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
+def _reasoning_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """从回复消息里提取推理文本；记录来源字段名，下一轮原样写回同一字段。"""
+    blocks: list[dict[str, Any]] = []
+    for field in _REASONING_FIELDS:
+        value = message.get(field)
+        if isinstance(value, str) and value:
+            blocks.append({"type": "reasoning", "field": field, "text": value})
+    return blocks
+
+
+def _assistant_reasoning(message: dict[str, Any]) -> dict[str, str]:
+    """把 native_blocks 里的推理块还原成 OpenAI 兼容消息字段（只认已知字段）。"""
+    out: dict[str, str] = {}
+    for block in message.get("native_blocks") or []:
+        if not isinstance(block, dict) or block.get("type") != "reasoning":
+            continue
+        field = block.get("field")
+        text = block.get("text")
+        if field in _REASONING_FIELDS and isinstance(text, str) and text:
+            out[field] = out.get(field, "") + text
+    return out
+
+
 def _messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     system = payload.get("system")
@@ -160,24 +195,29 @@ def _messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
         role = msg.get("role")
         if role != "tool":
             flush()
-        if role == "assistant" and msg.get("tool_calls"):
-            out.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content") or None,
-                    "tool_calls": [
-                        {
-                            "id": call["id"],
-                            "type": "function",
-                            "function": {
-                                "name": call["name"],
-                                "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
-                            },
-                        }
-                        for call in msg["tool_calls"]
-                    ],
-                }
-            )
+        if role == "assistant":
+            if msg.get("tool_calls"):
+                assistant_content = msg.get("content") or None
+            else:
+                assistant_content = msg.get("content", "")
+            assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": assistant_content,
+            }
+            if msg.get("tool_calls"):
+                assistant["tool_calls"] = [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }
+                    for call in msg["tool_calls"]
+                ]
+            assistant.update(_assistant_reasoning(msg))
+            out.append(assistant)
         elif role == "tool":
             out.append(
                 {
@@ -200,7 +240,8 @@ def _parse(data: dict[str, Any]) -> ModelReply:
     choices = data.get("choices") or []
     if not choices:
         raise ProviderError("模型返回为空")
-    message = choices[0].get("message") or {}
+    choice = choices[0]
+    message = choice.get("message") or {}
     calls: list[ToolCall] = []
     for raw in message.get("tool_calls") or []:
         fn = raw.get("function") or {}
@@ -214,6 +255,8 @@ def _parse(data: dict[str, Any]) -> ModelReply:
         text=message.get("content") or "",
         tool_calls=calls,
         usage=usage_items(usage),
+        finish_reason=normalize_finish_reason(choice.get("finish_reason")),
+        native_blocks=_reasoning_blocks(message),
         raw=data,
     )
 
@@ -225,6 +268,8 @@ class _OpenAIStream:
         self.text: list[str] = []
         self.tools: dict[int, dict[str, str]] = {}
         self.usage: dict[str, int] = {}
+        self.reasoning: dict[str, list[str]] = {}
+        self.finish_reason: str = ""
         # 收到 finish_reason 才说明这是一条完整的流；连接提前关闭时保持 False
         self.finished = False
 
@@ -238,7 +283,12 @@ class _OpenAIStream:
             return None
         if choices[0].get("finish_reason"):
             self.finished = True
+            self.finish_reason = str(choices[0]["finish_reason"])
         delta = choices[0].get("delta") or {}
+        for field in _REASONING_FIELDS:
+            reasoning = delta.get(field)
+            if isinstance(reasoning, str) and reasoning:
+                self.reasoning.setdefault(field, []).append(reasoning)
         for raw_call in delta.get("tool_calls") or []:
             try:
                 index = int(raw_call.get("index") or 0)
@@ -260,12 +310,24 @@ class _OpenAIStream:
 
     def result(self) -> ModelReply | None:
         if not self.text and not self.tools:
-            return None
+            if not self.reasoning:
+                return None
         calls = [
             make_tool_call(slot["id"], slot["name"], slot["arguments"])
             for _, slot in sorted(self.tools.items())
         ]
-        return ModelReply(text="".join(self.text), tool_calls=calls, usage=self.usage)
+        native: list[dict[str, Any]] = []
+        for field in _REASONING_FIELDS:
+            text = "".join(self.reasoning.get(field) or [])
+            if text:
+                native.append({"type": "reasoning", "field": field, "text": text})
+        return ModelReply(
+            text="".join(self.text),
+            tool_calls=calls,
+            usage=self.usage,
+            finish_reason=normalize_finish_reason(self.finish_reason),
+            native_blocks=native,
+        )
 
 
 # 兼容旧引用

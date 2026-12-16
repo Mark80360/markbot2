@@ -148,6 +148,8 @@ def test_deferred_tools_only_exposed_after_load(tmp_path):
     assert set(active) == {"browser_open", "browser_click"}
     names = [schema["name"] for schema in registry.schemas(active=active)]
     assert set(names) == {"echo", "browser_open", "browser_click"}
+    # 常驻工具顺序不变，按需加载的工具追加在末尾（缓存前缀不被重排）
+    assert names == ["echo", "browser_click", "browser_open"]
 
 
 # ------------------------------------------------------------ 回合时间/探索预算

@@ -93,6 +93,9 @@ def message_chars(message: Message) -> int:
     size = len(message.content or "")
     for call in message.tool_calls:
         size += len(call.name) + len(json.dumps(call.arguments, ensure_ascii=False)) + 32
+    if message.native_blocks:
+        # 推理块在下一轮要随消息回传，真实占用输入 token，预算必须计入
+        size += len(json.dumps(message.native_blocks, ensure_ascii=False))
     return size + 32
 
 
@@ -102,6 +105,8 @@ def estimate_chars(payload: dict[str, Any]) -> int:
         total += len(str(message.get("content") or ""))
         for call in message.get("tool_calls") or []:
             total += len(json.dumps(call.get("arguments") or {}, ensure_ascii=False)) + 32
+        if message.get("native_blocks"):
+            total += len(json.dumps(message["native_blocks"], ensure_ascii=False))
     for tool in payload.get("tools") or []:
         total += len(json.dumps(tool, ensure_ascii=False))
     return total

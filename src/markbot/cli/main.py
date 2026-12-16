@@ -372,6 +372,14 @@ parallel_tools = true
 context_window = 131072        # 模型上下文窗口（token），与输出上限 max_tokens 是两回事
 context_budget_ratio = 0.8     # 用量达到 context_window 的 80% 时触发上下文压缩
 tool_result_max_chars = 6000   # 单条工具结果超限落盘，上下文只留预览与路径
+prompt_style = "auto"          # auto | guided | minimal：真实模型默认 minimal（少教学、少提醒）
+# Anthropic thinking：off | enabled | adaptive；enabled 时思考预算见下
+thinking = "off"
+thinking_budget_tokens = 0     # 0 = 自动（约为 max_tokens 的一半，至少 1024）
+reasoning_effort = ""          # OpenAI 兼容网关：low | medium | high 等；留空不发送
+parallel_tool_calls = true     # false 时显式要求 provider 不要并行调用工具
+history_dedupe = false         # 改写历史去重会破坏 prompt cache，默认关闭
+# expose_debug_tools = false   # 是否把 echo 等测试工具发给模型；默认真实模型隐藏、离线/测试保留
 
 """
 

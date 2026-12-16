@@ -28,6 +28,7 @@ from markbot.kernel.loop import (
     drain_injections,
     format_injection,
 )
+from markbot.kernel.model_profile import resolve_model_profile
 from markbot.kernel.permissions import PermissionPolicy
 from markbot.kernel.providers import Provider, ProviderError, build_provider, build_role_providers
 from markbot.kernel.registry import RuntimeAssembler
@@ -126,6 +127,8 @@ class Kernel:
         self.workspace = Path(workspace or self.project_root).resolve()
         self.runtime = runtime
         self.provider = provider
+        # 模型能力档案：提示词档位、thinking/reasoning、历史去重等（ADR 0018）
+        self.profile = resolve_model_profile(self.config, self.provider)
         self.trust = trust
         self.ui = ui
         self.secrets = dict(config.secrets)
@@ -299,8 +302,9 @@ class Kernel:
         # 压缩预算必须按 context_window 而不是输出上限 max_tokens 估算，否则窗口会被严重低估，
         # 触发过于频繁的压缩（反复总结并把文件重读回来）。
         ratio = float(getattr(self.config.agent, "context_budget_ratio", 0.8) or 0.8)
-        window = int(getattr(self.config.agent, "context_window", 0) or 0)
-        token_budget = max(1, window or int(self.config.agent.max_tokens or 0))
+        token_budget = max(
+            1, self.profile.context_window or int(self.config.agent.max_tokens or 0)
+        )
         budget_chars = token_budget * 3
         memory_budget = getattr(self.config.memory, "budget", None)
         skill_index_max = 8_000
@@ -319,6 +323,8 @@ class Kernel:
             vision=self.vision,
             max_images=int(getattr(self.config.agent, "vision_max_images", 3) or 0),
             skill_index_max=skill_index_max,
+            prompt_style=self.profile.prompt_style,
+            history_dedupe=self.profile.history_dedupe,
         )
         cfg = LoopConfig(
             max_steps=self.config.agent.max_steps,
@@ -331,6 +337,8 @@ class Kernel:
             explore_streak_limit=int(
                 getattr(self.config.agent, "explore_streak_limit", 8) or 0
             ),
+            prompt_style=self.profile.prompt_style,
+            expose_debug_tools=self.profile.debug_tools,
         )
         return AgentLoop(
             self.provider,
@@ -410,6 +418,8 @@ class Kernel:
                 explore_streak_limit=int(
                     getattr(self.config.agent, "explore_streak_limit", 8) or 0
                 ),
+                prompt_style=self.profile.prompt_style,
+                expose_debug_tools=self.profile.debug_tools,
             ),
             secrets=self.secrets,
             ui=self.ui,
@@ -1124,6 +1134,7 @@ class Kernel:
         self._wire(self.runtime)
         self._announce_extensions(self.runtime)
         self.policy = self._policy()
+        self.profile = resolve_model_profile(self.config, self.provider)
         self.loop = self._loop()
         self.warnings = assembler.warnings
         return self.runtime

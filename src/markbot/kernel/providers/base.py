@@ -113,11 +113,41 @@ def make_tool_call(call_id: str, name: str, raw_arguments: Any) -> ToolCall:
     )
 
 
+_FINISH_REASONS = {
+    "stop": "end_turn",
+    "end_turn": "end_turn",
+    "stop_sequence": "end_turn",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "tool_use": "tool_use",
+    "length": "length",
+    "max_tokens": "length",
+    "content_filter": "content_filter",
+    "refusal": "refusal",
+    "pause_turn": "pause_turn",
+}
+
+
+def normalize_finish_reason(value: Any) -> str:
+    """把各家的结束原因归一化；未知值原样返回（不吞掉新协议值）。"""
+    if value is None:
+        return ""
+    raw = str(value).strip().lower()
+    if not raw:
+        return ""
+    return _FINISH_REASONS.get(raw, raw)
+
+
 @dataclass
 class ModelReply:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
+    # 归一化结束原因：end_turn / tool_use / length / content_filter / refusal / pause_turn
+    finish_reason: str = ""
+    # provider 原生推理块（如 Anthropic 的 thinking / redacted_thinking）。工具循环内
+    # 必须原样回传；会话归档不保存（见 schema.models.Message.native_blocks）。
+    native_blocks: list[dict[str, Any]] = field(default_factory=list)
     raw: Any = None
 
 
@@ -140,5 +170,6 @@ __all__ = [
     "is_moderation_rejection",
     "register_moderation_markers",
     "make_tool_call",
+    "normalize_finish_reason",
     "parse_tool_arguments",
 ]

@@ -8,8 +8,10 @@ from markbot.api.media import image_block
 from markbot.kernel.providers.base import (
     DeltaCallback,
     ModelReply,
+    ProviderError,
     ToolCall,
     make_tool_call,
+    normalize_finish_reason,
 )
 from markbot.kernel.providers.http import int_items, post_json, sse_event, stream_error, stream_sse
 
@@ -29,6 +31,9 @@ class AnthropicProvider:
         retry_backoff_s: float = 2.0,
         version: str = "2023-06-01",
         prompt_cache: bool = False,
+        thinking: str = "off",
+        thinking_budget_tokens: int = 0,
+        parallel_tool_calls: bool = True,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -41,22 +46,51 @@ class AnthropicProvider:
         # 提示缓存（ADR 0013）：工具定义与系统提示加 cache_control 断点。第三方兼容网关可能
         # 不认这个字段，所以默认关闭，由工厂在官方接口时打开
         self.prompt_cache = prompt_cache
+        self.thinking = str(thinking or "off").strip().lower()
+        if self.thinking not in {"off", "enabled", "adaptive"}:
+            raise ProviderError(
+                f"未知 thinking 配置: {thinking!r}（可选 off | enabled | adaptive）"
+            )
+        budget = int(thinking_budget_tokens or 0)
+        if self.thinking == "enabled":
+            if budget and budget < 1024:
+                raise ProviderError("thinking_budget_tokens 不能小于 1024")
+            if budget and budget >= self.max_tokens:
+                raise ProviderError(
+                    f"thinking_budget_tokens（{budget}）必须小于 max_tokens（{self.max_tokens}）"
+                )
+            if not budget and self.max_tokens <= 1024:
+                raise ProviderError("启用 thinking 需要 max_tokens > 1024（为思考预算留空间）")
+        self.thinking_budget_tokens = budget
+        self.parallel_tool_calls = bool(parallel_tool_calls)
 
     async def complete(
         self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
     ) -> ModelReply:
+        max_tokens = int(payload.get("max_tokens") or self.max_tokens)
         body: dict[str, Any] = {
             "model": self.model,
             # 探测请求会显式传小 max_tokens，避免为定位被拒内容而生成大段回复
-            "max_tokens": payload.get("max_tokens") or self.max_tokens,
+            "max_tokens": max_tokens,
             "messages": _messages(payload.get("messages", [])),
         }
+        thinking = self._thinking_field(max_tokens)
+        if thinking is not None:
+            body["thinking"] = thinking
         if payload.get("system"):
-            body["system"] = (
-                [{"type": "text", "text": payload["system"], "cache_control": {"type": "ephemeral"}}]
-                if self.prompt_cache
-                else payload["system"]
-            )
+            blocks = payload.get("system_blocks")
+            if self.prompt_cache and blocks:
+                body["system"] = _system_blocks(blocks)
+            elif self.prompt_cache:
+                body["system"] = [
+                    {
+                        "type": "text",
+                        "text": payload["system"],
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            else:
+                body["system"] = payload["system"]
         tools = payload.get("tools") or []
         if tools:
             body["tools"] = [
@@ -70,6 +104,11 @@ class AnthropicProvider:
             if self.prompt_cache:
                 # 工具定义在请求最前面且很少变化：缓存断点放在最后一个工具上
                 body["tools"][-1] = {**body["tools"][-1], "cache_control": {"type": "ephemeral"}}
+            if not self.parallel_tool_calls:
+                body["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+        if self.prompt_cache and body["messages"]:
+            # 把缓存断点推进到最近一条消息，长工具循环的下一轮可直接复用整个前缀
+            _mark_last_message_cache(body["messages"])
         headers = {
             "x-api-key": self.api_key,
             "anthropic-version": self.version,
@@ -98,6 +137,47 @@ class AnthropicProvider:
             backoff_s=self.retry_backoff_s,
         )
 
+    def _thinking_field(self, max_tokens: int) -> dict[str, Any] | None:
+        if self.thinking == "off":
+            return None
+        if self.thinking == "adaptive":
+            return {"type": "adaptive"} if max_tokens > 1024 else None
+        budget = self.thinking_budget_tokens or min(8192, max_tokens - 1024)
+        if max_tokens <= 1024 or budget < 1024 or budget >= max_tokens:
+            # 探测等极小 max_tokens 请求不可能容纳思考预算；仅此时省略
+            return None
+        return {"type": "enabled", "budget_tokens": budget}
+
+
+def _system_blocks(blocks: list[Any]) -> list[dict[str, Any]]:
+    """把 ContextBuilder 的分节转成 Anthropic system blocks（缓存断点随分节迁移）。"""
+    out: list[dict[str, Any]] = []
+    for part in blocks:
+        if not isinstance(part, dict):
+            continue
+        text = str(part.get("text") or "").strip()
+        if not text:
+            continue
+        block: dict[str, Any] = {"type": "text", "text": text}
+        if part.get("cache"):
+            block["cache_control"] = {"type": "ephemeral"}
+        out.append(block)
+    return out
+
+
+def _mark_last_message_cache(messages: list[dict[str, Any]]) -> None:
+    """给最近一条消息的最后一个块加缓存断点（调用方负责新增对象可安全修改）。"""
+    if not messages:
+        return
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str) and content:
+        last["content"] = [
+            {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+        ]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+
 
 def _blocks(text: str, paths: list[str]) -> list[dict[str, Any]]:
     """文本 + 图片 -> Messages API 内容块；读取失败的图片改为文字说明。"""
@@ -120,11 +200,11 @@ def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         role = msg.get("role")
         if role == "system":
             continue
-        if role == "assistant" and msg.get("tool_calls"):
-            blocks: list[dict[str, Any]] = []
+        if role == "assistant" and (msg.get("tool_calls") or _thinking_blocks(msg)):
+            blocks: list[dict[str, Any]] = [*_thinking_blocks(msg)]
             if msg.get("content"):
                 blocks.append({"type": "text", "text": msg["content"]})
-            for call in msg["tool_calls"]:
+            for call in msg.get("tool_calls") or []:
                 blocks.append(
                     {
                         "type": "tool_use",
@@ -156,12 +236,35 @@ def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _thinking_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """还原 Anthropic 思考块（只接受协议定义的字段，避免把任意数据发回上游）。"""
+    out: list[dict[str, Any]] = []
+    for block in message.get("native_blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "thinking":
+            out.append(
+                {
+                    "type": "thinking",
+                    "thinking": str(block.get("thinking") or ""),
+                    "signature": str(block.get("signature") or ""),
+                }
+            )
+        elif kind == "redacted_thinking":
+            out.append({"type": "redacted_thinking", "data": str(block.get("data") or "")})
+    return out
+
+
 def _parse(data: dict[str, Any]) -> ModelReply:
     text_parts: list[str] = []
     calls: list[ToolCall] = []
+    native: list[dict[str, Any]] = []
     for block in data.get("content") or []:
         if block.get("type") == "text":
             text_parts.append(block.get("text") or "")
+        elif block.get("type") in {"thinking", "redacted_thinking"}:
+            native.extend(_thinking_blocks({"native_blocks": [block]}))
         elif block.get("type") == "tool_use":
             calls.append(
                 make_tool_call(
@@ -174,7 +277,9 @@ def _parse(data: dict[str, Any]) -> ModelReply:
     return ModelReply(
         text="".join(text_parts),
         tool_calls=calls,
-        usage={k: v for k, v in usage.items() if isinstance(v, int)},
+        usage=int_items(usage),
+        finish_reason=normalize_finish_reason(data.get("stop_reason")),
+        native_blocks=native,
         raw=data,
     )
 
@@ -185,7 +290,9 @@ class _AnthropicStream:
     def __init__(self) -> None:
         self.text: list[str] = []
         self.tools: dict[int, dict[str, str]] = {}
+        self.native: dict[int, dict[str, Any]] = {}
         self.usage: dict[str, int] = {}
+        self.stop_reason: str = ""
         # 收到 message_stop 才说明这是一条完整的流；连接提前关闭时保持 False
         self.finished = False
 
@@ -206,6 +313,9 @@ class _AnthropicStream:
             self.finished = True
         elif kind == "message_delta":
             self.usage.update(int_items(event.get("usage")))
+            stop_reason = (event.get("delta") or {}).get("stop_reason")
+            if stop_reason:
+                self.stop_reason = str(stop_reason)
         elif kind == "content_block_start":
             block = event.get("content_block") or {}
             if block.get("type") == "tool_use":
@@ -213,6 +323,17 @@ class _AnthropicStream:
                     "id": str(block.get("id") or ""),
                     "name": str(block.get("name") or ""),
                     "json": "",
+                }
+            elif block.get("type") == "thinking":
+                self.native[self._index(event)] = {
+                    "type": "thinking",
+                    "thinking": str(block.get("thinking") or ""),
+                    "signature": str(block.get("signature") or ""),
+                }
+            elif block.get("type") == "redacted_thinking":
+                self.native[self._index(event)] = {
+                    "type": "redacted_thinking",
+                    "data": str(block.get("data") or ""),
                 }
         elif kind == "content_block_delta":
             delta = event.get("delta") or {}
@@ -225,16 +346,34 @@ class _AnthropicStream:
                 slot = self.tools.get(self._index(event))
                 if slot is not None:
                     slot["json"] += str(delta.get("partial_json") or "")
+            elif delta.get("type") == "thinking_delta":
+                slot = self.native.get(self._index(event))
+                if slot is not None and slot.get("type") == "thinking":
+                    slot["thinking"] = str(slot.get("thinking") or "") + str(
+                        delta.get("thinking") or ""
+                    )
+            elif delta.get("type") == "signature_delta":
+                slot = self.native.get(self._index(event))
+                if slot is not None and slot.get("type") == "thinking":
+                    slot["signature"] = str(slot.get("signature") or "") + str(
+                        delta.get("signature") or ""
+                    )
         return None
 
     def result(self) -> ModelReply | None:
-        if not self.text and not self.tools:
+        if not self.text and not self.tools and not self.native:
             return None
         calls = [
             make_tool_call(slot["id"], slot["name"], slot["json"])
             for _, slot in sorted(self.tools.items())
         ]
-        return ModelReply(text="".join(self.text), tool_calls=calls, usage=self.usage)
+        return ModelReply(
+            text="".join(self.text),
+            tool_calls=calls,
+            usage=self.usage,
+            finish_reason=normalize_finish_reason(self.stop_reason),
+            native_blocks=[self.native[index] for index in sorted(self.native)],
+        )
 
 
 # 兼容旧引用

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,7 +51,12 @@ def _verifications(session: Any) -> str:
         return "（本会话没有运行测试或检查）"
     lines = []
     for item in records[-10:]:
-        stamp = datetime.fromtimestamp(item.get("at", 0)).astimezone().strftime("%H:%M")
+        try:
+            at = float(item.get("at", 0) or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        # 带 UTC 时区解析时间戳：Windows 上负偏移时区的 fromtimestamp(0) 会抛 OSError
+        stamp = datetime.fromtimestamp(at, timezone.utc).astimezone().strftime("%H:%M")
         state = "✅ 通过" if item.get("ok") else "❌ 未通过"
         lines.append(f"- {stamp} {item.get('kind')} {state}：{item.get('summary', '')}")
     return "\n".join(lines)

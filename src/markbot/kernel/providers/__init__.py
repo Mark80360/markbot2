@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from markbot.kernel.config import Config, resolve_provider_kind, resolve_secret_ref
+from markbot.kernel.model_profile import resolve_model_profile
 from markbot.kernel.providers.anthropic import AnthropicProvider
 from markbot.kernel.providers.base import (
     ContentRejectedError,
@@ -142,8 +143,12 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
         prompt_cache = cache in {"true", "1", "yes", "on"} or (
             cache == "auto" and "api.anthropic.com" in base
         )
+        profile = resolve_model_profile(cfg)
         return AnthropicProvider(
             prompt_cache=prompt_cache,
+            thinking=profile.thinking,
+            thinking_budget_tokens=profile.thinking_budget_tokens,
+            parallel_tool_calls=profile.parallel_tool_calls,
             api_key=key,
             model=model,
             base_url=base,
@@ -162,6 +167,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
         if not key:
             raise ProviderError("缺少 api_key（[agent] api_key 或 [secrets] OPENAI_API_KEY）")
         base = cfg.agent.base_url or "https://api.openai.com/v1"
+        profile = resolve_model_profile(cfg)
         return OpenAICompatProvider(
             api_key=key,
             model=model,
@@ -170,6 +176,8 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
             timeout_s=cfg.agent.request_timeout_s,
             max_retries=cfg.agent.max_retries,
             retry_backoff_s=cfg.agent.retry_backoff_s,
+            reasoning_effort=profile.reasoning_effort,
+            parallel_tool_calls=profile.parallel_tool_calls,
         )
     raise ProviderError(f"未知 provider: {kind}")
 

@@ -48,9 +48,56 @@ def normalize_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
+def _nested_int(usage: dict[str, Any], *path: str) -> int:
+    node: Any = usage
+    for key in path:
+        if not isinstance(node, dict):
+            return 0
+        node = node.get(key)
+    return node if isinstance(node, int) and not isinstance(node, bool) else 0
+
+
+def usage_extras(usage: dict[str, Any] | None) -> dict[str, int]:
+    """``normalize_usage`` 之外的用量：缓存写入、推理 token、含缓存的总输入。
+
+    ``tokens_in`` 保留各家原义（OpenAI 的 prompt_tokens 含缓存命中，Anthropic 的
+    input_tokens 不含），做预算/比例换算时应使用这里的 ``tokens_input_total``。
+    """
+    if not isinstance(usage, dict):
+        return {"tokens_cache_write": 0, "tokens_reasoning": 0, "tokens_input_total": 0}
+    normalized = normalize_usage(usage)
+    cached = normalized["tokens_cached"]
+    cache_write = _nested_int(usage, "cache_creation_input_tokens")
+    reasoning = _first_int(
+        _nested_int(usage, "reasoning_tokens"),
+        _nested_int(usage, "completion_tokens_details", "reasoning_tokens"),
+        _nested_int(usage, "output_tokens_details", "reasoning_tokens"),
+        _nested_int(usage, "output_tokens_details", "thinking_tokens"),
+    )
+    if "prompt_tokens" in usage:
+        total = normalized["tokens_in"]
+    elif "input_tokens" in usage:
+        total = normalized["tokens_in"] + cached + cache_write
+    else:
+        total = normalized["tokens_in"]
+    return {
+        "tokens_cache_write": cache_write,
+        "tokens_reasoning": reasoning,
+        "tokens_input_total": total,
+    }
+
+
+def _first_int(*values: int) -> int:
+    for value in values:
+        if value:
+            return value
+    return 0
+
+
 def add_usage(total: dict[str, int], usage: dict[str, Any] | None) -> dict[str, int]:
     """把一次调用的 usage 累加进 ``total``（归一化后的字段）。"""
-    for key, value in normalize_usage(usage).items():
+    merged = {**normalize_usage(usage), **usage_extras(usage)}
+    for key, value in merged.items():
         total[key] = total.get(key, 0) + value
     return total
 
@@ -102,9 +149,9 @@ class Metrics:
         if home is not None:
             for event in read_events(home, days=1):
                 if event.get("kind") == "provider":
-                    self.today_tokens += int(event.get("tokens_in") or 0) + int(
-                        event.get("tokens_out") or 0
-                    )
+                    self.today_tokens += int(
+                        event.get("tokens_input_total") or event.get("tokens_in") or 0
+                    ) + int(event.get("tokens_out") or 0)
 
     def observe(self, event: dict[str, Any]) -> None:
         kind = event.get("kind")
@@ -132,10 +179,14 @@ class Metrics:
                     self.provider_failures[str(event.get("error_class") or "error")] += 1
                 tokens_in = int(event.get("tokens_in") or 0)
                 tokens_out = int(event.get("tokens_out") or 0)
+                input_total = int(event.get("tokens_input_total") or tokens_in)
                 self.tokens["in"] += tokens_in
                 self.tokens["out"] += tokens_out
                 self.tokens["cached"] += int(event.get("tokens_cached") or 0)
-                self.today_tokens += tokens_in + tokens_out
+                self.tokens["input_total"] += input_total
+                self.tokens["cache_write"] += int(event.get("tokens_cache_write") or 0)
+                self.tokens["reasoning"] += int(event.get("tokens_reasoning") or 0)
+                self.today_tokens += input_total + tokens_out
 
     def tokens_today(self) -> int:
         with self._lock:
@@ -163,6 +214,11 @@ class Metrics:
                 "provider_calls": dict(self.provider_calls),
                 "provider_failures": dict(self.provider_failures),
                 "tokens": dict(self.tokens),
+                "prompt_cache_hit_ratio": (
+                    round(self.tokens["cached"] / self.tokens["input_total"], 4)
+                    if self.tokens["input_total"]
+                    else 0.0
+                ),
                 "tokens_today": self.today_tokens,
                 "turn_p50_s": self._quantile(durations, 0.5),
                 "turn_p95_s": self._quantile(durations, 0.95),
@@ -200,6 +256,9 @@ class Metrics:
                [({"direction": k}, v) for k, v in sorted(snap["tokens"].items())])
         metric("markbot_tokens_today", "gauge", "Model tokens used today (input+output)",
                [({}, snap["tokens_today"])])
+        metric("markbot_prompt_cache_hit_ratio", "gauge",
+               "Cached input tokens / total input tokens since process start",
+               [({}, snap["prompt_cache_hit_ratio"])])
         for name, value in sorted((extra or {}).items()):
             metric(name, "gauge", name, [({}, value)])
         return "\n".join(lines) + "\n"
@@ -336,4 +395,5 @@ __all__ = [
     "read_events",
     "render_summary",
     "summarize",
+    "usage_extras",
 ]

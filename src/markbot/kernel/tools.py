@@ -62,13 +62,19 @@ class ToolRegistry:
 
         ``expose="deferred"`` 的工具不常驻提示词，只有被本会话 ``load_tools`` 激活后
         才出现在后续请求里（压缩上下文占用与工具选择噪音）；``hidden`` 永不下发。
+        常驻工具保持排序稳定，激活的 deferred 工具追加在末尾：中途加载不改变已缓存
+        前缀里的工具顺序。
         """
         active_names = set(active or ())
-        return [
-            tool.schema()
-            for tool in self.all()
-            if tool.expose in expose or (tool.expose == "deferred" and tool.name in active_names)
-        ]
+        tools = self.all()
+        selected = [tool for tool in tools if tool.expose in expose]
+        names = {tool.name for tool in selected}
+        selected.extend(
+            tool
+            for tool in tools
+            if tool.expose == "deferred" and tool.name in active_names and tool.name not in names
+        )
+        return [tool.schema() for tool in selected]
 
     def deferred_tools(self) -> list[Tool]:
         return [tool for tool in self.all() if tool.expose == "deferred"]

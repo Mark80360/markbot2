@@ -84,6 +84,11 @@ def int_items(value: Any) -> dict[str, int]:
 
 
 _CACHE_DETAIL_KEYS = ("prompt_tokens_details", "input_tokens_details")
+_REASONING_DETAIL_KEYS = (
+    ("completion_tokens_details", "reasoning_tokens"),
+    ("output_tokens_details", "reasoning_tokens"),
+    ("output_tokens_details", "thinking_tokens"),
+)
 
 
 def usage_items(value: Any) -> dict[str, int]:
@@ -101,6 +106,13 @@ def usage_items(value: Any) -> dict[str, int]:
             cached = detail.get("cached_tokens")
             if isinstance(cached, int) and not isinstance(cached, bool):
                 items.setdefault("cached_tokens", cached)
+        for key, field in _REASONING_DETAIL_KEYS:
+            detail = value.get(key)
+            if not isinstance(detail, dict):
+                continue
+            amount = detail.get(field)
+            if isinstance(amount, int) and not isinstance(amount, bool):
+                items.setdefault("reasoning_tokens", amount)
     return items
 
 

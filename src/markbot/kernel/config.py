@@ -62,6 +62,20 @@ class AgentConfig:
     # 不能看图时图片换成文字占位，可配置 [agent.roles.vision] 让 view_image 交给视觉模型描述
     vision: str = "auto"
     vision_max_images: int = 3   # 每次请求最多附带的图片数（最近的优先）
+    # ---- 模型能力档案（kernel.model_profile；适配原生 agent 模型，见 ADR 0018）----
+    # 提示词风格：auto = 离线 Provider 用 guided，真实模型用 minimal；guided 保留教学式工作规则
+    prompt_style: str = "auto"
+    # Anthropic thinking：off | enabled | adaptive（enabled 时预算见下）
+    thinking: str = "off"
+    thinking_budget_tokens: int = 0     # 0 = 自动（max_tokens 的一半左右，至少 1024）
+    # OpenAI 兼容网关的 reasoning_effort；留空不发送
+    reasoning_effort: str = ""
+    # 是否允许 Provider 侧并行工具调用；false 时显式关闭（Anthropic 用 tool_choice）
+    parallel_tool_calls: bool = True
+    # 请求副本里对重复读取/重复工具结果做占位替换。会改写历史前缀、破坏 prompt cache，默认关闭
+    history_dedupe: bool = False
+    # 是否向模型暴露 echo 等测试/诊断工具；None = 离线 Provider 暴露、真实模型隐藏
+    expose_debug_tools: bool | None = None
 
 
 @dataclass

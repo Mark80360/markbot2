@@ -45,6 +45,7 @@ def redacted_message(message: Message, placeholder: str) -> Message:
     return message.model_copy(
         update={
             "content": placeholder,
+            "native_blocks": [],
             "tool_calls": [
                 call.model_copy(update={"arguments": {}}) for call in message.tool_calls
             ],

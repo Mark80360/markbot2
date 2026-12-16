@@ -26,6 +26,10 @@ class Message(_Model):
     is_error: bool = False
     # 附带的图片路径（ADR 0015）：只记路径，发给模型时 provider 才读取编码
     images: list[str] = Field(default_factory=list)
+    # provider 原生块（thinking / reasoning item / signature 等）。只在当前进程内用于
+    # 工具循环中把推理状态原样回传；不写入 events.jsonl / 归档（敏感推理不落盘）。
+    # 经 Session.append_assistant(native_blocks=...) 写入，messages_for_model 显式带出。
+    native_blocks: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
 
 
 class SessionEvent(_Model):

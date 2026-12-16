@@ -30,6 +30,7 @@ from markbot.kernel.metrics import (
     classify_provider_error,
     classify_tool_error,
     normalize_usage,
+    usage_extras,
 )
 from markbot.kernel.permissions import PermissionPolicy
 from markbot.kernel.providers.base import (
@@ -42,13 +43,22 @@ from markbot.kernel.session import redact_known
 from markbot.kernel.tools import KernelToolContext, SessionToolCatalog, ToolRegistry
 from markbot.kernel.turn import turn_ui
 
+_TURN_USAGE_KEYS = (
+    "tokens_in",
+    "tokens_out",
+    "tokens_cached",
+    "tokens_cache_write",
+    "tokens_reasoning",
+    "tokens_input_total",
+)
+
 
 def add_turn_usage(usage: dict[str, int] | None) -> None:
     """把子代理等额外调用的 usage（归一化字段）计入当前回合（ADR 0013）。"""
     total = _TURN_USAGE.get()
     if total is None or not usage:
         return
-    for key in ("tokens_in", "tokens_out", "tokens_cached"):
+    for key in _TURN_USAGE_KEYS:
         total[key] = total.get(key, 0) + int(usage.get(key) or 0)
 
 _logger = logging.getLogger("markbot.loop")
@@ -166,6 +176,10 @@ class LoopConfig:
     explore_streak_limit: int = 8
     # 改了代码却没验证就要结束时，提醒模型验证一次（ADR 0012）
     verify_reminder: bool = True
+    # guided = 保留面向弱模型的教学规则与反复提醒；minimal = 只靠系统契约与硬预算
+    prompt_style: str = "guided"
+    # 是否向模型暴露 echo 等测试/诊断工具（离线/测试环境保留）
+    expose_debug_tools: bool = True
 
 
 VERIFY_REMINDER = (
@@ -185,6 +199,13 @@ EXPLORE_REMINDER = (
     "拿到 1–2 次证据后就该停止探测，直接向用户说明限制并给出替代方案；"
     "已有足够信息就收尾回复，不要再反复换参数重试。"
 )
+
+_FINISH_NOTICES = {
+    "content_filter": ("filtered", "本次回复被上游内容过滤中止。"),
+    "refusal": ("refusal", "模型拒绝了本次请求。"),
+    "pause_turn": ("paused", "模型暂停了本轮输出，未完成。"),
+}
+LENGTH_NOTICE = "回复达到输出 token 上限被截断；请调大 [agent].max_tokens 或把任务拆小。"
 
 INJECTION_PREFIX = "[用户插话]"
 INJECTION_HINT = (
@@ -257,6 +278,31 @@ def _changed_files(session: Any, limit: int = 5) -> str:
     names = [Path(path).name for path in (getattr(session, "file_changes", None) or {})]
     shown = "、".join(names[:limit])
     return shown + (f" 等 {len(names)} 个文件" if len(names) > limit else "")
+
+
+def _log_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """交互日志用的请求视图：去掉内部 system_blocks，推理块只留类型占位。"""
+    messages = payload.get("messages")
+    has_native = isinstance(messages, list) and any(
+        isinstance(m, dict) and m.get("native_blocks") for m in messages
+    )
+    if not has_native and "system_blocks" not in payload:
+        return payload
+    out = dict(payload)
+    out.pop("system_blocks", None)
+    if has_native:
+        rendered: list[Any] = []
+        for message in messages:
+            if isinstance(message, dict) and message.get("native_blocks"):
+                kinds = [
+                    {"type": str(block.get("type") or "native"), "omitted": True}
+                    for block in message["native_blocks"]
+                    if isinstance(block, dict)
+                ]
+                message = {**message, "native_blocks": kinds}
+            rendered.append(message)
+        out["messages"] = rendered
+    return out
 
 
 @dataclass
@@ -376,7 +422,7 @@ class AgentLoop:
         started = time.monotonic()
         turn_started_at = time.time()
         # 本回合所有模型调用的累计 usage；_complete 每次调用都往里加
-        session_usage = {"tokens_in": 0, "tokens_out": 0, "tokens_cached": 0}
+        session_usage = {key: 0 for key in _TURN_USAGE_KEYS}
         # 子代理在同一个任务里嵌套运行：结束后必须恢复外层回合的累计
         usage_token = _TURN_USAGE.set(session_usage)
         progress_token = _TURN_PROGRESS.set(on_progress)
@@ -416,6 +462,7 @@ class AgentLoop:
                     break
                 if (
                     self._cfg.max_turn_seconds > 0
+                    and self._cfg.prompt_style == "guided"
                     and not turn_reminded
                     and elapsed >= self._cfg.max_turn_seconds * self._cfg.turn_reminder_ratio
                     and steps < self._cfg.max_steps - 1
@@ -468,14 +515,58 @@ class AgentLoop:
                 )
                 last_usage = dict(reply.usage or {})
                 if self._logs:
-                    self._logs.exchange(session.id, payload, reply)
+                    self._logs.exchange(session.id, _log_payload(payload), reply)
                 await self._events.emit(
                     EventName.AFTER_PROVIDER_RESPONSE, session=session, reply=reply
                 )
 
+                finish = str(getattr(reply, "finish_reason", "") or "")
+                if finish in _FINISH_NOTICES:
+                    reason, notice = _FINISH_NOTICES[finish]
+                    session.append_assistant(reply.text, native_blocks=reply.native_blocks)
+                    text = reply.text.strip()
+                    text = f"{text}\n\n{notice}".strip() if text else notice
+                    result = TurnResult(
+                        text=text,
+                        tool_calls=tool_calls_made,
+                        stopped_reason=reason,
+                        error=notice,
+                        session_id=session.id,
+                        usage=last_usage,
+                    )
+                    self._log(
+                        "WARN",
+                        "模型以非正常结束原因收尾",
+                        session=session.id,
+                        finish_reason=finish,
+                    )
+                    self._status(notice)
+                    break
+                if finish == "length" and not reply.tool_calls:
+                    session.append_assistant(reply.text, native_blocks=reply.native_blocks)
+                    text = reply.text.strip()
+                    text = f"{text}\n\n{LENGTH_NOTICE}" if text else LENGTH_NOTICE
+                    result = TurnResult(
+                        text=text,
+                        tool_calls=tool_calls_made,
+                        stopped_reason="truncated",
+                        error=LENGTH_NOTICE,
+                        session_id=session.id,
+                        usage=last_usage,
+                    )
+                    self._log("WARN", "模型输出达到 max_tokens 上限", session=session.id)
+                    self._status("回复达到输出 token 上限，已截断")
+                    break
+                if finish == "length" and reply.tool_calls:
+                    # 工具调用已产出；参数截断由后续 parse_error 兜底，这里留痕
+                    self._log(
+                        "WARN", "工具调用处输出达到 max_tokens 上限", session=session.id
+                    )
+
                 if (
                     not reply.tool_calls
                     and self._cfg.verify_reminder
+                    and self._cfg.prompt_style == "guided"
                     and not reminded
                     and steps < self._cfg.max_steps - 1
                     and _needs_verification(
@@ -484,7 +575,7 @@ class AgentLoop:
                 ):
                     # 不结束回合：把提醒作为一条用户消息写回会话，让模型先验证（只提醒一次）
                     reminded = True
-                    session.append_assistant(reply.text)
+                    session.append_assistant(reply.text, native_blocks=reply.native_blocks)
                     session.append_user(VERIFY_REMINDER.format(files=_changed_files(session)))
                     self._log("INFO", "验证提醒", session=session.id)
                     self._status("提醒：改动尚未验证，继续运行测试/检查")
@@ -499,7 +590,7 @@ class AgentLoop:
                         else []
                     )
                     if pending:
-                        session.append_assistant(reply.text)
+                        session.append_assistant(reply.text, native_blocks=reply.native_blocks)
                         self._append_injections(session, pending)
                         self._log(
                             "INFO", "结束前收到用户插话，继续回合", session=session.id,
@@ -507,7 +598,7 @@ class AgentLoop:
                         )
                         self._status("收到用户插话，继续处理")
                         continue
-                    session.append_assistant(reply.text)
+                    session.append_assistant(reply.text, native_blocks=reply.native_blocks)
                     text = reply.text.strip()
                     if notes:
                         text = (text + "\n\n" + "\n".join(notes)).strip()
@@ -524,7 +615,11 @@ class AgentLoop:
                     self._status(f"模型: {reply.text.strip()}")
                 if tool_calls_made + len(reply.tool_calls) > self._cfg.max_tool_calls:
                     tool_calls_made += len(reply.tool_calls)
-                    session.append_assistant(reply.text, tool_calls=reply.tool_calls)
+                    session.append_assistant(
+                        reply.text,
+                        tool_calls=reply.tool_calls,
+                        native_blocks=reply.native_blocks,
+                    )
                     # 即使拒绝执行也要补齐 tool result，保持调用/结果配对。
                     guarded = [
                         ToolResult.error("guard: 工具调用总数超过上限，已跳过", guard=True)
@@ -542,7 +637,11 @@ class AgentLoop:
                     break
 
                 tool_calls_made += len(reply.tool_calls)
-                session.append_assistant(reply.text, tool_calls=reply.tool_calls)
+                session.append_assistant(
+                    reply.text,
+                    tool_calls=reply.tool_calls,
+                    native_blocks=reply.native_blocks,
+                )
                 slots: list[ToolResult | None] = [None] * len(reply.tool_calls)
                 try:
                     await self._execute_tools(
@@ -568,6 +667,7 @@ class AgentLoop:
                     last_tool_name = None
                 if (
                     self._cfg.explore_streak_limit > 0
+                    and self._cfg.prompt_style == "guided"
                     and not explore_reminded
                     and same_tool_streak >= self._cfg.explore_streak_limit
                     and steps < self._cfg.max_steps - 1
@@ -753,7 +853,10 @@ class AgentLoop:
         active = ()
         if isinstance(metadata, dict):
             active = metadata.get(SessionToolCatalog.ACTIVE_KEY) or ()
-        return self._tools.schemas(active=active)
+        schemas = self._tools.schemas(active=active)
+        if not self._cfg.expose_debug_tools:
+            schemas = [schema for schema in schemas if schema.get("name") != "echo"]
+        return schemas
 
     def _apply_injections(self, session: Any, injections: Any) -> int:
         """安全点消费插话：返回本次写入会话的条数。"""
@@ -1009,7 +1112,8 @@ class AgentLoop:
         """用真实的输入 token 数校准字符/token 比例，并据此调整压缩阈值（ADR 0013）。"""
         if not self._token_budget:
             return
-        tokens = normalize_usage(getattr(reply, "usage", None))["tokens_in"]
+        # 缓存命中也占用输入窗口；Anthropic 的 input_tokens 不含缓存读，必须用总输入
+        tokens = usage_extras(getattr(reply, "usage", None))["tokens_input_total"]
         chars = estimate_chars(payload)
         if tokens < 200 or chars < 500:
             return
@@ -1032,7 +1136,8 @@ class AgentLoop:
     def _provider_event(self, started: float, reply: Any, exc: BaseException | None) -> None:
         if not self._logs:
             return
-        usage = normalize_usage(getattr(reply, "usage", None) if reply is not None else None)
+        raw_usage = getattr(reply, "usage", None) if reply is not None else None
+        usage = {**normalize_usage(raw_usage), **usage_extras(raw_usage)}
         self._logs.event(
             "provider",
             model=str(getattr(self._provider, "last_used", "") or getattr(self._provider, "name", "-")),
