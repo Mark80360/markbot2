@@ -16,6 +16,9 @@ from typing import Any, Literal
 ScheduleKind = Literal["at", "every", "cron"]
 Delivery = Literal["none", "channel"]
 
+# 每个任务可持久化的历史经验上限（字符）：会原样注入下次执行的提示词，必须有界。
+TIPS_MAX_CHARS = 4000
+
 
 def now_ms() -> int:
     return int(time.time() * 1000)
@@ -190,6 +193,8 @@ class CronJob:
     enabled: bool
     schedule: CronSchedule
     payload: CronPayload
+    # 任务级历史经验（前几次执行沉淀的操作性事实），由执行者主动更新，下次执行注入提示词
+    tips: str = ""
     state: CronJobState = field(default_factory=CronJobState)
     created_at_ms: int = field(default_factory=now_ms)
     updated_at_ms: int = field(default_factory=now_ms)
@@ -202,6 +207,7 @@ class CronJob:
             "enabled": self.enabled,
             "schedule": self.schedule.to_dict(),
             "payload": self.payload.to_dict(),
+            "tips": self.tips,
             "state": self.state.to_dict(),
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
@@ -216,6 +222,7 @@ class CronJob:
             enabled=bool(data.get("enabled", True)),
             schedule=CronSchedule.from_dict(data.get("schedule") or {}),
             payload=CronPayload.from_dict(data.get("payload") or {}),
+            tips=str(data.get("tips") or ""),
             state=CronJobState.from_dict(data.get("state") or {}),
             created_at_ms=int(data.get("created_at_ms") or now_ms()),
             updated_at_ms=int(data.get("updated_at_ms") or now_ms()),
@@ -240,6 +247,7 @@ def _opt_str(value: Any) -> str | None:
 
 
 __all__ = [
+    "TIPS_MAX_CHARS",
     "CronJob",
     "CronJobState",
     "CronPayload",

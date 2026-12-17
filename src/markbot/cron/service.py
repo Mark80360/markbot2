@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from markbot.api.redaction import redact_secrets
 from markbot.cron.types import (
+    TIPS_MAX_CHARS,
     CronJob,
     CronJobState,
     CronPayload,
@@ -287,6 +289,26 @@ class CronService:
             self._save(jobs)
         self.wake()
         logger.info("更新定时任务 id=%s", job_id)
+        return job
+
+    def set_tips(self, job_id: str, tips: str) -> CronJob:
+        """整体替换任务的 tips。由执行者（Agent）根据本次执行经验重写，不追加。"""
+        text = redact_secrets(str(tips or "")).strip()
+        if len(text) > TIPS_MAX_CHARS:
+            raise CronError(
+                f"tips 过长（{len(text)} 字符，上限 {TIPS_MAX_CHARS}）："
+                "请精简为可复用的操作经验后再写入"
+            )
+        now = now_ms()
+        with self._lock:
+            jobs = self._load()
+            job = next((item for item in jobs if item.id == job_id), None)
+            if job is None:
+                raise CronError(f"找不到定时任务: {job_id}")
+            job.tips = text
+            job.updated_at_ms = now
+            self._save(jobs)
+        logger.info("更新定时任务 tips id=%s chars=%d", job_id, len(text))
         return job
 
     def remove_job(self, job_id: str) -> bool:

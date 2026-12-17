@@ -15,17 +15,17 @@ from pydantic import BaseModel, Field
 
 from markbot.api.tool import Tool, ToolContext, ToolResult
 from markbot.cron.service import CronError, CronService, resolve_timezone
-from markbot.cron.types import CronJob, CronSchedule, ms_to_iso, now_ms
+from markbot.cron.types import TIPS_MAX_CHARS, CronJob, CronSchedule, ms_to_iso, now_ms
 
 ServiceProvider = Callable[[], Optional[CronService]]
 
 
 class CronIn(BaseModel):
     action: Literal[
-        "add", "list", "update", "remove", "enable", "disable", "history", "run"
+        "add", "list", "update", "remove", "enable", "disable", "history", "run", "tips"
     ] = Field(
         description="add 新建；list 查看；update 修改；remove 删除；enable/disable 启停；"
-        "history 查看运行历史；run 立即触发一次"
+        "history 查看运行历史；run 立即触发一次；tips 更新任务级历史经验"
     )
     name: str = Field(default="", description="任务名，留空取任务内容前 60 字")
     message: str = Field(
@@ -50,6 +50,13 @@ class CronIn(BaseModel):
     )
     include_disabled: bool = Field(default=False, description="list 时是否包含已停用任务")
     limit: int = Field(default=5, ge=1, le=20, description="history 返回的条数")
+    tips: str = Field(
+        default="",
+        description=(
+            "action=tips 时要写入的任务级历史经验（整体替换，传空串清空）；"
+            f"最多 {TIPS_MAX_CHARS} 字符，只记可复用的操作经验，不要含密钥或临时新闻内容"
+        ),
+    )
 
 
 DESCRIPTION = (
@@ -57,6 +64,8 @@ DESCRIPTION = (
     "复用同一套工具、权限与会话归档。支持的调度：every_seconds（固定间隔）、"
     "cron_expr（crontab 表达式）、at（一次性时间），三者只能选一个。"
     "delivery=channel 时任务会把最终回复发回创建任务的聊天，否则只归档并写日志。"
+    "每个任务有任务级 tips（历史经验）：下次执行会注入提示词，执行结束后用 "
+    "action=tips 复核并整体更新；在定时任务内调用时 job_id 可省略。"
 )
 
 
@@ -107,6 +116,8 @@ def _handle(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
     if action == "run":
         job = service.trigger_now(_require_id(args))
         return ToolResult(f"已触发任务 {job.id} {job.name}，将在后台串行执行。")
+    if action == "tips":
+        return _tips(service, ctx, args)
     raise CronError(f"未知操作: {action}")
 
 
@@ -257,6 +268,20 @@ def _history(service: CronService, args: CronIn) -> ToolResult:
     return ToolResult("\n".join(lines))
 
 
+def _tips(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
+    job_id = args.job_id.strip()
+    if not job_id:
+        cron = _metadata(ctx).get("cron")
+        if isinstance(cron, dict):
+            job_id = str(cron.get("job_id") or "").strip()
+    if not job_id:
+        raise CronError("tips 需要 job_id（在定时任务内执行时可省略，默认当前任务）")
+    job = service.set_tips(job_id, args.tips)
+    if not job.tips:
+        return ToolResult(f"已清空定时任务 {job.id} 的 tips")
+    return ToolResult(f"已更新定时任务 {job.id} 的 tips（{len(job.tips)} 字符）")
+
+
 def _require_id(args: CronIn) -> str:
     job_id = args.job_id.strip()
     if not job_id:
@@ -353,11 +378,15 @@ def _format_job(job: CronJob) -> str:
     last = job.state.last_status or "从未运行"
     if job.state.last_error:
         last += f"（{job.state.last_error[:100]}）"
-    return (
+    text = (
         f"- {job.id} {job.name} [{state}]\n"
         f"  调度: {job.schedule.describe()} | 下次: {ms_to_iso(job.state.next_run_at_ms)}\n"
         f"  上次: {last} | 投递: {_delivery_label(job)}"
     )
+    tips = " ".join(job.tips.split())
+    if tips:
+        text += f"\n  tips: {tips[:120]}{'…' if len(tips) > 120 else ''}"
+    return text
 
 
 __all__ = ["CronIn", "DESCRIPTION", "build_cron_tool"]

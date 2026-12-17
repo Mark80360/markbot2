@@ -38,7 +38,7 @@ class AgentConfig:
     # 初版字符数与 token 预算（context_budget_chars / context_budget_tokens）已移除。
     context_budget_ratio: float = 0.8
     # 单回合墙钟上限（秒）：到 70% 提醒模型收尾，到时强制结束并返回当前结果；0 = 不限
-    max_turn_seconds: float = 600.0
+    max_turn_seconds: float = 7200.0
     # 同一工具连续调用多少步后提醒模型停止无谓试探（只提醒一次，不强制中断）
     explore_streak_limit: int = 8
     tool_result_max_chars: int = 6_000

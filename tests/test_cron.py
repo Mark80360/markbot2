@@ -13,7 +13,7 @@ from markbot.api.tool import ToolResult
 from markbot.cron.runner import PROMPT_TEMPLATE, build_job_runner
 from markbot.cron.service import CronError, CronService, CronStoreError, resolve_timezone
 from markbot.cron.tool import CronIn, build_cron_tool
-from markbot.cron.types import CronSchedule, now_ms
+from markbot.cron.types import TIPS_MAX_CHARS, CronSchedule, now_ms
 
 
 @pytest.fixture
@@ -487,4 +487,108 @@ def test_service_list_filters_and_sorts(tmp_path: Path) -> None:
     assert resumed.enabled
     assert resumed.state.next_run_at_ms is not None
 
+
+def test_job_tips_roundtrip_and_legacy_default(service: CronService) -> None:
+    job = service.add_job(
+        name="早报",
+        message="做早报",
+        schedule=CronSchedule(kind="every", every_ms=3_600_000),
+    )
+    assert job.tips == ""
+
+    updated = service.set_tips(job.id, "  先复用 workspace/feishu-newsletter 下的脚本  ")
+    assert updated.tips == "先复用 workspace/feishu-newsletter 下的脚本"
+
+    stored = json.loads(service.store_path.read_text(encoding="utf-8"))
+    assert stored["jobs"][0]["tips"] == "先复用 workspace/feishu-newsletter 下的脚本"
+    assert CronService(service.store_path).get_job(job.id).tips == updated.tips
+
+    # 旧 jobs.json 没有 tips 字段时按空字符串读取
+    del stored["jobs"][0]["tips"]
+    service.store_path.write_text(json.dumps(stored), encoding="utf-8")
+    assert service.get_job(job.id).tips == ""
+
+
+def test_job_tips_redacted_and_bounded(service: CronService) -> None:
+    job = service.add_job(
+        name="早报",
+        message="做早报",
+        schedule=CronSchedule(kind="every", every_ms=3_600_000),
+    )
+    with pytest.raises(CronError, match="tips 过长"):
+        service.set_tips(job.id, "x" * (TIPS_MAX_CHARS + 1))
+
+    updated = service.set_tips(job.id, "接口使用 api_key=sk-abcdefghijklmnopqrstuv")
+    assert "sk-abcdefghijklmnopqrstuv" not in updated.tips
+    assert "[REDACTED]" in updated.tips
+
+
+def test_tool_tips_action_defaults_to_current_job(service: CronService) -> None:
+    job = service.add_job(
+        name="早报",
+        message="做早报",
+        schedule=CronSchedule(kind="every", every_ms=3_600_000),
+    )
+    tool = _tool(service)
+    ctx = _ctx(cron=True)
+    ctx.session.metadata["cron"]["job_id"] = job.id
+
+    result = _call(tool, ctx, action="tips", tips="优先使用 crawl_batch.py 抓正文")
+    assert not result.is_error, result.content
+    current = service.get_job(job.id)
+    assert current.tips == "优先使用 crawl_batch.py 抓正文"
+    assert current.payload.message == "做早报"
+
+    cleared = _call(tool, ctx, action="tips", tips="")
+    assert not cleared.is_error
+    assert service.get_job(job.id).tips == ""
+
+    missing = _call(tool, _ctx(), action="tips", tips="x")
+    assert missing.is_error and "需要 job_id" in missing.content
+
+    explicit = _call(tool, _ctx(), action="tips", job_id=job.id, tips="显式指定任务")
+    assert not explicit.is_error
+    assert service.get_job(job.id).tips == "显式指定任务"
+
+
+def test_runner_injects_tips_and_asks_for_reflection(service: CronService) -> None:
+    calls: list[dict] = []
+
+    class FakeKernel:
+        async def run(self, request, **kwargs):
+            calls.append({"request": request, **kwargs})
+            return SimpleNamespace(error="", text="完成")
+
+    service.on_job = build_job_runner(FakeKernel(), run_lock=threading.Lock())
+    job = service.add_job(
+        name="早报",
+        message="做早报",
+        schedule=CronSchedule(kind="at", at_ms=now_ms() + 60_000),
+    )
+    service.set_tips(job.id, "脚本在 workspace/feishu-newsletter/bin")
+    record = asyncio.run(service.run_job_once(job.id))
+
+    assert record.status == "ok"
+    request = calls[0]["request"]
+    assert "脚本在 workspace/feishu-newsletter/bin" in request
+    assert "必须复核" in request
+    assert 'cron(action="tips"' in request
+    assert job.id in request
+
+
+def test_tips_updated_during_run_survive(service: CronService) -> None:
+    async def on_job(job) -> str:
+        service.set_tips(job.id, "本次发现：先抓列表页再按需抓正文")
+        return "完成"
+
+    service.on_job = on_job
+    job = service.add_job(
+        name="早报",
+        message="做早报",
+        schedule=CronSchedule(kind="every", every_ms=3_600_000),
+    )
+    record = asyncio.run(service.run_job_once(job.id))
+
+    assert record.status == "ok"
+    assert service.get_job(job.id).tips == "本次发现：先抓列表页再按需抓正文"
 
