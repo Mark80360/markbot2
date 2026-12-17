@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -387,6 +388,11 @@ class Kernel:
             if tool is None or name == "spawn_agent":
                 missing.append(name)
                 continue
+            # 子代理拿到的是一份显式挑选的工具子集，注册表里只会有这些工具。
+            # 原按需加载（deferred）的工具在子会话里没有激活状态，这里直接展开为常驻；
+            # hidden 工具仍保持隐藏，不通过子代理绕过。
+            if tool.expose == "deferred":
+                tool = replace(tool, expose="direct")
             registry.register(tool, origin=self.runtime.tools.origin_of(name))
         with self._state_lock:
             self._sub_counter += 1

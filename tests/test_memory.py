@@ -418,13 +418,26 @@ def test_compose_sections_drops_low_priority_with_marker():
     assert "已省略" in text and "本轮省略：memory" in text
 
 
-def test_spill_tool_result_keeps_preview_and_file(tmp_path):
+def test_spill_tool_result_keeps_preview_and_index(tmp_path):
     payload = "x" * 500
-    preview, path = spill_tool_result(payload, tmp_path / "files", cap=100)
+    files_dir = tmp_path / "files"
+    preview, path = spill_tool_result(
+        payload, files_dir, cap=100, tool="web_search"
+    )
+    assert path is not None and path.name.startswith("tool-web_search-")
     assert path is not None and path.read_text(encoding="utf-8") == payload
     assert "已落盘" in preview and len(preview) < len(payload)
+    index = (files_dir / "index.txt").read_text(encoding="utf-8")
+    assert path.name in index and "web_search" in index and "500 字符" in index
 
-    small, none = spill_tool_result("ok", tmp_path / "files", cap=100)
+    # 相同内容重复落盘不重复记索引
+    again, same_path = spill_tool_result(
+        payload, files_dir, cap=100, tool="web_search"
+    )
+    assert same_path == path and "已落盘" in again
+    assert (files_dir / "index.txt").read_text(encoding="utf-8").count(path.name) == 1
+
+    small, none = spill_tool_result("ok", files_dir, cap=100)
     assert small == "ok" and none is None
 
 
@@ -612,4 +625,3 @@ def test_consolidator_ignores_non_list_steps(tmp_path):
     assert report.written == 1
     assert not (learned / "skills" / "deploy" / "SKILL.md").exists()
     assert "部署流程" in (learned / "memory" / "wiki" / "deploy.md").read_text(encoding="utf-8")
-

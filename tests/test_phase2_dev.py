@@ -470,9 +470,13 @@ def test_environment_block_has_branch_tools_and_scratch(tmp_path):
     assert git_branch(root) == "feat/x"
     home = tmp_path.resolve() / "home"
     env = LocalExecution(root, guard=PathGuard.build(root, home=home))
+    artifacts = home / "sessions" / "sess_abc" / "files"
+    artifacts.mkdir(parents=True)
+    (artifacts / "index.txt").write_text("# 索引\n", encoding="utf-8")
     block = environment_block(env, Session("t", session_id="sess_abc"))
     assert "git 分支: feat/x" in block
     assert str(home / "sessions" / "sess_abc" / "scratch") in block
+    assert str(artifacts) in block and "index.txt" in block
 
 
 def test_execution_bytes_delete(tmp_path):

@@ -5,6 +5,8 @@
 - 每个 MCP 工具映射为 ``mcp_<server>_<tool>``，名称进入模型前做字符清洗与 64 字符截断；
 - ``enabled_tools`` 是工具白名单：``["*"]`` 表示注册全部能力（工具/资源/提示），
   指定名单时只注册列出的工具，且不注册资源与提示；
+- 工具默认按需加载（``expose="deferred"``），由 ``load_tools`` 发现并激活；
+  需要常驻的 server 可在配置里写 ``expose = "direct"``；
 - 工具入参使用服务端下发的 JSON Schema，客户端只做 provider 兼容化处理
   （本地 ``$ref`` 提升到 ``$defs``、``nullable`` 归一化），不改变服务端校验语义；
 - 只读/幂等的工具在临时故障后可安全重试一次；有副作用的调用一旦发出就不再重放，
@@ -75,6 +77,8 @@ class _ServerSpec:
     tool_timeout: float = 30.0
     connect_timeout: float = 20.0
     enabled_tools: list[str] = field(default_factory=lambda: ["*"])
+    # direct = 不用 load_tools 直接进入模型上下文；deferred = 按需发现（默认）
+    expose: str = "deferred"
     # 该 server 全部工具的能力声明（走 PermissionPolicy）；需要逐次确认的工具名通配
     capabilities: list[str] = field(default_factory=list)
     confirm_tools: list[str] = field(default_factory=list)
@@ -102,6 +106,7 @@ class _ServerSpec:
             "tool_timeout": self.tool_timeout,
             "connect_timeout": self.connect_timeout,
             "enabled_tools": list(self.enabled_tools),
+            "expose": self.expose,
             "capabilities": list(self.capabilities),
             "confirm_tools": list(self.confirm_tools),
         }
@@ -329,6 +334,11 @@ def _parse_servers(config: Mapping[str, Any]) -> dict[str, _ServerSpec]:
         spec.enabled_tools = (
             [str(item) for item in enabled] if isinstance(enabled, list) else ["*"]
         )
+        expose = str(_pick(raw, "expose") or "deferred").strip().lower()
+        if expose not in {"direct", "deferred"}:
+            logger.warning("MCP server '%s': expose=%r 无效，按 deferred 处理", name, expose)
+            expose = "deferred"
+        spec.expose = expose
         caps = _pick(raw, "capabilities")
         spec.capabilities = _valid_capabilities(name, caps)
         confirm = _pick(raw, "confirm_tools", "confirmTools")
@@ -872,6 +882,7 @@ def _make_tool(
         params=_RawArgs,
         handler=handler,
         source="builtin",
+        expose=server.spec.expose,
         capabilities=frozenset(server.spec.capabilities),
         timeout_s=_tool_timeout_budget(timeout),
         input_schema=_normalize_schema_for_provider(
@@ -906,6 +917,7 @@ def _make_resource_tool(server: _ServerRuntime, resource: Any) -> Tool | None:
         params=_RawArgs,
         handler=handler,
         source="builtin",
+        expose=server.spec.expose,
         timeout_s=_tool_timeout_budget(timeout),
         input_schema={"type": "object", "properties": {}},
     )
@@ -949,6 +961,7 @@ def _make_prompt_tool(server: _ServerRuntime, prompt: Any) -> Tool | None:
         params=_RawArgs,
         handler=handler,
         source="builtin",
+        expose=server.spec.expose,
         timeout_s=_tool_timeout_budget(timeout),
         input_schema={
             "type": "object",

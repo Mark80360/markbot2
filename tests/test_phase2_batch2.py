@@ -11,7 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
+from markbot.api.tool import Tool, ToolResult
 from markbot.api.ui import NullUI
 from markbot.extensions import agents, git, report
 from markbot.kernel.config import PermissionConfig, load_config, load_projects, save_project
@@ -196,6 +198,76 @@ def test_spawn_agent_unknown_role_and_list(make_kernel):
     kernel = make_kernel(provider=provider)
     result = asyncio.run(kernel.run("派个巫师"))
     assert "未知角色: wizard" in trajectory_text(kernel.home / "sessions" / result.session_id)
+
+
+def test_spawn_agent_exposes_selected_deferred_tool(make_kernel):
+    class EmptyIn(BaseModel):
+        pass
+
+    async def handler(ctx, args):
+        return ToolResult(content="ok")
+
+    provider = ScriptedProvider(
+        [
+            ModelReply(
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="spawn_agent",
+                        args={
+                            "task": "调用一次",
+                            "role": "explorer",
+                            "tools": ["mcp_demo_search"],
+                        },
+                    )
+                ]
+            ),
+            ModelReply(text="子代理完成"),
+            "主代理完成",
+        ]
+    )
+    kernel = make_kernel(provider=provider)
+    kernel.runtime.tools.register(
+        Tool(
+            name="mcp_demo_search",
+            description="演示 MCP 工具",
+            params=EmptyIn,
+            handler=handler,
+            expose="deferred",
+        )
+    )
+
+    result = asyncio.run(kernel.run("测试子代理按需工具"))
+
+    assert result.text == "主代理完成"
+    child_tools = {tool["name"] for tool in provider.calls[1]["tools"]}
+    assert "mcp_demo_search" in child_tools
+
+
+def test_large_tool_result_spills_with_index(make_kernel):
+    class EmptyIn(BaseModel):
+        pass
+
+    async def handler(ctx, args):
+        return ToolResult(content="x" * 7000)
+
+    provider = ScriptedProvider(
+        [
+            ModelReply(tool_calls=[ToolCall(id="c1", name="big_tool", args={})]),
+            "完成",
+        ]
+    )
+    kernel = make_kernel(provider=provider)
+    kernel.runtime.tools.register(
+        Tool(name="big_tool", description="大结果工具", params=EmptyIn, handler=handler)
+    )
+
+    result = asyncio.run(kernel.run("测试工具结果落盘"))
+
+    assert result.text == "完成"
+    files_dir = kernel.home / "sessions" / result.session_id / "files"
+    index = (files_dir / "index.txt").read_text(encoding="utf-8")
+    assert "big_tool" in index and "tool-big_tool-" in index
 
 
 def test_custom_role_from_sub_agents():

@@ -131,6 +131,15 @@ def scratch_dir(env: Any, session: Any) -> Path | None:
     return path
 
 
+def artifacts_dir(env: Any, session: Any) -> Path | None:
+    """``<home>/sessions/<id>/files``：超限工具结果的落盘目录（只读，内含 index.txt）。"""
+    home = getattr(getattr(env, "guard", None), "home", None)
+    session_id = getattr(session, "id", None)
+    if home is None or not session_id:
+        return None
+    return Path(home) / "sessions" / str(session_id) / "files"
+
+
 # 对话渠道能力说明：模型不知道自己在哪个渠道时，会臆测「不能发图片」（2026-11-23 日志）
 CHANNEL_NOTES = {
     "feishu": (
@@ -181,6 +190,11 @@ def environment_block(env: Any, session: Any = None) -> str:
     scratch = scratch_dir(env, session)
     if scratch is not None:
         lines.append(f"本会话临时目录（可读写，放临时脚本与中间数据）: {scratch}")
+    artifacts = artifacts_dir(env, session)
+    if artifacts is not None and artifacts.is_dir():
+        lines.append(
+            f"本会话工具结果目录（只读，index.txt 为落盘结果索引，按需读取）: {artifacts}"
+        )
     writable = getattr(getattr(env, "guard", None), "writable", ()) or ()
     if writable:
         lines.append(f"共享工作目录（可读写，跨会话保留）: {writable[0]}")
@@ -596,6 +610,7 @@ __all__ = [
     "ContextBuilder",
     "ContextProvider",
     "ContextProviderFactory",
+    "artifacts_dir",
     "dedupe_reads",
     "dedupe_tool_results",
     "environment_block",

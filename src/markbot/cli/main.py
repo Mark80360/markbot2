@@ -405,6 +405,7 @@ allow_project_packages = false # 允许加载 <project>/.markbot/ 下的包
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
 # enabled_tools = ["*"]         # ["*"] = 全部能力；指定名单时只注册这些工具，不注册资源/提示
+# expose = "deferred"           # 默认按需加载（load_tools）；"direct" 常驻上下文
 # tool_timeout = 30             # 单次调用超时（秒）
 #
 # [tools.mcp_servers.remote]

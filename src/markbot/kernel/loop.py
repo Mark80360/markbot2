@@ -934,7 +934,9 @@ class AgentLoop:
                 out.append(result)
                 continue
             try:
-                preview, path = spill_tool_result(result.content, files_dir, cap=cap)
+                preview, path = spill_tool_result(
+                    result.content, files_dir, cap=cap, tool=call.name
+                )
             except OSError as exc:
                 self._log(
                     "WARN", "工具结果落盘失败", session=session.id, tool=call.name, error=str(exc)

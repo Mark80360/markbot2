@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from pydantic import BaseModel
 
@@ -49,6 +51,7 @@ def test_parse_servers_accepts_aliases_and_infers_transport(monkeypatch):
                     "args": ["-y", "server"],
                     "enabledTools": ["read_file"],
                     "toolTimeout": 12,
+                    "expose": "direct",
                 },
                 "remote": {
                     "url": "https://example.com/sse",
@@ -65,7 +68,9 @@ def test_parse_servers_accepts_aliases_and_infers_transport(monkeypatch):
     assert servers["local"].transport == "stdio"
     assert servers["local"].enabled_tools == ["read_file"]
     assert servers["local"].tool_timeout == 12
+    assert servers["local"].expose == "direct"
     assert servers["remote"].transport == "sse"
+    assert servers["remote"].expose == "deferred"
     assert servers["remote"].headers["Authorization"] == "Bearer secret-token"
 
 
@@ -103,3 +108,46 @@ def test_tool_parse_args_uses_raw_schema_when_present():
     assert static.parse_args({"text": "hi"}).text == "hi"
     with pytest.raises(Exception):
         static.parse_args({})
+
+
+def test_mcp_tools_default_to_deferred_and_follow_server_setting():
+    spec = mcp._ServerSpec(name="demo")
+    server = SimpleNamespace(spec=spec, replay_safe={"search": True})
+    tool_def = SimpleNamespace(
+        name="search",
+        description="搜索",
+        inputSchema={"type": "object", "properties": {}},
+    )
+
+    tool = mcp._make_tool(server, tool_def, "search")
+    assert tool is not None and tool.name == "mcp_demo_search"
+    assert tool.expose == "deferred"
+
+    spec.expose = "direct"
+    direct_tool = mcp._make_tool(server, tool_def, "search")
+    assert direct_tool is not None and direct_tool.expose == "direct"
+
+    resource = mcp._make_resource_tool(
+        server, SimpleNamespace(uri="file:///tmp/a", name="a", description="")
+    )
+    prompt = mcp._make_prompt_tool(
+        server,
+        SimpleNamespace(
+            name="chat",
+            description="",
+            arguments=[SimpleNamespace(name="q", description="", required=True)],
+        ),
+    )
+    assert resource is not None and resource.expose == "direct"
+    assert prompt is not None and prompt.expose == "direct"
+
+
+def test_invalid_mcp_expose_falls_back_to_deferred():
+    config = {
+        "tools": {
+            "mcp_servers": {
+                "demo": {"command": "npx", "expose": "always"},
+            }
+        }
+    }
+    assert mcp._parse_servers(config)["demo"].expose == "deferred"

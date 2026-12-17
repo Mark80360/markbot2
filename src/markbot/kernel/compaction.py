@@ -10,12 +10,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from markbot.api.redaction import redact_secrets
 from markbot.kernel.providers.base import Provider
 from markbot.kernel.session import COMPACTION_PREFIX, COMPACTION_SUFFIX, Session
 from markbot.schema.models import Message
@@ -27,23 +30,47 @@ KEEP_RATIO = 0.4
 MAX_KEEP_RATIO = 0.6
 MIN_KEEP_CHARS = 4000
 CURRENT_REQUEST_MAX_CHARS = 2000
+_ARTIFACT_INDEX = "index.txt"
+_ARTIFACT_INDEX_HEADER = "# 本会话工具结果索引（按需读取对应文件，不要整份回读）\n"
+_ARTIFACT_NAME = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _artifact_name(tool: str, digest: str) -> str:
+    safe = _ARTIFACT_NAME.sub("_", str(tool or "")).strip("_")[:40] or "result"
+    return f"tool-{safe}-{digest}.txt"
+
+
+def _append_artifact_index(files_dir: Path, path: Path, tool: str, text: str) -> None:
+    """在结果目录维护一份只供检索的索引；索引只是文件名/摘要视图，可随时重建。"""
+    index = files_dir / _ARTIFACT_INDEX
+    key = f"- {path.name} |"
+    snippet = redact_secrets(" ".join(text.split()))[:160]
+    line = f"{key} {tool or 'tool'} | {len(text)} 字符 | {snippet}\n"
+    with contextlib.suppress(OSError):
+        existing = index.read_text(encoding="utf-8") if index.exists() else ""
+        if key in existing:
+            return
+        header = "" if existing.startswith("#") else _ARTIFACT_INDEX_HEADER
+        index.write_text(header + existing + line, encoding="utf-8")
 
 
 def spill_tool_result(
-    text: str, files_dir: Path, cap: int = 16_000
+    text: str, files_dir: Path, cap: int = 16_000, *, tool: str = ""
 ) -> tuple[str, Path | None]:
-    """超限工具结果落盘，上下文只留路径与预览；返回 ``(替换文本, 落盘路径)``。"""
+    """超限工具结果落盘，上下文只留路径、索引与预览；返回 ``(替换文本, 落盘路径)``。"""
     if len(text) <= cap:
         return text, None
     files_dir = Path(files_dir)
     files_dir.mkdir(parents=True, exist_ok=True)
-    name = f"tool-{hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}.txt"
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+    name = _artifact_name(tool, digest)
     path = files_dir / name
     path.write_text(text, encoding="utf-8")
+    _append_artifact_index(files_dir, path, tool, text)
     head = max(100, min(3000, cap // 2))
     tail = max(50, min(1000, cap // 4))
     preview = (
-        f"[结果已落盘：{path}]\n[总长 {len(text)} 字符]\n"
+        f"[结果已落盘：{path}]\n[总长 {len(text)} 字符；本会话索引 {files_dir / _ARTIFACT_INDEX}]\n"
         f"[开头]\n{text[:head]}\n[... 中间省略 ...]\n[结尾]\n{text[-tail:]}"
     )
     return preview, path

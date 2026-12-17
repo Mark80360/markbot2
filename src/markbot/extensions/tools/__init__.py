@@ -15,11 +15,17 @@ from markbot.api import ExtensionAPI, Tool, ToolResult
 class LoadToolsIn(BaseModel):
     names: list[str] = Field(
         default_factory=list,
-        description="要加载的工具名（也可写工具组前缀，如 browser、xlsx、git、process、sysops）",
+        description=(
+            "要加载的工具名（也可写工具组前缀，如 browser、xlsx、git、process、sysops、"
+            "或 MCP 服务前缀 mcp_<server>）"
+        ),
     )
     query: str = Field(
         default="",
-        description="按关键词或工具组搜索并加载未常驻工具；留空且 names 为空时只列出目录",
+        description=(
+            "按关键词、工具组或 MCP 服务名搜索并加载未常驻工具；"
+            "留空且 names 为空时只列出目录"
+        ),
     )
 
 
@@ -65,7 +71,8 @@ def setup(api: ExtensionAPI) -> None:
             name="load_tools",
             description=(
                 "加载未常驻的工具定义（浏览器 browser_*、表格 xlsx_*、Git 进阶 git_*、"
-                "后台进程 process_*、系统诊断 sysops_*、桌面 desktop_*、cron 等）。"
+                "后台进程 process_*、系统诊断 sysops_*、桌面 desktop_*、cron，"
+                "以及已接入的 MCP 服务工具 mcp_*）。按名字、关键词或 MCP 服务前缀搜索并加载。"
             ),
             params=LoadToolsIn,
             handler=load_tools,

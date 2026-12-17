@@ -219,6 +219,7 @@ allow_project_packages = false # 开启后才加载 <project>/.markbot/
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
 # enabled_tools = ["*"]        # ["*"] = 全部能力；指定名单时只注册这些工具，不注册资源/提示
+# expose = "deferred"          # 默认按需加载（load_tools）；"direct" 常驻上下文
 # tool_timeout = 30
 #
 # [tools.mcp_servers.remote]
@@ -281,6 +282,7 @@ pip install -e ".[mcp]"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
 enabled_tools = ["*"]                   # ["*"] = 工具 + 资源 + 提示；指定名单时只注册这些工具
+expose = "deferred"                     # 默认按需加载；"direct" 则开局常驻上下文
 tool_timeout = 30                       # 单次调用超时（秒）
 connect_timeout = 20
 
@@ -292,6 +294,8 @@ headers = { Authorization = "Bearer ${MCP_TOKEN}" }   # ${VAR} 从进程环境�
 行为约定：
 
 - `type` 支持 `stdio` / `sse` / `streamableHttp`，留空按 `command` / `url` 推断。
+- 工具默认 `deferred`：模型先用 `load_tools` 按名字、关键词或 `mcp_<server>` 前缀发现并加载，
+  再调用；某个 server 需要常驻时写 `expose = "direct"`。
 - 工具名只保留 `[A-Za-z0-9_-]`，超过 64 字符追加哈希后缀；重名时先注册者生效并记录冲突。
 - 参数契约使用服务端下发的 JSON Schema，客户端只做 provider 兼容化（本地 `$ref` 提升、`nullable` 归一）。
 - 声明了 `readOnlyHint` / `idempotentHint` 的工具在瞬态错误后最多重试一次；有副作用的调用
@@ -367,6 +371,8 @@ checks = ["ruff check src tests"] # run_checks 默认命令；留空自动识别
 
 - 文件在本会话读取后被外部修改（例如你在编辑器里改了），`edit_file` / `apply_patch` / `write_file` 会拒绝并要求重新读取。
 - 写文件都是原子的；每个会话有可读写的临时目录 `~/.markbot/sessions/<id>/scratch/`。
+- 超限工具结果落到 `~/.markbot/sessions/<id>/files/`，同目录 `index.txt` 是索引；上下文只留
+  路径与预览，`<env>` 会给出结果目录，模型按需用 `read_file` / `grep_search` 回读。
 - `run_tests` / `run_checks` 的命令按 `run_command` 的规则检查权限：要免确认，把 `python`、`npm`、`ruff` 等加进
   `[permissions].allow_exec`。
 
