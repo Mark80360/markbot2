@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
+import os
 import re
-from dataclasses import dataclass
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,16 @@ CURRENT_REQUEST_MAX_CHARS = 2000
 _ARTIFACT_INDEX = "index.txt"
 _ARTIFACT_INDEX_HEADER = "# 本会话工具结果索引（按需读取对应文件，不要整份回读）\n"
 _ARTIFACT_NAME = re.compile(r"[^A-Za-z0-9_-]+")
+# 单会话落盘配额：超限结果再大也不能把磁盘写满；超配额由调用方截断预览
+SPILL_MAX_TOTAL_BYTES = 64 << 20
+_SPILL_LOCKS: dict[str, threading.Lock] = {}
+_SPILL_LOCKS_GUARD = threading.Lock()
+
+
+def _spill_lock(files_dir: Path) -> threading.Lock:
+    key = str(files_dir)
+    with _SPILL_LOCKS_GUARD:
+        return _SPILL_LOCKS.setdefault(key, threading.Lock())
 
 
 def _artifact_name(tool: str, digest: str) -> str:
@@ -41,37 +53,92 @@ def _artifact_name(tool: str, digest: str) -> str:
 
 
 def _append_artifact_index(files_dir: Path, path: Path, tool: str, text: str) -> None:
-    """在结果目录维护一份只供检索的索引；索引只是文件名/摘要视图，可随时重建。"""
+    """在结果目录维护一份只供检索的索引；索引只是文件名/摘要视图，可随时重建。
+
+    调用方须持有该目录的落盘锁：读-改-写索引在并发落盘时会互相覆盖。
+    """
     index = files_dir / _ARTIFACT_INDEX
     key = f"- {path.name} |"
     snippet = redact_secrets(" ".join(text.split()))[:160]
     line = f"{key} {tool or 'tool'} | {len(text)} 字符 | {snippet}\n"
-    with contextlib.suppress(OSError):
-        existing = index.read_text(encoding="utf-8") if index.exists() else ""
-        if key in existing:
-            return
-        header = "" if existing.startswith("#") else _ARTIFACT_INDEX_HEADER
-        index.write_text(header + existing + line, encoding="utf-8")
+    try:
+        # 索引异常膨胀时不整读：跳过去重检查直接追加（索引可重建）
+        existing = (
+            index.read_text(encoding="utf-8")
+            if index.exists() and index.stat().st_size <= (1 << 20)
+            else ""
+        )
+    except OSError:
+        existing = ""
+    if key in existing:
+        return
+    header = "" if existing.startswith("#") else _ARTIFACT_INDEX_HEADER
+    tmp = index.with_name(f".{index.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(header + existing + line, encoding="utf-8")
+        os.replace(tmp, index)
+    except OSError:
+        tmp.unlink(missing_ok=True)
 
 
 def spill_tool_result(
-    text: str, files_dir: Path, cap: int = 16_000, *, tool: str = ""
+    text: str,
+    files_dir: Path,
+    cap: int = 16_000,
+    *,
+    tool: str = "",
+    session_id: str | None = None,
+    max_total_bytes: int = SPILL_MAX_TOTAL_BYTES,
 ) -> tuple[str, Path | None]:
-    """超限工具结果落盘，上下文只留路径、索引与预览；返回 ``(替换文本, 落盘路径)``。"""
+    """超限工具结果落盘，上下文只留路径、索引与预览；返回 ``(替换文本, 落盘路径)``。
+
+    - 落盘前脱敏（形状+已登记密钥），预览与索引同样只见脱敏文本；
+    - 文件名用完整 sha256，不同内容不会因短哈希碰撞互相覆盖；
+    - 同目录落盘串行化（索引锁），文件原子替换；
+    - ``session_id`` 给出时目录必须是 ``<...>/<session_id>/files``，
+      落盘结果绑死本会话，不能写进别的会话目录；
+    - 目录总字节超配额抛 ``OSError``，由调用方截断预览兜底。
+    """
     if len(text) <= cap:
         return text, None
     files_dir = Path(files_dir)
-    files_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
-    name = _artifact_name(tool, digest)
-    path = files_dir / name
-    path.write_text(text, encoding="utf-8")
-    _append_artifact_index(files_dir, path, tool, text)
+    if session_id is not None:
+        if (
+            ".." in str(session_id)
+            or "/" in str(session_id)
+            or "\\" in str(session_id)
+            or files_dir.name != "files"
+            or files_dir.parent.name != str(session_id)
+        ):
+            raise ValueError(f"落盘目录与会话不匹配: {files_dir} (session={session_id})")
+    safe_text = redact_secrets(text)
+    data = safe_text.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    path = files_dir / _artifact_name(tool, digest)
+    with _spill_lock(files_dir):
+        files_dir.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            used = sum(
+                entry.stat().st_size
+                for entry in files_dir.iterdir()
+                if entry.is_file()
+            )
+            if used + len(data) > max(0, int(max_total_bytes)):
+                raise OSError(
+                    f"工具结果落盘配额已满: 已用 {used} 字节，上限 {max_total_bytes} 字节"
+                )
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        _append_artifact_index(files_dir, path, tool, safe_text)
     head = max(100, min(3000, cap // 2))
     tail = max(50, min(1000, cap // 4))
     preview = (
-        f"[结果已落盘：{path}]\n[总长 {len(text)} 字符；本会话索引 {files_dir / _ARTIFACT_INDEX}]\n"
-        f"[开头]\n{text[:head]}\n[... 中间省略 ...]\n[结尾]\n{text[-tail:]}"
+        f"[结果已落盘：{path}]\n[总长 {len(safe_text)} 字符；本会话索引 {files_dir / _ARTIFACT_INDEX}]\n"
+        f"[开头]\n{safe_text[:head]}\n[... 中间省略 ...]\n[结尾]\n{safe_text[-tail:]}"
     )
     return preview, path
 
@@ -84,36 +151,345 @@ SUMMARIZATION_SYSTEM_PROMPT = (
 
 SUMMARIZATION_PROMPT = """以上是需要压缩的对话。请生成结构化上下文摘要。
 
-严格使用以下格式：
+严格使用以下六段格式，段落不要省略、不要改名、不要输出结构之外的文本；
+某段没有内容时在该段写“(无)”：
 
 ## 目标
 [用户想完成什么；可能包含多个任务]
 
-## 约束与偏好
-- [用户提出的约束、偏好或要求]
+## 已做决定
+- [已经做出的决定及简要理由；用户提出的约束与偏好、已完成事项也写在这里]
 - [没有则写“(无)”]
 
-## 进展
-### 已完成
-- [x] [已完成的任务/改动]
-
-### 进行中
-- [ ] [当前工作]
-
-### 受阻
-- [遇到但未解决的问题，没有则写“(无)”]
-
-## 关键决策
-- **[决策]**：[简要理由]
-
-## 下一步
-1. [按顺序列出接下来应该做什么]
-
-## 关键上下文
-- [继续工作所需的数据、示例或引用]
+## 改动文件
+- [逐行列出已改动或涉及的文件路径及改动内容]
 - [没有则写“(无)”]
 
-保持简洁，保留确切的文件路径、函数名与报错信息。"""
+## 未完成
+- [尚未完成、进行中或下一步要做的事，按顺序列出]
+- [没有则写“(无)”]
+
+## 验收标准
+- [可验证的完成标准：跑什么检查、看到什么结果算完成]
+- [没有则写“(无)”]
+
+## 风险与关键标识符
+- [风险、受阻问题、继续工作所需的关键上下文]
+- [关键标识符逐字列出，见下]
+- [没有则写“(无)”]
+
+标识符必须逐字保留原文，不要改写、缩写、翻译或臆造：文件路径、commit hash、
+ID、URL、命令、错误码、函数名与类名、分支名都要与对话中出现的写法完全一致，
+并集中列在“风险与关键标识符”段。对话里若有上一份压缩摘要，其中的标识符
+也要继续逐字保留。保持简洁，但不要为了简洁丢掉标识符。"""
+
+
+# ------------------------------------------------------------------ 结构化摘要
+#
+# 摘要固定六段：目标 / 已做决定 / 改动文件 / 未完成 / 验收标准 / 风险与关键标识符。
+# 解析容错：缺段、乱序、重复段、旧版段名（关键决策/下一步/关键上下文等）、
+# 段外多余文本都不丢——未知段与段外文本原样进 ``extra``，完全没有可识别段落的
+# 自由文本（旧摘要、模型没按结构输出）整体作为「目标」保留原文。
+
+# (字段名, 规范段名, 别名)；别名含旧版提示词的段名，保证旧摘要可迁移
+_SUMMARY_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("goal", "目标", ("任务目标", "目标与背景", "背景与目标", "当前请求原文",
+                      "goal", "goals", "objective")),
+    ("decisions", "已做决定", ("已作决定", "决定", "关键决策", "决策", "已决定事项",
+                               "decisions", "decision", "keydecisions", "decisionsmade")),
+    ("changed_files", "改动文件", ("修改文件", "已改文件", "涉及文件", "文件改动",
+                                   "变更文件", "changedfiles", "fileschanged",
+                                   "modifiedfiles")),
+    ("pending", "未完成", ("未完成事项", "待办", "待办事项", "下一步", "进行中",
+                           "任务清单", "pending", "todo", "todos", "nextsteps",
+                           "remaining")),
+    ("acceptance", "验收标准", ("验收", "完成标准", "验收条件", "acceptancecriteria",
+                                "acceptance", "definitionofdone")),
+    ("risks_and_identifiers", "风险与关键标识符",
+     ("风险", "关键标识符", "标识符", "关键上下文", "风险与标识符",
+      "risksandidentifiers", "risks", "keyidentifiers", "identifiers",
+      "criticalcontext")),
+    ("extra", "背景", ("其他", "其它", "补充", "备注", "background", "extra", "notes")),
+)
+_CANONICAL_SECTIONS = _SUMMARY_SECTIONS[:6]
+
+
+def _normalize_heading(title: str) -> str:
+    title = title.strip().strip("*`# ").rstrip(":：")
+    title = re.sub(r"^(?:\d+|[一二三四五六七八九十]+)[.、)]\s*", "", title)
+    return re.sub(r"[\s_-]+", "", title).lower()
+
+
+_HEADING_FIELDS: dict[str, str] = {}
+for _field_name, _heading, _aliases in _SUMMARY_SECTIONS:
+    _HEADING_FIELDS[_normalize_heading(_heading)] = _field_name
+    for _alias in _aliases:
+        _HEADING_FIELDS[_normalize_heading(_alias)] = _field_name
+
+_MD_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s*(.+?)\s*#*\s*$")
+_BOLD_HEADING = re.compile(r"^\s*(?:[-*•]\s*)?\*\*(.+?)\*\*\s*[:：]?\s*(.*)$")
+_LABEL_HEADING = re.compile(r"^\s*(?:[-*•]\s*)?([^:：]{2,24}?)\s*[:：]\s*(.*)$")
+_NUMBERED_HEADING = re.compile(r"^\s*(?:\d+|[一二三四五六七八九十]+)[.、)]\s*(.+?)\s*[:：]?\s*$")
+_PLACEHOLDER_LINE = re.compile(
+    r"^[-*•]?\s*[（(]?(?:无|暂无|没有|none|n/a)[）)]?[。.]?$", re.IGNORECASE
+)
+
+
+def _clean_section(text: str) -> str:
+    """段内容去空白；整段只是「(无)」占位时归一为空串，渲染时再补回。"""
+    text = text.strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines and all(_PLACEHOLDER_LINE.match(line) for line in lines):
+        return ""
+    return text
+
+
+@dataclass
+class StructuredSummary:
+    """结构化压缩摘要。六个规范段 + ``extra``（未知段/段外文本，原样保留）。"""
+
+    goal: str = ""
+    decisions: str = ""
+    changed_files: str = ""
+    pending: str = ""
+    acceptance: str = ""
+    risks_and_identifiers: str = ""
+    extra: str = ""
+    # 解析时是否识别出至少两段结构（自由文本降级为 False）；不参与相等比较，
+    # 这样 render→parse 往返与手工构造的对象可直接比较
+    structured: bool = field(default=True, compare=False, repr=False)
+
+    def render(self) -> str:
+        return render_structured_summary(self)
+
+    @classmethod
+    def parse(cls, text: str) -> StructuredSummary:
+        return parse_structured_summary(text)
+
+
+def render_structured_summary(summary: StructuredSummary | str) -> str:
+    """渲染为规范六段文本；传字符串时先解析再渲染（即规范化旧/畸形摘要）。"""
+    if isinstance(summary, str):
+        summary = parse_structured_summary(summary)
+    parts = [
+        f"## {heading}\n{getattr(summary, name).strip() or '(无)'}"
+        for name, heading, _ in _CANONICAL_SECTIONS
+    ]
+    extra = summary.extra.strip()
+    if extra:
+        # extra 以未知段标题开头时原样附在末尾（再解析仍进 extra，往返稳定）；
+        # 纯文本 extra 放进「背景」段，避免被误读为最后一段的内容
+        if extra.startswith("#"):
+            parts.append(extra)
+        else:
+            parts.append(f"## 背景\n{extra}")
+    return "\n\n".join(parts)
+
+
+def parse_structured_summary(text: str) -> StructuredSummary:
+    """容错解析摘要文本：缺段、乱序、重复段、旧段名、多余文本都不丢信息。
+
+    - 可识别段（规范名/别名/旧段名，含加粗与编号标题）进对应字段，重复段拼接；
+    - 未知 ``##`` 段与段前多余文本原样进 ``extra``；
+    - 一个可识别段都没有的自由文本整体作为 ``goal`` 原文保留，``structured=False``；
+    - 接受带压缩锚点包裹（``COMPACTION_PREFIX``/``<summary>``）的整条消息文本。
+    """
+    raw = (text or "").strip()
+    if raw.startswith(COMPACTION_PREFIX):
+        raw = raw[len(COMPACTION_PREFIX):].strip()
+    if raw.startswith("<summary>"):
+        raw = raw[len("<summary>"):].strip()
+    if raw.endswith(COMPACTION_SUFFIX.strip()):
+        raw = raw[: -len(COMPACTION_SUFFIX.strip())].strip()
+    if not raw:
+        return StructuredSummary(structured=False)
+
+    blocks: dict[str, list[str]] = {name: [] for name, _, _ in _SUMMARY_SECTIONS}
+    extra_blocks: list[str] = []
+    preamble: list[str] = []
+    recognized = 0
+    # 当前收集目标：字段名 / "extra_block"（未知段，含标题行）/ None（段前文本）
+    target: str | None = None
+    current: list[str] = []
+
+    def flush() -> None:
+        nonlocal current
+        body = "\n".join(current).strip("\n")
+        if target is None:
+            if body.strip():
+                preamble.append(body.strip())
+        elif target in ("extra_block", "extra"):
+            # 未知段（含标题）与「背景」段按原文顺序进 extra，不重排
+            if body.strip():
+                extra_blocks.append(body.strip())
+        elif body.strip():
+            blocks[target].append(body.strip())
+        current = []
+
+    for line in raw.splitlines():
+        field_name: str | None = None
+        inline = ""
+        unknown_heading = False
+        md = _MD_HEADING.match(line)
+        if md:
+            # 「## 目标：修复 X」这类标题行内带内容也要认，内容不丢
+            title, _, rest = md.group(2).partition("：")
+            if not rest:
+                title, _, rest = md.group(2).partition(":")
+            field_name = _HEADING_FIELDS.get(_normalize_heading(title))
+            if field_name is not None:
+                inline = rest.strip()
+            # 未知的 ## / # 是真段落（原样保留）；### 以下多半是段内小标题，算内容
+            unknown_heading = field_name is None and len(md.group(1)) <= 2
+        else:
+            bold = _BOLD_HEADING.match(line)
+            label = None if bold else _LABEL_HEADING.match(line)
+            numbered = None if (bold or label) else _NUMBERED_HEADING.match(line)
+            match = bold or label or numbered
+            if match is not None:
+                field_name = _HEADING_FIELDS.get(_normalize_heading(match.group(1)))
+                if field_name is not None and match is not numbered:
+                    inline = match.group(2).strip()
+        if field_name is not None:
+            flush()
+            recognized += 1
+            target = field_name
+            if inline:
+                current = [inline]
+        elif unknown_heading:
+            flush()
+            target = "extra_block"
+            current = [line.strip()]
+        else:
+            current.append(line)
+    flush()
+
+    if recognized == 0 and not extra_blocks:
+        # 旧自由文本摘要 / 模型没按结构输出：原文整体作目标，不丢一个字
+        return StructuredSummary(goal=raw, structured=False)
+
+    extra_parts = [*preamble, *extra_blocks]
+    values = {
+        name: _clean_section("\n\n".join(blocks[name]))
+        for name, _, _ in _CANONICAL_SECTIONS
+    }
+    return StructuredSummary(
+        **values,
+        extra="\n\n".join(part for part in extra_parts if part.strip()),
+        structured=recognized >= 2,
+    )
+
+
+# 标识符提取：模型可能漏抄，确定性地从原文补回「风险与关键标识符」段。
+# 只收形状明确的标识符（URL/路径/commit/ID/命令/错误码等），脱敏后有变化的
+# 候选（疑似密钥）直接丢弃，绝不把原文密钥形状带进摘要。
+_IDENTIFIER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # URL（不吞中文标点后的正文）
+    re.compile(r"https?://[^\s<>\"'）)\]，。；：、！？《》【】「」『』]+"),
+    re.compile(r"\b[A-Za-z]:\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+"),  # Windows 路径
+    re.compile(r"(?<![\w/.-])(?:~/|\.{1,2}/)[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"),
+    re.compile(r"(?<![\w/.-])(?:/[A-Za-z0-9_.-]+){2,}"),  # 绝对路径
+    re.compile(r"\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\b"),  # 相对路径/分支名（再过滤）
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+               r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),  # UUID
+    re.compile(r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"),  # commit hash
+    re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b"),  # UPPER_SNAKE 常量/环境变量
+    re.compile(r"\b(?:HTTP|ERR|ERROR|E)[- ]?\d{3,5}\b"),  # 错误码
+    re.compile(r"\b[a-z][a-z0-9]*[-_][A-Za-z0-9]*\d[A-Za-z0-9_-]*\b"),  # 带数字的 ID
+    re.compile(r"\b[A-Za-z0-9_-]+\.(?:py|md|toml|jsonl?|ya?ml|txt|sh|tsx?|jsx?|rs|go|"
+               r"lock|cfg|ini|sql|html|css)\b"),  # 裸文件名
+)
+_FENCED_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_INLINE_CODE = re.compile(r"`([^`\n]{2,300})`")
+_MAX_IDENTIFIERS = 80
+_MAX_IDENTIFIER_CHARS = 2400
+
+
+def _is_path_like(candidate: str) -> bool:
+    """相对路径/分支名候选过滤：排除 and/or、日期这类普通斜杠词组。"""
+    segments = candidate.split("/")
+    if all(segment.isdigit() for segment in segments):
+        return False
+    last = segments[-1]
+    return (
+        "." in last
+        or any("-" in segment or "_" in segment for segment in segments)
+        or len(segments) >= 3
+    )
+
+
+def extract_identifiers(text: str, *, limit: int = _MAX_IDENTIFIERS) -> list[str]:
+    """按出现顺序提取文本中的标识符（去重、长者优先、脱敏疑似者丢弃）。"""
+    found: list[tuple[int, int, str]] = []  # (起点, 终点, 原文)
+    for match in _FENCED_BLOCK.finditer(text or ""):
+        for line in match.group(1).splitlines():
+            line = line.strip()
+            if 2 <= len(line) <= 300:
+                found.append((match.start(1), match.end(1), line))
+    for match in _INLINE_CODE.finditer(text or ""):
+        value = match.group(1).strip()
+        if value:
+            found.append((match.start(), match.end(), value))
+    for pattern in _IDENTIFIER_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            value = match.group(0).rstrip(".,;:，。；：、)）]】\"'")
+            if "/" in value and "://" not in value and "\\" not in value:
+                if not value.startswith(("/", "~", ".")) and not _is_path_like(value):
+                    continue
+            if len(value) >= 2:
+                found.append((match.start(), match.start() + len(value), value))
+
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    identifiers: list[str] = []
+    seen: set[str] = set()
+    kept_spans: list[tuple[int, int]] = []
+    for start, end, value in found:
+        if value in seen or value.isdigit():
+            continue
+        # 与已保留的更长候选重叠（如 URL 内的路径、命令内的文件名）不再单列
+        if any(start < kept_end and kept_start < end for kept_start, kept_end in kept_spans):
+            continue
+        if redact_secrets(value) != value:
+            continue
+        seen.add(value)
+        kept_spans.append((start, end))
+        identifiers.append(value)
+        if len(identifiers) >= max(0, limit):
+            break
+    return identifiers
+
+
+def _append_missing_identifiers(summary: StructuredSummary, source_text: str) -> None:
+    """把原文中出现、摘要里却没有的标识符逐字补进「风险与关键标识符」段。"""
+    # 以「风险与关键标识符」段为准：标识符只出现在别段也要在此集中列一份
+    existing = summary.risks_and_identifiers
+    missing: list[str] = []
+    total = 0
+    for identifier in extract_identifiers(source_text):
+        if identifier in existing:
+            continue
+        if total + len(identifier) > _MAX_IDENTIFIER_CHARS:
+            break
+        missing.append(identifier)
+        total += len(identifier) + 3
+    if not missing:
+        return
+    block = "关键标识符（原文保留）：\n" + "\n".join(f"- {item}" for item in missing)
+    summary.risks_and_identifiers = (
+        f"{summary.risks_and_identifiers.strip()}\n\n{block}".strip()
+    )
+
+
+def _identifier_source(messages: list[Message]) -> str:
+    parts: list[str] = []
+    for message in messages:
+        if message.content:
+            parts.append(message.content)
+        for call in message.tool_calls:
+            parts.append(
+                f"{call.name}({json.dumps(call.arguments, ensure_ascii=False)})"
+            )
+    return "\n".join(parts)
 
 
 def message_chars(message: Message) -> int:
@@ -224,9 +600,17 @@ def serialize_messages(messages: list[Message]) -> str:
 
 
 def fallback_summary(messages: list[Message]) -> str:
+    """模型摘要不可用时的确定性摘要，同样输出结构化六段。
+
+    摘录进 ``extra``（背景），首条用户请求作目标，原文标识符逐字补进
+    「风险与关键标识符」段——截断摘录丢掉的路径/commit/ID 不会跟着丢。
+    """
     lines: list[str] = []
+    goal = ""
     for message in messages:
         if message.role == "user" and message.content.strip():
+            if not goal and not is_compaction_marker(message):
+                goal = _truncate(message.content.strip(), 240)
             lines.append(f"- 用户: {_truncate(message.content.strip(), 240)}")
         elif message.role == "assistant" and message.content.strip():
             lines.append(f"- 助手: {_truncate(message.content.strip(), 160)}")
@@ -234,10 +618,21 @@ def fallback_summary(messages: list[Message]) -> str:
             lines.append(f"- 工具 {message.name or ''}: {_truncate(message.content.strip(), 120)}")
     if not lines:
         lines.append("- （更早的对话没有可提取的文本）")
-    return "（模型摘要不可用，以下为确定性摘录）\n" + "\n".join(lines)
+    summary = StructuredSummary(
+        goal=goal,
+        extra="（模型摘要不可用，以下为确定性摘录）\n" + "\n".join(lines),
+        structured=False,
+    )
+    _append_missing_identifiers(summary, _identifier_source(messages))
+    return summary.render()
 
 
-async def summarize(provider: Provider, messages: list[Message]) -> str:
+async def summarize(
+    provider: Provider,
+    messages: list[Message],
+    *,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
+) -> str:
     conversation = serialize_messages(messages)
     prompt = (
         f"<conversation>\n{conversation}\n</conversation>\n\n{SUMMARIZATION_PROMPT}"
@@ -249,9 +644,16 @@ async def summarize(provider: Provider, messages: list[Message]) -> str:
     }
     try:
         reply = await provider.complete(payload)
+        if on_usage is not None:
+            # 摘要也是一次真实模型调用：usage 必须进统一计量，不能只算主调用
+            on_usage(dict(getattr(reply, "usage", None) or {}))
         text = (getattr(reply, "text", "") or "").strip()
         if text:
-            return text
+            # 规范化为结构化六段：模型没按结构输出时原文整体进「目标」不丢；
+            # 模型漏抄的标识符从原文逐字补回「风险与关键标识符」段
+            summary = parse_structured_summary(text)
+            _append_missing_identifiers(summary, _identifier_source(messages))
+            return summary.render()
     except Exception:  # noqa: BLE001 - 摘要失败不能让主循环失败
         pass
     return fallback_summary(messages)
@@ -288,40 +690,61 @@ class Compactor:
     def should_compact(self, payload: dict[str, Any]) -> bool:
         return estimate_chars(payload) > self.trigger_chars
 
-    async def compact(self, session: Session) -> CompactionOutcome | None:
+    async def compact(
+        self,
+        session: Session,
+        *,
+        on_usage: Callable[[dict[str, Any]], None] | None = None,
+    ) -> CompactionOutcome | None:
         before = len(session.messages)
         cut = select_cut(session.messages, self.keep_chars, self.max_keep_chars)
         if cut is None:
             return None
-        summary = await summarize(self.provider, session.messages[:cut])
+        raw_summary = await summarize(
+            self.provider, session.messages[:cut], on_usage=on_usage
+        )
+        # 当前请求原文与任务清单并入对应结构段（目标/未完成），摘要保持规范六段，
+        # 下一次压缩解析时不会变成段外文本
+        summary = parse_structured_summary(raw_summary)
         request_index = _last_request_index(session.messages)
         if request_index is not None and request_index < cut:
-            # 切进了当前回合：用户这一轮的原始请求会被摘要掉，原文附在摘要后，避免目标走样
+            # 切进了当前回合：用户这一轮的原始请求会被摘要掉，原文附在目标段，避免目标走样
             request = _truncate(session.messages[request_index].content, CURRENT_REQUEST_MAX_CHARS)
-            summary = f"{summary.rstrip()}\n\n## 当前请求原文\n{request}"
+            block = f"【当前请求原文】\n{request}"
+            summary.goal = f"{summary.goal.strip()}\n\n{block}".strip()
         todos = getattr(session, "todos", None) or []
         if todos:
             # 任务清单原样保留（每轮也会注入系统提示；这里让摘要本身自洽）
             rows = "\n".join(f"- [{item.get('status')}] {item.get('content')}" for item in todos)
-            summary = f"{summary.rstrip()}\n\n## 任务清单\n{rows}"
-        session.apply_compaction(summary, cut)
+            block = f"【任务清单】\n{rows}"
+            summary.pending = f"{summary.pending.strip()}\n\n{block}".strip()
+        summary_text = summary.render()
+        session.apply_compaction(summary_text, cut)
         return CompactionOutcome(
             before=before,
             kept=len(session.messages),
             removed=cut,
-            summary_chars=len(summary),
+            summary_chars=len(summary_text),
         )
 
 
 __all__ = [
     "COMPACTION_PREFIX",
     "COMPACTION_SUFFIX",
+    "SPILL_MAX_TOTAL_BYTES",
+    "SUMMARIZATION_PROMPT",
+    "SUMMARIZATION_SYSTEM_PROMPT",
     "CompactionOutcome",
     "Compactor",
+    "StructuredSummary",
     "estimate_chars",
+    "extract_identifiers",
     "fallback_summary",
     "is_compaction_marker",
+    "parse_structured_summary",
+    "render_structured_summary",
     "select_cut",
     "serialize_messages",
+    "spill_tool_result",
     "summarize",
 ]

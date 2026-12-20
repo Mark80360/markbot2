@@ -14,20 +14,24 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
+import math
 import re
+import shutil
+import sqlite3
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 
 from markbot.api.redaction import redact_secrets
-from markbot.memory.lifespan import annotate, review_days, split_meta
+from markbot.memory.lifespan import annotate, parse_date, review_days, split_meta
 from markbot.schema.learned import allowed_path
 from markbot.schema.locking import learned_write_lock
+from markbot.schema.trees import atomic_write_text, iter_tree_files
 
 _logger = logging.getLogger("markbot.memory")
 
@@ -144,18 +148,7 @@ def render_index(entries: dict, *, today: str | None = None) -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # 临时名带上线程 id：同一进程多个写者不会撞到同一个临时文件
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    atomic_write_text(path, text)
 
 
 _PUNCT = re.compile(r"[\s，。；：、,.;:!?！？（）()\[\]【】\"'“”‘’·-]+")
@@ -172,45 +165,74 @@ def _canon(text: str) -> str:
     return _PUNCT.sub("", str(text or "")).lower()
 
 
-def _locate_replace(lines: list[str], needle: str) -> tuple[list[int], str]:
-    """按 ``replaces`` 定位要替换的条目，返回 ``(命中的行号, 写后校验用的 needle)``。
+_NUMBER_RE = re.compile(r"\d+(?:[.,:/-]\d+)*%?")
+_NEGATIONS = (
+    "不要", "不能", "不可", "不许", "禁止", "没有", "没", "未", "无", "非", "不",
+    "never", "not", "no", "without", "don't", "dont",
+)
 
-    三级匹配：原文片段 -> 忽略空白与标点 -> 模糊相似（只取最像的一条）。
-    模型重述旧条目时措辞不会与原文逐字相同，严格子串匹配会让整批整理失败。
+
+def _critical_tokens(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """数字/日期与否定词：模糊重述里这些不同就不是同一条事实。"""
+    low = str(text or "").lower()
+    numbers = tuple(sorted(_NUMBER_RE.findall(low)))
+    negations = tuple(sorted({word for word in _NEGATIONS if word in low}))
+    return numbers, negations
+
+
+def _locate_replace(lines: list[str], needle: str) -> tuple[list[int], str, str]:
+    """按 ``replaces`` 定位要替换的条目，返回 ``(行号, 校验 needle, state)``。
+
+    三级匹配：原文片段 -> 忽略空白与标点 -> 模糊相似。任一级多命中都返回
+    ``ambiguous`` 拒绝替换（旧实现会把多条一起删掉）；模糊级还要求数字/日期
+    与否定词完全一致，且最佳与次佳不能接近，否则同样拒绝。
     """
     if not needle:
-        return [], ""
+        return [], "", ""
     hits = [
         index
         for index, line in enumerate(lines)
         if _is_bullet(line) and needle in _clean_line(line)
     ]
+    if len(hits) > 1:
+        return hits, needle, "ambiguous"
     if hits:
-        return hits, needle
+        return hits, needle, ""
     canon = _canon(needle)
     if len(canon) < FUZZY_MIN_CHARS:
-        return [], needle
+        return [], needle, ""
     relaxed = [
         index
         for index, line in enumerate(lines)
         if _is_bullet(line) and canon in _canon(_clean_line(line))
     ]
+    if len(relaxed) > 1:
+        return relaxed, needle, "ambiguous"
     if relaxed:
-        # 校验用命中的旧正文，确认它真的被替换掉了
-        return relaxed, _clean_line(lines[relaxed[0]])
-    best, best_score = -1, 0.0
+        return relaxed, _clean_line(lines[relaxed[0]]), ""
+    scored: list[tuple[float, int]] = []
+    needle_critical = _critical_tokens(needle)
     for index, line in enumerate(lines):
         if not _is_bullet(line):
             continue
-        body = _canon(_clean_line(line))
-        if len(body) < FUZZY_MIN_CHARS:
+        body = _clean_line(line)
+        canon_body = _canon(body)
+        if len(canon_body) < FUZZY_MIN_CHARS:
             continue
-        score = SequenceMatcher(None, canon, body).ratio()
-        if score > best_score:
-            best, best_score = index, score
-    if best >= 0 and best_score >= FUZZY_MIN_RATIO:
-        return [best], _clean_line(lines[best])
-    return [], needle
+        if _critical_tokens(body) != needle_critical:
+            continue
+        scored.append((SequenceMatcher(None, canon, canon_body).ratio(), index))
+    scored.sort(reverse=True)
+    if scored and scored[0][0] >= FUZZY_MIN_RATIO:
+        if (
+            len(scored) > 1
+            and scored[1][0] >= FUZZY_MIN_RATIO
+            and scored[0][0] - scored[1][0] < 0.05
+        ):
+            return [scored[0][1], scored[1][1]], needle, "ambiguous"
+        best = scored[0][1]
+        return [best], _clean_line(lines[best]), ""
+    return [], needle, ""
 
 
 def _merge_lines(
@@ -228,7 +250,7 @@ def _merge_lines(
     """把一条事实并入行列表。
 
     返回 ``(新行, 被替换的旧行, needle, state)``，state 为
-    ``appended`` / ``replaced`` / ``same`` / ``missing``。
+    ``appended`` / ``replaced`` / ``same`` / ``missing`` / ``ambiguous``。
     ``replaces`` 按正文片段定位（容忍标点差异与重述）；``key`` 按元数据冲突键定位。
     ``strict_replace=False`` 时 ``replaces`` 未命中不再报错，按普通追加处理，
     避免离线整理因为一条对不上就整批回滚。
@@ -236,13 +258,17 @@ def _merge_lines(
     needle = _normalize(replaces)
     entry = f"- {annotate(fact, lifespan, key=key, verified_by=verified_by,
                           sources=sources, project_rev=project_rev)}"
-    hits, needle = _locate_replace(lines, needle)
+    hits, needle, locate_state = _locate_replace(lines, needle)
+    if locate_state == "ambiguous":
+        return lines, [], needle, "ambiguous"
     if not hits and key:
         key_hits = [
             index
             for index, line in enumerate(lines)
             if _is_bullet(line) and split_meta(line.strip())[1].get("key") == key
         ]
+        if len(key_hits) > 1:
+            return lines, [], needle, "ambiguous"
         if key_hits:
             hits, needle = key_hits, ""
     if not hits and needle and strict_replace:
@@ -325,6 +351,52 @@ def fit_index(entries: dict, *, keep: str = "", limit: int | None = None) -> lis
     return notes
 
 
+def _meaningful_lines(lines: list[str]) -> list[str]:
+    """去掉 frontmatter/标题/空行后还剩的正文行（判断页面是否已被删空）。"""
+    out: list[str] = []
+    in_front = bool(lines and lines[0].strip() == "---")
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if in_front:
+            if index > 0 and stripped == "---":
+                in_front = False
+            continue
+        if stripped and not stripped.startswith("#"):
+            out.append(line)
+    return out
+
+
+def _prune_json(value, needles: list[str]):
+    """递归剪掉含任一 needle 的字符串/条目，返回 (新值, 删除数, 是否保留)。"""
+    def contains(text: str) -> bool:
+        return any(item in text for item in needles)
+
+    if isinstance(value, str):
+        return (None, 1, False) if contains(value) else (value, 0, True)
+    if isinstance(value, dict):
+        out, removed = {}, 0
+        for key, item in value.items():
+            if contains(str(key)):
+                removed += 1
+                continue
+            pruned, count, keep = _prune_json(item, needles)
+            removed += count
+            if keep:
+                out[key] = pruned
+            elif count == 0:
+                out[key] = item
+        return out, removed, bool(out)
+    if isinstance(value, list):
+        out, removed = [], 0
+        for item in value:
+            pruned, count, keep = _prune_json(item, needles)
+            removed += count
+            if keep:
+                out.append(pruned)
+        return out, removed, bool(out)
+    return value, 0, True
+
+
 @dataclass
 class Receipt:
     action: str
@@ -336,6 +408,8 @@ class Receipt:
     verified: bool = False
     chars: int = 0
     message: str = ""
+    # forget 未能删除的残留位置（如 session archive），只记路径不记原文
+    remaining: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -348,7 +422,236 @@ class Receipt:
             "verified": self.verified,
             "chars": self.chars,
             "message": self.message,
+            "remaining": list(self.remaining),
         }
+
+
+# --------------------------------------------------------------------- 检索
+# 混合检索：常驻条目与 wiki 页进同一个候选池统一排序，不再「常驻先占满
+# limit、wiki 只补剩余名额」。排序信号：SQLite FTS5 BM25（标题列加权）
+# 为主，叠加查询词覆盖率、短语命中、lifespan 重要性与时效衰减。
+#
+# 索引方案：每次 search 时在内存里现建 FTS5 索引，不落盘。理由：
+# - learned/ 有路径白名单（schema.learned），.db 文件不在白名单内，
+#   落盘会污染 tree_hash 并被快照整份复制；
+# - 落盘索引含记忆原文，forget 真删除时还要额外同步清索引，漏清即残留；
+# - 语料有硬上限（常驻 6k 字符、每页 8k），现建成本可忽略；
+# - 文件是唯一真相：remember/forget/consolidator/快照恢复无论走哪条
+#   写入路径，下一次 search 都必然看到最新内容，无过期索引、无需重建。
+# FTS5 不可用（老 SQLite 无该模块等）时降级为同池的词频打分，排序
+# 口径（覆盖率/标题/时效加权）保持一致。
+
+# 测试与部署开关：置 False 可强制走词频降级路径
+_FTS5_ENABLED = True
+_TITLE_WEIGHT = 5.0
+_LIFESPAN_WEIGHT = {"permanent": 1.15, "durable": 1.0, "ephemeral": 0.85}
+_STALE_WEIGHT = 0.7
+_CJK_RE = re.compile("[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\uac00-\\ud7af]")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _search_tokens(text: str) -> list[str]:
+    """检索分词：查询与文档共用同一预处理。
+
+    拉丁/数字串按词切分；CJK 连续串切成单字 + 相邻二元组——中文没有
+    空格分词，二元组让「中文回复」这类短语查询能命中且有区分度，单字
+    保证单字查询也有召回（多字查询时单字命中不单独构成结果，见
+    ``_significant_tokens`` 的过滤）。
+    """
+    tokens: list[str] = []
+    for chunk in _WORD_RE.findall(str(text or "").lower()):
+        run = ""
+        run_cjk: bool | None = None
+
+        def flush() -> None:
+            if not run:
+                return
+            if run_cjk:
+                tokens.extend(run)
+                tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+            else:
+                tokens.append(run)
+
+        for char in chunk:
+            is_cjk = bool(_CJK_RE.match(char))
+            if run_cjk is None or is_cjk == run_cjk:
+                run += char
+                run_cjk = is_cjk
+            else:
+                flush()
+                run, run_cjk = char, is_cjk
+        flush()
+    return tokens
+
+
+def _significant_tokens(tokens: list[str]) -> list[str]:
+    """决定「是否命中」的词：CJK 二元组与非 CJK 词；纯单字查询时退回单字。
+
+    多字中文查询若只命中单个常用字（如「的」）不算命中，避免噪声结果
+    挤占名额；二元组/词命中才算。
+    """
+    significant = [
+        token
+        for token in dict.fromkeys(tokens)
+        if len(token) >= 2 or not _CJK_RE.match(token)
+    ]
+    return significant or list(dict.fromkeys(tokens))
+
+
+def _term_count(counter: Counter, term: str) -> int:
+    """词频：非 CJK 词（≥3 字符）按前缀匹配，容忍英文词形变化与截断查询。"""
+    if len(term) >= 3 and not _CJK_RE.match(term):
+        return sum(count for token, count in counter.items() if token.startswith(term))
+    return counter.get(term, 0)
+
+
+@dataclass
+class _SearchDoc:
+    """统一候选池里的一条文档：常驻的一行，或一整页 wiki。"""
+
+    source: str  # 兼容旧返回：memory / wiki
+    kind: str  # resident / wiki
+    path: str
+    line: int
+    title: str
+    body: str
+    # 标题列的索引文本（可含 slug 等别名）；展示用 title 保持干净
+    title_text: str = ""
+    snippet_lines: list[str] = field(default_factory=list)
+    lifespan: str = "durable"
+    updated_at: str = ""
+    review_after: str = ""
+    mtime: float = 0.0
+    title_counts: Counter = field(default_factory=Counter)
+    body_counts: Counter = field(default_factory=Counter)
+
+    def __post_init__(self) -> None:
+        self.title_counts = Counter(_search_tokens(self.title_text or self.title))
+        self.body_counts = Counter(_search_tokens(self.body))
+
+
+def _fts5_base_scores(docs: list[_SearchDoc], query_tokens: list[str]) -> dict[int, float] | None:
+    """FTS5 BM25 基础分（越大越相关）；FTS 不可用返回 None 走降级。"""
+    if not _FTS5_ENABLED or not docs:
+        return None
+    match = " OR ".join(
+        f'"{token}"*' if len(token) >= 3 and not _CJK_RE.match(token) else f'"{token}"'
+        for token in dict.fromkeys(query_tokens)
+    )
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
+            conn.executemany(
+                "INSERT INTO docs(rowid, title, body) VALUES (?, ?, ?)",
+                [
+                    (
+                        index + 1,
+                        " ".join(_search_tokens(doc.title_text or doc.title)),
+                        " ".join(_search_tokens(doc.body)),
+                    )
+                    for index, doc in enumerate(docs)
+                ],
+            )
+            rows = conn.execute(
+                "SELECT rowid, bm25(docs, ?, ?) FROM docs WHERE docs MATCH ?",
+                (_TITLE_WEIGHT, 1.0, match),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        _logger.warning("FTS5 不可用，记忆检索降级为词频排序 error=%s", exc)
+        return None
+    # bm25() 返回负数，越小越相关
+    return {rowid - 1: -rank for rowid, rank in rows}
+
+
+def _tf_base_scores(docs: list[_SearchDoc], significant: list[str]) -> dict[int, float]:
+    """降级路径：标题加权词频（对数压缩，避免重复堆词刷分）。"""
+    scores: dict[int, float] = {}
+    for index, doc in enumerate(docs):
+        total = 0.0
+        for term in significant:
+            weighted = _TITLE_WEIGHT * _term_count(doc.title_counts, term) + _term_count(
+                doc.body_counts, term
+            )
+            if weighted:
+                total += math.log1p(weighted)
+        if total > 0:
+            scores[index] = total
+    return scores
+
+
+def _recency_weight(doc: _SearchDoc, today: date) -> float:
+    """时效衰减：越新权重越高，上限 +10%，不压过相关性本身。"""
+    updated = parse_date(doc.updated_at)
+    if updated is None and doc.mtime:
+        updated = datetime.fromtimestamp(doc.mtime).astimezone().date()
+    if updated is None:
+        return 1.0
+    age_days = max(0, (today - updated).days)
+    return 1.0 + 0.1 * math.exp(-age_days / 180.0)
+
+
+def _rank_search(
+    docs: list[_SearchDoc], query: str, base_scores: dict[int, float]
+) -> list[dict]:
+    """把基础分（BM25 或词频）与覆盖率/短语/重要性/时效合成最终排序。"""
+    significant = _significant_tokens(_search_tokens(query))
+    phrase = _canon(query)
+    today = datetime.now().astimezone().date()
+    today_text = today.isoformat()
+    hits: list[dict] = []
+    for index, base in base_scores.items():
+        doc = docs[index]
+        matched = [
+            term
+            for term in significant
+            if _term_count(doc.title_counts, term) or _term_count(doc.body_counts, term)
+        ]
+        if significant and not matched:
+            continue  # 只有单字命中：噪声，不进结果
+        coverage = len(matched) / len(significant) if significant else 1.0
+        tf = sum(
+            _term_count(doc.title_counts, term) + _term_count(doc.body_counts, term)
+            for term in matched
+        )
+        score = max(base, 0.0) * (0.4 + 0.6 * coverage) + 0.3 * math.log1p(tf) * coverage
+        if len(phrase) >= 2:
+            if phrase in _canon(doc.title):
+                score += 1.5
+            elif phrase in _canon(doc.body):
+                score += 0.75
+        score *= _LIFESPAN_WEIGHT.get(doc.lifespan, 1.0)
+        if doc.review_after and doc.review_after <= today_text:
+            score *= _STALE_WEIGHT  # 待复核：降权但不隐藏
+        score *= _recency_weight(doc, today)
+        if score <= 0:
+            continue
+        hits.append(
+            {
+                "source": doc.source,
+                "path": doc.path,
+                "line": doc.line,
+                "text": _search_snippet(doc, matched),
+                "score": round(score, 4),
+                "kind": doc.kind,
+                "title": doc.title,
+            }
+        )
+    hits.sort(key=lambda hit: (-hit["score"], hit["path"], hit["line"]))
+    return hits
+
+
+def _search_snippet(doc: _SearchDoc, matched: list[str]) -> str:
+    """片段：命中词最多的行（常驻即条目本身）；无行可挑时退回标题。"""
+    best, best_hits = "", 0
+    for line in doc.snippet_lines:
+        low = line.lower()
+        hits = sum(1 for term in matched if term in low)
+        if hits > best_hits:
+            best, best_hits = line, hits
+    return _short(best or doc.title or doc.path, SNIPPET_CHARS)
 
 
 class MemoryStore:
@@ -423,6 +726,13 @@ class MemoryStore:
                 return self._refuse(
                     "remember", "未找到要替换的旧内容", RESIDENT_REL, session_id
                 )
+            if state == "ambiguous":
+                return self._refuse(
+                    "remember",
+                    "replaces 多处命中或模糊匹配不明确，拒绝替换（请给出更完整的旧条目原文）",
+                    RESIDENT_REL,
+                    session_id,
+                )
             if state == "same":
                 _logger.info(
                     "记忆无变化 path=%s session=%s", RESIDENT_REL, session_id or "-"
@@ -468,6 +778,13 @@ class MemoryStore:
             if state == "missing":
                 return self._refuse(
                     "remember", "未找到要替换的旧内容", rel, session_id
+                )
+            if state == "ambiguous":
+                return self._refuse(
+                    "remember",
+                    "replaces 多处命中或模糊匹配不明确，拒绝替换（请给出更完整的旧条目原文）",
+                    rel,
+                    session_id,
                 )
             if state == "same":
                 return Receipt(
@@ -602,146 +919,363 @@ class MemoryStore:
 
     @_learned_locked
     def forget(self, *, text: str = "", topic: str = "", session_id: str = "") -> Receipt:
-        if _normalize(topic):
-            return self._forget_wiki(topic, session_id)
+        """真删除：覆盖 resident/wiki/index/archive/skills/staging（及记忆/优化器快照）。
+
+        删除的原文不进 archive、不进回执（``removed`` 只记位置标签）。
+        session archive 是原始会话记录，forget 无权删除：命中时明确返回
+        ``ok=False`` 并在 ``remaining`` 里列出残留路径，而不是假装删干净。
+        """
+        topic = _normalize(topic)
         needle = _normalize(text)
-        if not needle:
+        if not topic and not needle:
             return self._refuse("forget", "需要提供 text 或 topic", "", session_id)
+        slug = _slug(topic) if topic else ""
+        needles = [item for item in dict.fromkeys([needle, topic, slug]) if item]
+        home = self.root.parent
+        # plan: (path, new_text or None=删除文件/目录, label)
+        plan: list[tuple[Path, str | None, str]] = []
+        deleted_pages: set[str] = set()
 
-        path = self.resident_path
-        with _lock_for(path):
+        def contains(value: str) -> bool:
+            return any(item in value for item in needles)
+
+        def plan_lines(path: Path, label: str, *, delete_if_hollow: bool) -> int:
             try:
-                old = self._read(path)
-            except OSError as exc:
-                return self._refuse("forget", f"读取失败: {exc}", RESIDENT_REL, session_id)
-
-            kept: list[str] = []
-            removed: list[str] = []
-            for line in old.splitlines():
-                if _is_bullet(line) and needle in _clean_line(line):
-                    removed.append(_clean_line(line))
-                else:
-                    kept.append(line)
+                old = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return 0
+            lines = old.splitlines()
+            kept = [line for line in lines if not contains(line)]
+            removed = len(lines) - len(kept)
             if not removed:
-                return Receipt(
-                    "forget", ok=True, path=RESIDENT_REL, verified=True, chars=len(old),
-                    message="未找到匹配条目，未修改",
+                return 0
+            hollow = not _meaningful_lines(kept)
+            if delete_if_hollow and hollow:
+                plan.append((path, None, label))
+            else:
+                new_text = "\n".join(kept).rstrip("\n")
+                plan.append((path, new_text + "\n" if new_text else "", label))
+            return removed
+
+        # resident
+        if self.resident_path.exists():
+            plan_lines(self.resident_path, RESIDENT_REL, delete_if_hollow=False)
+        # wiki pages + archive
+        if self.wiki_dir.exists():
+            for page in sorted(self.wiki_dir.glob("*.md")):
+                rel = f"{WIKI_REL}/{page.name}"
+                if topic and page.stem == slug:
+                    plan.append((page, None, rel))
+                    deleted_pages.add(page.stem)
+                elif plan_lines(page, rel, delete_if_hollow=True):
+                    if plan and plan[-1][0] == page and plan[-1][1] is None:
+                        deleted_pages.add(page.stem)
+            archive_dir = self.wiki_dir / "archive"
+            if archive_dir.exists():
+                for page in sorted(archive_dir.glob("*.md")):
+                    plan_lines(
+                        page, f"{WIKI_REL}/archive/{page.name}", delete_if_hollow=True
+                    )
+        # index entries
+        index = self._read_index()
+        kept_index = {
+            key: entry
+            for key, entry in index.items()
+            if key not in deleted_pages
+            and not (topic and key == slug)
+            and not contains(key)
+            and not (
+                isinstance(entry, dict)
+                and contains(
+                    f"{entry.get('title') or ''} {entry.get('summary') or ''}"
                 )
+            )
+        }
+        if kept_index != index:
+            plan.append((self.index_path, self._dump_index(kept_index), INDEX_REL))
+        # skills: 整目录（名字/描述命中或删空）或逐行
+        skills_dir = self.root / "skills"
+        if skills_dir.exists():
+            for skill_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+                skill_md = skill_dir / "SKILL.md"
+                whole = bool(topic and skill_dir.name == slug)
+                if not whole and skill_md.exists():
+                    try:
+                        body = skill_md.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        body = ""
+                    head = "\n".join(body.splitlines()[:12])
+                    kept = [line for line in body.splitlines() if not contains(line)]
+                    whole = (contains(head) and any(
+                        line.startswith(("name:", "description:", "#"))
+                        for line in body.splitlines()
+                        if contains(line)
+                    )) or (contains(body) and not _meaningful_lines(kept))
+                if whole:
+                    plan.append((skill_dir, None, f"skills/{skill_dir.name}"))
+                    continue
+                for rel, path in iter_tree_files(skill_dir):
+                    plan_lines(
+                        path,
+                        f"skills/{skill_dir.name}/{rel}",
+                        delete_if_hollow=True,
+                    )
+        # staging（整理器候选计划等运行时暂存）：JSON 按结构剪枝，其余逐行
+        staging = home / "memory" / "staging"
+        if staging.exists():
+            for rel, path in iter_tree_files(staging):
+                label = f"memory/staging/{rel}"
+                if path.suffix == ".json":
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        plan_lines(path, label, delete_if_hollow=True)
+                        continue
+                    pruned, removed_count, keep = _prune_json(data, needles)
+                    if not removed_count:
+                        continue
+                    if not keep or pruned in ({}, [], {"candidates": []}):
+                        plan.append((path, None, label))
+                    else:
+                        plan.append(
+                            (
+                                path,
+                                json.dumps(pruned, ensure_ascii=False, indent=2) + "\n",
+                                label,
+                            )
+                        )
+                else:
+                    plan_lines(path, label, delete_if_hollow=True)
+        # 索引损坏备份也可能含原文，一并清除
+        memory_home = home / "memory"
+        if memory_home.exists():
+            for backup in sorted(memory_home.glob("index-corrupt-*.json")):
+                if contains(backup.read_bytes().decode("utf-8", errors="ignore")):
+                    plan.append((backup, None, f"memory/{backup.name}"))
+        # 快照里是 learned/ 的整份副本：留着等于没删，整份快照一并清除
+        for snapshots_root, label_prefix in (
+            (home / "memory" / "snapshots", "memory/snapshots"),
+            (home / "snapshots", "snapshots"),
+        ):
+            if not snapshots_root.exists():
+                continue
+            for snap in sorted(p for p in snapshots_root.iterdir() if p.is_dir()):
+                if any(
+                    contains(path.read_bytes().decode("utf-8", errors="ignore"))
+                    for _rel, path in iter_tree_files(snap)
+                ):
+                    plan.append((snap, None, f"{label_prefix}/{snap.name}"))
 
-            new_text = "\n".join(kept).rstrip("\n")
-            new_text = new_text + "\n" if new_text else ""
-            try:
-                _atomic_write(path, new_text)
-                remaining = [
-                    line
-                    for line in self._read(path).splitlines()
-                    if _is_bullet(line) and needle in _clean_line(line)
-                ]
-            except OSError as exc:
-                self._restore(path, old)
-                return self._refuse("forget", f"写入失败: {exc}", RESIDENT_REL, session_id)
+        # session archive：只查不删，命中必须明确返回
+        remaining: list[str] = []
+        sessions = home / "sessions"
+        if sessions.exists():
+            for rel, path in iter_tree_files(sessions):
+                try:
+                    body = path.read_bytes().decode("utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if contains(body):
+                    remaining.append(f"sessions/{rel}")
+                    if len(remaining) >= 20:
+                        break
 
-            if remaining:
-                self._restore(path, old)
-                return self._refuse("forget", "写入后校验失败，已回滚", RESIDENT_REL, session_id)
+        removed_labels: list[str] = []
+        try:
+            for path, new_text, label in plan:
+                if new_text is None:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink(missing_ok=True)
+                else:
+                    _atomic_write(path, new_text)
+                removed_labels.append(label)
+        except OSError as exc:
+            return self._refuse("forget", f"删除失败: {exc}", RESIDENT_REL, session_id)
 
-            self._archive(removed, "forget")
-            _logger.info(
-                "记忆删除 path=%s removed=%d session=%s",
-                RESIDENT_REL, len(removed), session_id or "-",
+        # 写后校验：可删范围内不应再有残留
+        mutable_remaining = [
+            label
+            for label, path in self._forget_scan_paths()
+            if path.is_file()
+            and contains(path.read_bytes().decode("utf-8", errors="ignore"))
+        ]
+        remaining.extend(mutable_remaining)
+        changed = bool(removed_labels)
+        first_path = (
+            f"{WIKI_REL}/{slug}.md"
+            if topic
+            else (removed_labels[0] if removed_labels else RESIDENT_REL)
+        )
+        if remaining:
+            session_part = [item for item in remaining if item.startswith("sessions/")]
+            if session_part:
+                message = (
+                    f"已从长期记忆删除 {len(removed_labels)} 处，但 session archive "
+                    "原始会话归档不能由 forget 删除，仍含该内容："
+                    + "、".join(session_part[:5])
+                )
+            else:
+                message = "删除后校验仍有残留：" + "、".join(remaining[:5])
+            _logger.warning(
+                "记忆删除未完全完成 removed=%d remaining=%d session=%s",
+                len(removed_labels), len(remaining), session_id or "-",
             )
             return Receipt(
                 "forget",
-                ok=True,
-                changed=True,
-                path=RESIDENT_REL,
-                removed=[_short(item) for item in removed],
-                verified=True,
-                chars=len(new_text),
+                ok=False,
+                changed=changed,
+                path=first_path,
+                removed=removed_labels,
+                verified=False,
+                message=message,
+                remaining=remaining,
             )
-
-    def _forget_wiki(self, topic: str, session_id: str) -> Receipt:
-        slug = _slug(topic)
-        rel = f"{WIKI_REL}/{slug}.md"
-        path = self.root / rel
-        with _lock_for(path):
-            if not path.exists():
-                return Receipt(
-                    "forget", ok=True, path=rel, verified=True, message="页面不存在，未修改"
-                )
-            with _lock_for(self.index_path):
-                old_index = self._read_index()
-                try:
-                    path.unlink()
-                    index = dict(old_index)
-                    index.pop(slug, None)
-                    _atomic_write(self.index_path, self._dump_index(index))
-                except OSError as exc:
-                    return self._refuse("forget", f"删除失败: {exc}", rel, session_id)
-
-                verified = not path.exists() and slug not in self._read_index()
-            if not verified:
-                return self._refuse("forget", "删除后校验失败", rel, session_id)
-            _logger.info("记忆删除 path=%s session=%s", rel, session_id or "-")
+        if not changed:
             return Receipt(
-                "forget", ok=True, changed=True, path=rel, verified=True, message="页面已删除"
+                "forget",
+                ok=True,
+                path=first_path,
+                verified=True,
+                message="未找到匹配条目，未修改",
             )
+        _logger.info(
+            "记忆删除 removed=%d session=%s", len(removed_labels), session_id or "-"
+        )
+        return Receipt(
+            "forget",
+            ok=True,
+            changed=True,
+            path=first_path,
+            removed=removed_labels,
+            verified=True,
+            message=f"已真删除 {len(removed_labels)} 处（未归档原文）",
+        )
+
+    def _forget_scan_paths(self) -> list[tuple[str, Path]]:
+        """forget 可删范围内的文件（写后校验用），与删除覆盖面一致。"""
+        home = self.root.parent
+        out: list[tuple[str, Path]] = []
+        if self.resident_path.exists():
+            out.append((RESIDENT_REL, self.resident_path))
+        for rel, path in iter_tree_files(self.wiki_dir):
+            out.append((f"{WIKI_REL}/{rel}", path))
+        for rel, path in iter_tree_files(self.root / "skills"):
+            out.append((f"skills/{rel}", path))
+        for rel, path in iter_tree_files(home / "memory" / "staging"):
+            out.append((f"memory/staging/{rel}", path))
+        return out
 
     # ------------------------------------------------------------------- read
     def search(self, query: str, *, limit: int = 5, scope: str = "all") -> list[dict]:
-        """按 ``scope`` 检索常驻记忆与 wiki；sessions 范围由 ``journal`` 负责。"""
-        terms = [term.lower() for term in _normalize(query).split() if term]
-        if not terms:
-            return []
-        hits: list[dict] = []
-        resident = self._read_or_empty(self.resident_path) if scope in {"all", "memory"} else ""
-        for number, line in enumerate(resident.splitlines(), start=1):
-            text = _clean_line(line)
-            if not text:
-                continue
-            if any(term in text.lower() for term in terms):
-                hits.append(
-                    {
-                        "source": "memory",
-                        "path": RESIDENT_REL,
-                        "line": number,
-                        "text": _short(text, SNIPPET_CHARS),
-                    }
-                )
-                if len(hits) >= limit:
-                    return hits
+        """混合检索常驻记忆与 wiki：同一候选池统一排序；sessions 由 ``journal`` 负责。
 
-        scored: list[tuple[int, dict]] = []
-        if scope in {"all", "wiki"} and self.wiki_dir.exists():
-            for page in sorted(self.wiki_dir.glob("*.md")):
-                body = self._read_or_empty(page)
-                low = body.lower()
-                score = sum(low.count(term) for term in terms)
-                if score <= 0:
+        返回结构兼容旧版（``source``/``path``/``line``/``text``），另加
+        ``score``（越大越相关）、``kind``（resident/wiki）与 ``title``。
+        索引在内存现建（见模块顶部检索段注释），forget/remember 后立即生效。
+        """
+        query_tokens = _search_tokens(query)
+        if not query_tokens or limit <= 0:
+            return []
+        docs = self._search_docs(scope)
+        if not docs:
+            return []
+        base_scores = _fts5_base_scores(docs, query_tokens)
+        if base_scores is None:
+            base_scores = _tf_base_scores(docs, _significant_tokens(query_tokens))
+        return _rank_search(docs, query, base_scores)[:limit]
+
+    def _search_docs(self, scope: str) -> list[_SearchDoc]:
+        """把常驻条目（逐行）与 wiki 页（整页）收进同一个候选池。"""
+        docs: list[_SearchDoc] = []
+        if scope in {"all", "memory"}:
+            mtime = self._mtime_of(self.resident_path)
+            resident = self._read_or_empty(self.resident_path)
+            for number, line in enumerate(resident.splitlines(), start=1):
+                text = _clean_line(line)
+                if not text:
                     continue
-                snippet = ""
-                for line in body.splitlines():
-                    text = _clean_line(line)
-                    if text and any(term in text.lower() for term in terms):
-                        snippet = _short(text, SNIPPET_CHARS)
-                        break
-                scored.append(
-                    (
-                        score,
-                        {
-                            "source": "wiki",
-                            "path": f"{WIKI_REL}/{page.name}",
-                            "line": 0,
-                            "text": snippet or page.stem,
-                        },
+                meta = split_meta(line.strip())[1]
+                docs.append(
+                    _SearchDoc(
+                        source="memory",
+                        kind="resident",
+                        path=RESIDENT_REL,
+                        line=number,
+                        title=text.lstrip("# ").strip() if text.startswith("#") else "",
+                        body=text,
+                        snippet_lines=[text],
+                        lifespan=str(meta.get("lifespan") or "durable"),
+                        updated_at=str(meta.get("updated_at") or ""),
+                        review_after=str(meta.get("review_after") or ""),
+                        mtime=mtime,
                     )
                 )
-        scored.sort(key=lambda item: (-item[0], item[1]["path"]))
-        for _, hit in scored:
-            hits.append(hit)
-            if len(hits) >= limit:
-                break
-        return hits
+        if scope in {"all", "wiki"} and self.wiki_dir.exists():
+            entries = self._index_entries_quiet()
+            for page in sorted(self.wiki_dir.glob("*.md")):
+                doc = self._wiki_search_doc(page, entries.get(page.stem))
+                if doc is not None:
+                    docs.append(doc)
+        return docs
+
+    def _wiki_search_doc(self, page: Path, entry) -> _SearchDoc | None:
+        body = self._read_or_empty(page)
+        if not body.strip():
+            return None
+        entry = entry if isinstance(entry, dict) else {}
+        meta: dict[str, str] = {}
+        title = ""
+        lines: list[str] = []
+        raw_lines = body.splitlines()
+        in_front = bool(raw_lines and raw_lines[0].strip() == "---")
+        for index, line in enumerate(raw_lines):
+            stripped = line.strip()
+            if in_front:
+                if index > 0 and stripped == "---":
+                    in_front = False
+                elif ":" in stripped:
+                    key, value = stripped.split(":", 1)
+                    meta[key.strip()] = value.strip().strip("\"'")
+                continue
+            if stripped.startswith("# ") and not title:
+                title = stripped[2:].strip()
+                continue
+            text = _clean_line(line)
+            if text:
+                lines.append(text)
+        title = str(entry.get("title") or title or page.stem)
+        return _SearchDoc(
+            source="wiki",
+            kind="wiki",
+            path=f"{WIKI_REL}/{page.name}",
+            line=0,
+            title=title,
+            title_text=f"{title} {page.stem}",
+            body="\n".join(lines),
+            snippet_lines=lines,
+            lifespan=str(entry.get("lifespan") or meta.get("lifespan") or "durable"),
+            updated_at=str(entry.get("updated_at") or meta.get("updated_at") or ""),
+            review_after=str(entry.get("review_after") or meta.get("review_after") or ""),
+            mtime=self._mtime_of(page),
+        )
+
+    def _index_entries_quiet(self) -> dict:
+        """只读解析 index.json（检索不触发损坏重建等写副作用）；失败按空处理。"""
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        entries = data.get("entries") if isinstance(data, dict) else None
+        return entries if isinstance(entries, dict) else {}
+
+    @staticmethod
+    def _mtime_of(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
 
     def skill_path(self, name: str) -> Path:
         return self.root / "skills" / _skill_slug(name) / "SKILL.md"
@@ -761,6 +1295,21 @@ class MemoryStore:
         if not allowed_path(rel) or not path.exists():
             return {"path": rel, "topic": slug, "text": ""}
         return {"path": rel, "topic": slug, "text": self._read(path)}
+
+    @staticmethod
+    def skill_text(name: str, description: str, steps: list[str] | tuple[str, ...]) -> str:
+        """技能文件正文的唯一渲染口径（整理器待审批提案与正式写入共用）。"""
+        slug = _skill_slug(name)
+        desc = _normalize(description)[:1024]
+        clean_steps = [step for step in (_normalize(item) for item in steps) if step]
+        title = _normalize(name) or slug
+        # description 用 JSON 双引号字面量写进 frontmatter：YAML 1.2 是 JSON 的超集，
+        # 这样描述里的 ``: ``、`` #``、引号与换行都不会被当成结构符（否则要么整段
+        # frontmatter 解析失败，要么被 ``#`` 截断，技能从此进不了索引）。
+        desc_yaml = json.dumps(desc, ensure_ascii=False)
+        lines = ["---", f"name: {slug}", f"description: {desc_yaml}", "---", "", f"# {title}", ""]
+        lines.extend(f"{index}. {step}" for index, step in enumerate(clean_steps, 1))
+        return "\n".join(lines) + "\n"
 
     @_learned_locked
     def remember_skill(
@@ -782,15 +1331,11 @@ class MemoryStore:
             return self._refuse("skill", "缺少技能描述", rel, session_id)
         if not clean_steps:
             return self._refuse("skill", "缺少可执行步骤", rel, session_id)
+        joined = "\n".join([_normalize(name), desc, *clean_steps])
+        if redact_secrets(joined) != joined:
+            return self._refuse("skill", "疑似包含密钥，拒绝写入", rel, session_id)
 
-        title = _normalize(name) or slug
-        # description 用 JSON 双引号字面量写进 frontmatter：YAML 1.2 是 JSON 的超集，
-        # 这样描述里的 ``: ``、`` #``、引号与换行都不会被当成结构符（否则要么整段
-        # frontmatter 解析失败，要么被 ``#`` 截断，技能从此进不了索引）。
-        desc_yaml = json.dumps(desc, ensure_ascii=False)
-        lines = ["---", f"name: {slug}", f"description: {desc_yaml}", "---", "", f"# {title}", ""]
-        lines.extend(f"{index}. {step}" for index, step in enumerate(clean_steps, 1))
-        text = "\n".join(lines) + "\n"
+        text = self.skill_text(name, desc, clean_steps)
         if len(text) > WIKI_LIMIT:
             return self._refuse("skill", f"技能超出容量（{len(text)}/{WIKI_LIMIT}）", rel, session_id)
 
@@ -939,16 +1484,91 @@ class MemoryStore:
             return keyed == [fact]
         return True
 
+    def read_index(self) -> dict:
+        """读取 wiki 索引；损坏时备份原文件并按页面重建（见 ``_read_index``）。"""
+        return self._read_index()
+
     def _read_index(self) -> dict:
         try:
-            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            raw = self.index_path.read_bytes()
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError) as exc:
-            _logger.warning("记忆索引不可读，按空索引处理 path=%s error=%s", INDEX_REL, exc)
-            return {}
+        except OSError as exc:
+            _logger.warning("记忆索引不可读，按页面重建 path=%s error=%s", INDEX_REL, exc)
+            return self._rebuild_index()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            data = None
         entries = data.get("entries") if isinstance(data, dict) else None
-        return entries if isinstance(entries, dict) else {}
+        if isinstance(entries, dict):
+            return entries
+        # 损坏不能按空索引处理：下一次写入会把所有页面条目永久覆盖掉。
+        # 先把原文件备份到 learned/ 外（不污染 tree_hash），再按页面重建并落盘。
+        backup = self._backup_corrupt_index(raw)
+        rebuilt = self._rebuild_index()
+        try:
+            _atomic_write(self.index_path, self._dump_index(rebuilt))
+        except OSError as exc:
+            _logger.error("记忆索引重建落盘失败 path=%s error=%s", INDEX_REL, exc)
+        _logger.warning(
+            "记忆索引损坏，已备份并按页面重建 backup=%s entries=%d",
+            backup or "-", len(rebuilt),
+        )
+        return rebuilt
+
+    def _backup_corrupt_index(self, raw: bytes) -> str:
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        dest = self.root.parent / "memory" / f"index-corrupt-{digest}.json"
+        try:
+            if not dest.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw)
+            return str(dest)
+        except OSError as exc:
+            _logger.error("记忆索引损坏备份失败 error=%s", exc)
+            return ""
+
+    def _rebuild_index(self) -> dict:
+        """从 wiki 页面 frontmatter/标题/首条正文重建索引条目。"""
+        entries: dict[str, dict] = {}
+        if not self.wiki_dir.exists():
+            return entries
+        for page in sorted(self.wiki_dir.glob("*.md")):
+            try:
+                text = page.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta: dict[str, str] = {}
+            title = page.stem
+            summary = ""
+            lines = text.splitlines()
+            in_front = bool(lines and lines[0].strip() == "---")
+            for index, line in enumerate(lines):
+                stripped = line.strip()
+                if in_front:
+                    if index > 0 and stripped == "---":
+                        in_front = False
+                    elif ":" in stripped:
+                        key, value = stripped.split(":", 1)
+                        meta[key.strip()] = value.strip().strip("\"'")
+                    continue
+                if stripped.startswith("# ") and title == page.stem:
+                    title = stripped[2:].strip() or title
+                elif stripped and not summary:
+                    summary = _short(_clean_line(line))
+            lifespan = meta.get("lifespan") or "durable"
+            entries[page.stem] = {
+                "title": title,
+                "summary": summary or title,
+                "updated_at": meta.get("updated_at", ""),
+                "review_after": meta.get("review_after", ""),
+                "lifespan": lifespan if lifespan in {"permanent", "durable", "ephemeral"} else "durable",
+                "verified_by": meta.get("verified_by", ""),
+                "source_sessions": [],
+                "chars": len(text),
+            }
+        return entries
 
     @staticmethod
     def _dump_index(entries: dict) -> str:
@@ -961,13 +1581,13 @@ class MemoryStore:
 
 __all__ = [
     "INDEX_LIMIT",
+    "INDEX_REL",
+    "RESIDENT_LIMIT",
+    "RESIDENT_REL",
+    "WIKI_REL",
+    "MemoryStore",
+    "Receipt",
     "fit_index",
     "index_lines",
     "render_index",
-    "INDEX_REL",
-    "MemoryStore",
-    "RESIDENT_LIMIT",
-    "RESIDENT_REL",
-    "Receipt",
-    "WIKI_REL",
 ]

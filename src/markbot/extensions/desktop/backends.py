@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -539,10 +540,14 @@ def inspect_controls(handle: str, limit: int = 150, only_interactive: bool = Tru
                 continue
             value = ""
             if kind in {"Edit", "ComboBox"}:
-                try:
-                    value = str(element.get_value() or "")[:80]
-                except Exception:  # noqa: BLE001
-                    value = ""
+                # 密码类控件不读值：控件树结果会进入模型上下文
+                if re.search(r"password|passwd|secret|token|密码", name, re.I):
+                    value = "***"
+                else:
+                    try:
+                        value = str(element.get_value() or "")[:80]
+                    except Exception:  # noqa: BLE001
+                        value = ""
             controls.append(
                 Control(
                     ref=f"c{len(controls) + 1}",
@@ -561,12 +566,15 @@ def inspect_controls(handle: str, limit: int = 150, only_interactive: bool = Tru
 
 
 def launch(program: str, args: list[str]) -> int:
+    if "://" in program or program.rstrip().endswith(":"):
+        # 不允许经协议处理程序启动（ms-settings: 等可绕过程序白名单语义）
+        raise DesktopError(f"不允许以协议地址启动程序: {program}")
     if IS_WINDOWS and not args and not Path(program).suffix and shutil.which(program) is None:
-        # 开始菜单里的应用名（如 notepad、calc）或协议（ms-settings:）
+        # 开始菜单里的应用名（如 notepad、calc）
         os.startfile(program)  # type: ignore[attr-defined]
         return 0
     flags = 0x00000008 if IS_WINDOWS else 0  # DETACHED_PROCESS
-    proc = subprocess.Popen(  # noqa: S603 - 程序由用户确认
+    proc = subprocess.Popen(
         [program, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL, creationflags=flags, start_new_session=not IS_WINDOWS,
     )

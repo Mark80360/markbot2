@@ -14,13 +14,15 @@
   ``sessions/<id>/events.jsonl`` 为准，不重复落盘）；
 - 结束时如果客户端已「放手」（detach），或 30 秒内没有任何轮询（渠道进程重启了），
   就经 ``notify_hook`` 把结果主动推回聊天；
-- 渠道恰好在上一次轮询后崩溃时，结束判定会以为「有人还在等」。结束后 30 秒仍没人
-  取走 ``done`` 事件，就补投；进程重启时也会补投近期未送达的终态结果；
+- ``delivered`` 只由客户端显式 ack（``POST /tasks/<id>/ack``，或轮询游标越过 done
+  事件的序号）或主动推送成功驱动：轮询到 done 只说明服务端发过，不说明客户端收到，
+  结束后 30 秒仍未 ack 就补投；进程重启时也会补投近期未送达的终态结果；
 - 进程重启后，未结束的任务标记为 ``interrupted`` 并通知原聊天。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +31,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +52,35 @@ RETENTION_DAYS = 7
 PREVIEW_CHARS = 60
 # 补投失败后再试几次：渠道可能正在重启，但不能无限重试
 DELIVERY_RETRIES = 3
+# 同时处于 queued/running 的任务上限：每个任务占一个线程等会话锁，不能无界排队
+MAX_ACTIVE_TASKS = 64
+
+
+class TaskLimitError(RuntimeError):
+    """活动任务数已达上限（HTTP 层映射为 429）。"""
+
+
+class IdempotencyConflict(ValueError):
+    """同一幂等键对应了不同的请求内容（HTTP 层映射为 409）。"""
 
 
 def _now() -> float:
     return time.time()
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _preview(text: str, limit: int = PREVIEW_CHARS) -> str:
@@ -82,9 +109,16 @@ class TaskRecord:
     current_tool: str | None = None
     # 提交时同一会话里排在它前面的任务数；大于 0 表示还没轮到它执行
     queued_ahead: int = 0
+    # 幂等键（已按调用方作用域哈希）与请求指纹：只用于去重，不对外暴露
+    idempotency_key: str = ""
+    request_fingerprint: str = ""
+    # 本次提交是否命中了已有任务（仅响应时为 True，不持久化为 True）
+    deduplicated: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("idempotency_key", None)
+        data.pop("request_fingerprint", None)
         data["elapsed_s"] = round(
             (self.finished_at or _now()) - (self.started_at or self.created_at), 1
         )
@@ -123,6 +157,9 @@ class TaskManager:
         self._last_poll: dict[str, float] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._delivery_attempts: dict[str, int] = {}
+        # 正在推送的任务：检查-占位必须原子，否则并发补投会重复发送
+        self._delivering: set[str] = set()
+        self._idempotent: dict[str, str] = {}
         self.recovered: list[TaskRecord] = []
         # 上次进程退出时已结束但没送达的结果：服务就绪后再推一次
         self.pending_delivery: list[TaskRecord] = []
@@ -140,16 +177,40 @@ class TaskManager:
         session_id: str,
         notify: dict[str, str] | None = None,
         args: dict[str, Any] | None = None,
+        idempotency_key: str = "",
     ) -> TaskRecord:
+        clean_notify = {k: str(v) for k, v in (notify or {}).items() if v}
+        fingerprint = hashlib.sha256(
+            "\0".join(
+                [prompt, clean_notify.get("url", ""), clean_notify.get("chat_id", "")]
+            ).encode("utf-8")
+        ).hexdigest()
         record = TaskRecord(
             task_id="task_" + uuid.uuid4().hex[:12],
             session_id=session_id,
             prompt_preview=_preview(redact_secrets(prompt)),
             created_at=_now(),
-            notify={k: str(v) for k, v in (notify or {}).items() if v},
+            notify=clean_notify,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint if idempotency_key else "",
         )
         with self._cond:
             self._gc_locked()
+            if idempotency_key:
+                existing_id = self._idempotent.get(idempotency_key)
+                existing = self._records.get(existing_id or "")
+                if existing is not None:
+                    if existing.request_fingerprint != fingerprint:
+                        raise IdempotencyConflict(
+                            "idempotency key already used with a different request"
+                        )
+                    # 渠道重试/网络重发：返回原任务，不再起第二个回合
+                    return replace(existing, deduplicated=True)
+            active = sum(
+                1 for item in self._records.values() if item.state in ACTIVE_STATES
+            )
+            if active >= MAX_ACTIVE_TASKS:
+                raise TaskLimitError("too many active tasks")
             # 同一会话串行：提交时先记下前面还有几个未结束的任务，供渠道立刻提示「排队中」
             record.queued_ahead = sum(
                 1
@@ -157,6 +218,8 @@ class TaskManager:
                 if item.session_id == session_id and item.state in ACTIVE_STATES
             )
             self._records[record.task_id] = record
+            if idempotency_key:
+                self._idempotent[idempotency_key] = record.task_id
             self._events[record.task_id] = []
             self._args[record.task_id] = {"prompt": prompt, **(args or {})}
             self._last_poll[record.task_id] = _now()
@@ -176,6 +239,9 @@ class TaskManager:
             record = self._records[task_id]
             args = self._args.get(task_id, {})
             cancelled_early = record.cancel_requested
+            already_final = record.state in FINAL_STATES
+        if already_final:
+            return  # queued 阶段已被取消并直接终态，线程只是迟到
         if cancelled_early:
             self._finish(task_id, state="cancelled", text="", error="任务在开始前被取消",
                          stopped_reason="cancelled")
@@ -234,7 +300,7 @@ class TaskManager:
 
         try:
             result = self._runner(record, args, on_delta, on_event)
-        except Exception as exc:  # noqa: BLE001 - 任务线程不能静默死掉
+        except Exception as exc:
             logger.exception("任务执行异常 task=%s", task_id)
             self._finish(task_id, state="failed", text="", error=f"{type(exc).__name__}: {exc}",
                          stopped_reason="error")
@@ -273,6 +339,8 @@ class TaskManager:
     ) -> None:
         with self._cond:
             record = self._records[task_id]
+            if record.state in FINAL_STATES:
+                return  # 已终态（queued 取消先行）：迟到的执行结果不能覆盖/重复推送
             record.state = state
             record.text = redact_secrets(text)
             record.error = redact_secrets(error) if error else None
@@ -315,16 +383,18 @@ class TaskManager:
         timer.start()
 
     def _ensure_delivered(self, task_id: str) -> None:
-        """结束后仍没人领取结果（渠道重启/崩溃）就主动推送。"""
+        """结束后仍未 ack（渠道重启/崩溃，或 done 响应丢失）就主动推送。
+
+        轮询过 done 不算送达：只有 ack / 推送成功才置 delivered（见 ack()）。
+        检查与占位在 _push_result 内原子完成，这里不预检。
+        """
         with self._cond:
             record = self._records.get(task_id)
             if record is None or record.delivered or not record.notify:
                 return
             if record.state not in FINAL_STATES:
                 return
-            if self._last_poll.get(task_id, 0.0) >= (record.finished_at or 0.0):
-                return  # 客户端在结束后取走了 done 事件
-        logger.info("任务结果无人领取，补投 task=%s", task_id)
+        logger.info("任务结果未 ack，补投 task=%s", task_id)
         self._push_result(record)
 
     # ------------------------------------------------------------------ 事件
@@ -363,16 +433,21 @@ class TaskManager:
                         if done
                         else []
                     )
-                    if done and not record.delivered:
-                        # 客户端已经拿到终态：之后的补投检查不应再推送
-                        record.delivered = True
-                        self._persist(record)
                     return {"task": record.as_dict(), "events": synthetic, "next": after + len(synthetic)}
                 fresh = events[after:] if after >= 0 else events
                 remaining = deadline - _now()
                 if fresh or record.state in FINAL_STATES or remaining <= 0:
                     self._last_poll[task_id] = _now()
-                    if record.state in FINAL_STATES and not record.delivered:
+                    # 游标越过 done 序号 = 客户端已收到终态（隐式 ack）；
+                    # 仅仅把 done 发出去不置 delivered，响应可能在路上丢失。
+                    done_seq = next(
+                        (e["seq"] for e in events if e.get("type") == "done"), None
+                    )
+                    if (
+                        done_seq is not None
+                        and after >= done_seq
+                        and not record.delivered
+                    ):
                         record.delivered = True
                         self._persist(record)
                     return {
@@ -399,6 +474,17 @@ class TaskManager:
         items.sort(key=lambda item: item.created_at, reverse=True)
         return items[: max(1, int(limit))]
 
+    def ack(self, task_id: str) -> TaskRecord | None:
+        """客户端确认已收到终态结果：原子地置 delivered，阻止补投。"""
+        with self._cond:
+            record = self._records.get(task_id)
+            if record is None:
+                return None
+            if record.state in FINAL_STATES and not record.delivered:
+                record.delivered = True
+                self._persist(record)
+            return record
+
     def cancel(self, task_id: str) -> TaskRecord | None:
         with self._cond:
             record = self._records.get(task_id)
@@ -407,8 +493,18 @@ class TaskManager:
             if record.state in FINAL_STATES:
                 return record
             record.cancel_requested = True
+            queued = record.state == "queued"
             running = record.state == "running"
             session_id = record.session_id
+        if queued:
+            # 还没开始执行：直接终态，不等它排到会话锁（可能排很久）；
+            # 线程迟到时见终态直接退出，should_run 也会拦住回合。
+            # 注意不能调 _cancel_session：那会误杀同会话正在跑的回合。
+            self._finish(
+                task_id, state="cancelled", text="", error="任务在开始前被取消",
+                stopped_reason="cancelled",
+            )
+            return record
         if running and self._cancel_session is not None:
             self._cancel_session(session_id)
         self._emit(task_id, {"type": "status", "state": "cancelling"})
@@ -422,16 +518,22 @@ class TaskManager:
         return ids
 
     def detach(self, task_id: str) -> TaskRecord | None:
-        """客户端不再等待：任务结束后改为主动推送结果。已结束的任务直接返回结果。"""
+        """客户端不再等待：任务结束后改为主动推送结果。
+
+        已结束的任务把结果随响应返回，但 detach 本身不是 ack：响应丢失时
+        客户端应重试 detach 或调 ack；仍未 ack 则按补投窗口推送，避免结果丢失。
+        """
         with self._cond:
             record = self._records.get(task_id)
             if record is None:
                 return None
-            if record.state in FINAL_STATES:
-                record.delivered = True  # 客户端拿到结果自行回复，不再推送
-            else:
-                record.detached = True
+            record.detached = True
+            needs_check = (
+                record.state in FINAL_STATES and not record.delivered and bool(record.notify)
+            )
         self._persist(record)
+        if needs_check:
+            self._schedule_delivery_check(task_id)
         return record
 
     def active_count(self) -> int:
@@ -451,36 +553,62 @@ class TaskManager:
             return not self._threads
 
     # ------------------------------------------------------------------ 推送
-    def _push_result(self, record: TaskRecord) -> None:
-        if record.delivered or not record.notify:
-            return
+    def _result_text(self, record: TaskRecord) -> str:
         if record.state == "completed":
             body = record.text or "（任务完成，但没有返回内容）"
-            text = f"✅ 后台任务完成：{record.prompt_preview}\n\n{body}"
-        elif record.state == "cancelled":
-            text = f"⏹ 任务已取消：{record.prompt_preview}" + (f"\n\n{record.text}" if record.text else "")
-        else:
-            text = (
-                f"❌ 任务未完成：{record.prompt_preview}\n原因：{record.error or record.stopped_reason}"
-                + (f"\n\n{record.text}" if record.text else "")
-                + "\n\n回复 /retry 可以重新执行。"
+            return f"✅ 后台任务完成：{record.prompt_preview}\n\n{body}"
+        if record.state == "cancelled":
+            return f"⏹ 任务已取消：{record.prompt_preview}" + (
+                f"\n\n{record.text}" if record.text else ""
             )
+        return (
+            f"❌ 任务未完成：{record.prompt_preview}\n原因：{record.error or record.stopped_reason}"
+            + (f"\n\n{record.text}" if record.text else "")
+            + "\n\n回复 /retry 可以重新执行。"
+        )
+
+    def _deliver_once(self, record: TaskRecord, text: str) -> bool | None:
+        """原子占位后推送一次；成功（或已被 ack）才算送达。
+
+        检查 delivered 与登记「推送中」在同一把锁里：并发补投只有一个真正发送；
+        推送期间客户端 ack 后，推送失败也不能把 delivered 改回 False。
+        """
+        with self._cond:
+            if record.delivered or not record.notify:
+                return record.delivered
+            if record.task_id in self._delivering:
+                return None  # 已有推送在途：不重复发送，也不计入重试次数
+            self._delivering.add(record.task_id)
+            notify = dict(record.notify)
         ok = False
         try:
-            ok = bool(self._deliver(record.notify, text))
+            ok = bool(self._deliver(notify, text))
         except Exception as exc:  # noqa: BLE001 - 推送失败只记录
             logger.warning("任务结果推送失败 task=%s: %s", record.task_id, exc)
         with self._cond:
-            record.delivered = ok
+            self._delivering.discard(record.task_id)
             if ok:
+                record.delivered = True
                 self._delivery_attempts.pop(record.task_id, None)
+            delivered = record.delivered
         self._persist(record)
-        if not ok:
+        return delivered
+
+    def _push_result(self, record: TaskRecord) -> None:
+        with self._cond:
+            if record.state not in FINAL_STATES:
+                return
+            text = self._result_text(record)
+        if self._deliver_once(record, text) is False:
             self._retry_delivery(record.task_id)
 
     def _retry_delivery(self, task_id: str) -> None:
         """推送失败（渠道可能正在重启）：有限次重试，避免结果彻底丢失。"""
         with self._cond:
+            record = self._records.get(task_id)
+            if record is None or record.delivered:
+                self._delivery_attempts.pop(task_id, None)
+                return
             attempts = self._delivery_attempts.get(task_id, 0) + 1
             if attempts > DELIVERY_RETRIES:
                 self._delivery_attempts.pop(task_id, None)
@@ -528,8 +656,12 @@ class TaskManager:
             path = self._path(record.task_id)
             tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             try:
-                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                with tmp.open("w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(tmp, path)
+                _fsync_dir(path.parent)
             except OSError as exc:
                 logger.warning("任务状态写入失败 task=%s: %s", record.task_id, exc)
                 try:
@@ -559,7 +691,10 @@ class TaskManager:
         active = [record for record in loaded if record.state in ACTIVE_STATES]
         finished = [record for record in loaded if record.state not in ACTIVE_STATES]
         for record in sorted(active + finished[-200:], key=lambda item: item.created_at):
+            record.deduplicated = False
             self._records[record.task_id] = record
+            if record.idempotency_key:
+                self._idempotent[record.idempotency_key] = record.task_id
             if record.state in ACTIVE_STATES:
                 record.state = "interrupted"
                 record.error = "服务重启，任务被中断"
@@ -585,12 +720,7 @@ class TaskManager:
                 f"⚠️ 服务重启，任务被中断：{record.prompt_preview}\n"
                 "已完成的部分保留在会话里；回复 /retry 重新执行，或直接继续对话。"
             )
-            try:
-                record.delivered = bool(self._deliver(record.notify, text))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("中断通知失败 task=%s: %s", record.task_id, exc)
-            self._persist(record)
-            sent += int(record.delivered)
+            sent += int(bool(self._deliver_once(record, text)))
         self.recovered = []
         for record in self.pending_delivery:
             if record.delivered or not record.notify:
@@ -613,6 +743,16 @@ class TaskManager:
             if age > RETENTION_DAYS * 86400:
                 self._records.pop(task_id, None)
                 self._delivery_attempts.pop(task_id, None)
+                self._delivering.discard(task_id)
+                if record.idempotency_key:
+                    self._idempotent.pop(record.idempotency_key, None)
 
 
-__all__ = ["ACTIVE_STATES", "FINAL_STATES", "TaskManager", "TaskRecord"]
+__all__ = [
+    "ACTIVE_STATES",
+    "FINAL_STATES",
+    "IdempotencyConflict",
+    "TaskLimitError",
+    "TaskManager",
+    "TaskRecord",
+]

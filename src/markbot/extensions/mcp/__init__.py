@@ -9,8 +9,14 @@
   需要常驻的 server 可在配置里写 ``expose = "direct"``；
 - 工具入参使用服务端下发的 JSON Schema，客户端只做 provider 兼容化处理
   （本地 ``$ref`` 提升到 ``$defs``、``nullable`` 归一化），不改变服务端校验语义；
-- 只读/幂等的工具在临时故障后可安全重试一次；有副作用的调用一旦发出就不再重放，
-  连接中断时返回"结果未知"，避免重复副作用；
+- 只有本地配置 ``replay_safe_tools`` 白名单里的工具才可重放/重试；服务端
+  annotations（readOnlyHint 等）是不可信声明，不作为重放依据。有副作用的
+  调用一旦发出就不再重放，连接中断时返回"结果未知"，避免重复副作用；
+- 参数角色按参数名推断（path/url/command/program）供权限策略检查；服务端
+  schema 没有角色标注且 server 未声明 ``capabilities`` 时，工具调用默认
+  逐次确认（无人值守拒绝），资源/提示同理；
+- 单次调用有统一 deadline（探活/重连/重试共享同一预算）；分页、schema
+  与结果都有上限，超限截断或拒绝注册；
 - 日志中的服务端 URL 去掉凭据与查询串；
 - 连接失败只影响该 server，其它 server 与进程继续工作。
 - ``capabilities`` 给该 server 的全部工具声明能力（如 ``["net:*", "ui"]``），走统一的
@@ -47,6 +53,13 @@ logger = logging.getLogger("markbot.mcp")
 _MAX_TOOL_NAME_LENGTH = 64
 _HASH_LENGTH = 8
 _HTTP_READ_TIMEOUT = 300.0
+_MAX_PAGES = 20
+_MAX_ITEMS = 500
+_MAX_SCHEMA_BYTES = 64 * 1024
+_MAX_SCHEMA_PROPS = 200
+_MAX_RESULT_CHARS = 20_000
+_MAX_ARGS_BYTES = 100 * 1024
+_MAX_DESCRIPTION_CHARS = 2_000
 _SANITIZE_RE = re.compile(r"_+")
 _TRANSIENT_EXC_NAMES = {
     "AnyIOError",
@@ -82,6 +95,8 @@ class _ServerSpec:
     # 该 server 全部工具的能力声明（走 PermissionPolicy）；需要逐次确认的工具名通配
     capabilities: list[str] = field(default_factory=list)
     confirm_tools: list[str] = field(default_factory=list)
+    # 本地白名单：只有名单内的工具/资源/提示才允许重放（通配匹配原始名）
+    replay_safe_tools: list[str] = field(default_factory=list)
 
     @property
     def transport(self) -> str:
@@ -109,6 +124,7 @@ class _ServerSpec:
             "expose": self.expose,
             "capabilities": list(self.capabilities),
             "confirm_tools": list(self.confirm_tools),
+            "replay_safe_tools": list(self.replay_safe_tools),
         }
 
 
@@ -349,6 +365,14 @@ def _parse_servers(config: Mapping[str, Any]) -> dict[str, _ServerSpec]:
             if isinstance(confirm, list)
             else []
         )
+        replay = _pick(raw, "replay_safe_tools", "replaySafeTools", "readonly_tools")
+        if isinstance(replay, str):
+            replay = [replay]
+        spec.replay_safe_tools = (
+            [str(item).strip() for item in replay if str(item).strip()]
+            if isinstance(replay, list)
+            else []
+        )
 
         if not spec.transport:
             logger.warning("MCP server '%s': 缺少 command 或 url，已跳过", name)
@@ -389,6 +413,64 @@ def _valid_capabilities(server: Any, raw: Any) -> list[str]:
 
 def _needs_confirm(spec: _ServerSpec, raw_name: str) -> bool:
     return any(fnmatch.fnmatchcase(raw_name, pattern) for pattern in spec.confirm_tools)
+
+
+_ROLE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("path", ("path", "file", "dir", "directory", "folder", "cwd", "src", "source",
+              "dest", "destination", "target", "filename", "filepath")),
+    ("url", ("url", "uri", "host", "endpoint", "address", "link", "href")),
+    ("command", ("command", "cmd", "shell", "script")),
+    ("program", ("program", "executable", "binary", "argv0")),
+)
+
+
+def _infer_arg_roles(schema: Any) -> dict[str, str]:
+    """按参数名推断角色，供权限策略检查路径/URL/命令参数。
+
+    服务端 schema 通常没有 x-markbot-role 标注；只靠参数名恰好叫
+    path/url 会漏掉 source/endpoint 这类同义名。
+    """
+    props = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    roles: dict[str, str] = {}
+    for name in props or {}:
+        lowered = str(name).lower()
+        for role, hints in _ROLE_HINTS:
+            if lowered in hints or any(
+                lowered.endswith("_" + hint) or lowered.startswith(hint + "_")
+                for hint in hints
+            ):
+                roles[str(name)] = role
+                break
+    return roles
+
+
+def _has_explicit_roles(schema: Any) -> bool:
+    props = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    return any(
+        isinstance(prop, dict) and prop.get("x-markbot-role")
+        for prop in (props or {}).values()
+    )
+
+
+def _confirm_by_default(spec: _ServerSpec, raw_name: str, schema: Any = None) -> bool:
+    """是否默认逐次确认：confirm_tools 命中，或角色未标注且未声明能力。
+
+    server 声明了 capabilities 说明用户已按能力模型评估过该 server，
+    推断出的参数角色可供策略检查；两者都缺失时无法判断工具会碰什么，
+    默认确认、无人值守拒绝。
+    """
+    if _needs_confirm(spec, raw_name):
+        return True
+    if spec.capabilities:
+        return False
+    return not _has_explicit_roles(schema)
+
+
+def _is_replay_safe(spec: _ServerSpec, raw_name: str) -> bool:
+    """重放只认本地白名单，服务端 annotations 不可信。"""
+    return any(
+        fnmatch.fnmatchcase(raw_name, pattern) for pattern in spec.replay_safe_tools
+    )
 
 
 async def _confirm_call(ctx: Any, server: str, raw_name: str, raw_args: Mapping[str, Any]) -> bool:
@@ -525,7 +607,7 @@ class _ServerRuntime:
         )
         try:
             return await asyncio.wait_for(ready, self.spec.connect_timeout + 5)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError):
             await self._stop_owner()
             return False
 
@@ -540,7 +622,7 @@ class _ServerRuntime:
             if not ready.done():
                 ready.set_result(False)
             raise
-        except BaseException as exc:  # noqa: BLE001 - 单个 server 失败不影响其它
+        except BaseException as exc:
             with contextlib.suppress(BaseException):
                 await stack.aclose()
             if not ready.done():
@@ -639,16 +721,32 @@ class _ServerRuntime:
     async def _discover(self, session: Any) -> None:
         from mcp import types
 
-        self.tools = await asyncio.wait_for(self._list_tools(session), self.spec.connect_timeout)
+        # 发现阶段统一 deadline：工具/资源/提示分页共享 connect_timeout 预算
+        deadline = asyncio.get_running_loop().time() + self.spec.connect_timeout
+
+        async def bounded(coro: Any) -> Any:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError("MCP 发现超时")
+            return await asyncio.wait_for(coro, remaining)
+
+        self.tools = await bounded(self._list_tools(session))
         self.replay_safe = {
-            str(getattr(item, "name", "")): _replay_safe(item) for item in self.tools
+            str(getattr(item, "name", "")): _is_replay_safe(
+                self.spec, str(getattr(item, "name", ""))
+            )
+            for item in self.tools
         }
         if "*" not in self.spec.enabled_tools:
             # enabledTools 是工具白名单；有约束时不注册资源与提示
             self.resources, self.prompts = [], []
             return
-        self.resources = await self._list_pages(session.list_resources, "resources", types)
-        self.prompts = await self._list_pages(session.list_prompts, "prompts", types)
+        self.resources = await bounded(
+            self._list_pages(session.list_resources, "resources", types)
+        )
+        self.prompts = await bounded(
+            self._list_pages(session.list_prompts, "prompts", types)
+        )
 
     async def _list_tools(self, session: Any) -> list[Any]:
         from mcp import types
@@ -664,19 +762,27 @@ class _ServerRuntime:
         except Exception as exc:  # noqa: BLE001 - 能力缺失不是错误
             logger.debug("MCP 能力 %s 不可用: %s", key, type(exc).__name__)
             return []
-        items = list(getattr(page, key, []) or [])
+        items = list(getattr(page, key, []) or [])[:_MAX_ITEMS]
         seen_cursors: set[str] = set()
         paginated = getattr(types, "PaginatedRequestParams", None)
+        pages = 1
         while getattr(page, "nextCursor", None) is not None:
+            if pages >= _MAX_PAGES or len(items) >= _MAX_ITEMS:
+                logger.warning(
+                    "MCP %s/list 超过分页上限（%d 页 / %d 项），已截断",
+                    key, _MAX_PAGES, _MAX_ITEMS,
+                )
+                break
             cursor = page.nextCursor
-            if cursor in seen_cursors:
-                logger.warning("MCP %s/list 返回重复分页游标，已停止翻页", key)
+            if not isinstance(cursor, str) or len(cursor) > 1024 or cursor in seen_cursors:
+                logger.warning("MCP %s/list 返回异常分页游标，已停止翻页", key)
                 break
             seen_cursors.add(cursor)
             params = paginated(cursor=cursor) if paginated is not None else None
             page = await (list_fn(params=params) if params is not None else list_fn())
-            items.extend(getattr(page, key, []) or [])
-        return items
+            pages += 1
+            items.extend(list(getattr(page, key, []) or [])[: _MAX_ITEMS - len(items)])
+        return items[:_MAX_ITEMS]
 
     async def aclose(self) -> None:
         if self._lifecycle is None:
@@ -721,13 +827,30 @@ class _ServerRuntime:
         replay_safe: bool,
         timeout: float,
     ) -> Any | ToolResult:
-        from mcp.shared.exceptions import McpError
+        try:
+            from mcp.shared.exceptions import McpError
+        except ImportError:  # mcp 是可选依赖，未安装时超时/重连路径仍要可用
+            McpError = ()  # type: ignore[assignment]
 
         refreshed = False
         retried = False
+        # 统一 deadline：探活、重连、重试与正式调用共享同一预算，
+        # 不能每一步都重新计时把总时长拖到数倍 timeout
+        deadline = asyncio.get_running_loop().time() + timeout
+
+        def remaining() -> float:
+            return deadline - asyncio.get_running_loop().time()
+
         while True:
-            if self.session is None and not await self.reset():
-                return ToolResult.error(f"(MCP {kind} '{label}' 未连接：server 不可用)")
+            if remaining() <= 0:
+                return ToolResult.error(f"(MCP {kind} '{label}' 调用超时 {timeout}s)")
+            if self.session is None:
+                try:
+                    reconnected = await asyncio.wait_for(self.reset(), remaining())
+                except TimeoutError:
+                    return ToolResult.error(f"(MCP {kind} '{label}' 调用超时 {timeout}s)")
+                if not reconnected:
+                    return ToolResult.error(f"(MCP {kind} '{label}' 未连接：server 不可用)")
             session = self.session
             attempt_started = False
             try:
@@ -735,26 +858,30 @@ class _ServerRuntime:
                     ping = getattr(session, "send_ping", None)
                     if ping is not None:
                         # 先探活：ping 失败可证明本次调用尚未发出
-                        await asyncio.wait_for(ping(), timeout=timeout)
+                        await asyncio.wait_for(ping(), timeout=max(0.1, remaining()))
                 attempt_started = True
-                return await asyncio.wait_for(request(session), timeout=timeout)
-            except asyncio.TimeoutError:
+                return await asyncio.wait_for(request(session), timeout=max(0.1, remaining()))
+            except TimeoutError:
                 if attempt_started and not replay_safe:
                     return self._unknown(label, f"超时 {timeout}s 后结果未知")
                 logger.warning("MCP %s '%s' 调用超时（%ss）", kind, label, timeout)
                 return ToolResult.error(f"(MCP {kind} '{label}' 调用超时 {timeout}s)")
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 转成工具错误返回模型
+            except Exception as exc:
                 if attempt_started and not replay_safe and _is_session_terminated(exc):
                     return self._unknown(label, f"响应丢失（{type(exc).__name__}）")
-                if not refreshed and _is_session_terminated(exc):
+                if not refreshed and _is_session_terminated(exc) and remaining() > 0:
                     logger.warning(
                         "MCP server '%s' 会话中断，正在重连（%s）",
                         self.spec.name,
                         type(exc).__name__,
                     )
-                    if await self.reset():
+                    try:
+                        reconnected = await asyncio.wait_for(self.reset(), remaining())
+                    except TimeoutError:
+                        reconnected = False
+                    if reconnected:
                         refreshed = True
                         continue
                 if kind == "prompt" and isinstance(exc, McpError):
@@ -770,7 +897,7 @@ class _ServerRuntime:
                         type(exc).__name__,
                     )
                     retried = True
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(min(1.0, max(0.0, remaining())))
                     continue
                 logger.warning("MCP %s '%s' 调用失败: %s", kind, label, type(exc).__name__)
                 logger.debug("MCP %s '%s' 失败详情", kind, label, exc_info=exc)
@@ -785,22 +912,21 @@ class _ServerRuntime:
         )
 
 
-def _replay_safe(tool_def: Any) -> bool:
-    annotations = getattr(tool_def, "annotations", None)
-    return annotations is not None and (
-        getattr(annotations, "readOnlyHint", None) is True
-        or getattr(annotations, "idempotentHint", None) is True
-    )
-
-
 # ---------------------------------------------------------------- 结果渲染
+
+
+def _clip_result(text: str) -> str:
+    if len(text) <= _MAX_RESULT_CHARS:
+        return text
+    return text[:_MAX_RESULT_CHARS] + f"\n…（MCP 结果过长，已截断到 {_MAX_RESULT_CHARS} 字符）"
 
 
 def _render_blocks(blocks: Any) -> str:
     from mcp import types
 
     parts: list[str] = []
-    for block in blocks or []:
+    total = 0
+    for block in list(blocks or [])[:100]:
         if isinstance(block, types.TextContent):
             parts.append(block.text)
         elif isinstance(block, types.ImageContent):
@@ -817,8 +943,11 @@ def _render_blocks(blocks: Any) -> str:
                 mime = getattr(resource, "mimeType", "") or "未知类型"
                 parts.append(f"[MCP 返回二进制资源 {mime}]")
         else:
-            parts.append(str(block))
-    return "\n".join(part for part in parts if part) or "(无输出)"
+            parts.append(str(block)[:_MAX_RESULT_CHARS])
+        total += len(parts[-1])
+        if total > _MAX_RESULT_CHARS:
+            break
+    return _clip_result("\n".join(part for part in parts if part) or "(无输出)")
 
 
 def _render_prompt(result: Any) -> str:
@@ -829,7 +958,7 @@ def _render_prompt(result: Any) -> str:
     text = getattr(result, "description", None)
     if text:
         lines.insert(0, str(text))
-    return "\n".join(line for line in lines if line) or "(无输出)"
+    return _clip_result("\n".join(line for line in lines if line) or "(无输出)")
 
 
 # ---------------------------------------------------------------- 工具包装
@@ -839,23 +968,55 @@ def _tool_timeout_budget(timeout: float) -> float:
     return max(timeout + 5.0, 5.0)
 
 
+def _capped_schema(schema: Any) -> dict[str, Any] | None:
+    """schema 超限（体积/属性数）时返回 None，工具不注册。"""
+    normalized = _normalize_schema_for_provider(
+        schema or {"type": "object", "properties": {}}
+    )
+    props = normalized.get("properties") or {}
+    if isinstance(props, dict) and len(props) > _MAX_SCHEMA_PROPS:
+        logger.warning("MCP 工具 schema 属性过多（%d），已跳过注册", len(props))
+        return None
+    try:
+        size = len(json.dumps(normalized, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return None
+    if size > _MAX_SCHEMA_BYTES:
+        logger.warning("MCP 工具 schema 过大（%d 字节），已跳过注册", size)
+        return None
+    return normalized
+
+
 def _make_tool(
     server: _ServerRuntime,
     tool_def: Any,
     raw_name: str,
 ) -> Tool | None:
     wrapped = _sanitize_mcp_tool_name(f"mcp_{server.spec.name}_{raw_name}")
-    replay_safe = server.replay_safe.get(raw_name, False)
+    replay_safe = _is_replay_safe(server.spec, raw_name)
     timeout = server.spec.tool_timeout
+    schema = _capped_schema(getattr(tool_def, "inputSchema", None))
+    if schema is None:
+        return None
+    confirm_default = _confirm_by_default(
+        server.spec, raw_name, getattr(tool_def, "inputSchema", None)
+    )
 
     async def handler(ctx: Any, args: Any, _raw: str = raw_name) -> ToolResult:
         raw_args = dict(args) if isinstance(args, Mapping) else {}
-        if _needs_confirm(server.spec, _raw) and not await _confirm_call(
+        try:
+            args_size = len(json.dumps(raw_args, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError):
+            return ToolResult.error("(MCP 工具参数无法序列化)")
+        if args_size > _MAX_ARGS_BYTES:
+            return ToolResult.error(f"(MCP 工具参数过大：{args_size} 字节，上限 {_MAX_ARGS_BYTES})")
+        if confirm_default and not await _confirm_call(
             ctx, server.spec.name, _raw, raw_args
         ):
             return ToolResult.error(
                 f"permission denied: 用户未确认执行 MCP 工具 {server.spec.name}/{_raw}"
-                "（该工具在 confirm_tools 中；无人值守的任务无法确认）",
+                "（confirm_tools 命中，或该 server 未声明 capabilities 且参数角色未标注；"
+                "无人值守的任务无法确认）",
                 denied=True,
             )
         result = await server.call(
@@ -878,16 +1039,17 @@ def _make_tool(
 
     return Tool(
         name=wrapped,
-        description=getattr(tool_def, "description", None) or raw_name,
+        description=(getattr(tool_def, "description", None) or raw_name)[:_MAX_DESCRIPTION_CHARS],
         params=_RawArgs,
         handler=handler,
         source="builtin",
         expose=server.spec.expose,
-        capabilities=frozenset(server.spec.capabilities),
+        # 未声明 capabilities 时给 ui 占位（无能力工具 fail-closed 不误杀），
+        # 实际约束靠上面的默认逐次确认
+        capabilities=frozenset(server.spec.capabilities or ["ui"]),
         timeout_s=_tool_timeout_budget(timeout),
-        input_schema=_normalize_schema_for_provider(
-            getattr(tool_def, "inputSchema", None) or {"type": "object", "properties": {}}
-        ),
+        input_schema=schema,
+        arg_roles=_infer_arg_roles(schema) or None,
     )
 
 
@@ -900,11 +1062,19 @@ def _make_resource_tool(server: _ServerRuntime, resource: Any) -> Tool | None:
     timeout = server.spec.tool_timeout
 
     async def handler(ctx: Any, args: Any, _uri: str = uri) -> ToolResult:
+        if _confirm_by_default(server.spec, label) and not await _confirm_call(
+            ctx, server.spec.name, f"resource:{label}", {"uri": _uri}
+        ):
+            return ToolResult.error(
+                "permission denied: 用户未确认读取 MCP 资源"
+                "（该 server 未声明 capabilities；无人值守的任务无法确认）",
+                denied=True,
+            )
         result = await server.call(
             lambda session: session.read_resource(_uri),
             kind="resource",
             label=_uri,
-            replay_safe=True,
+            replay_safe=_is_replay_safe(server.spec, label),
             timeout=timeout,
         )
         if isinstance(result, ToolResult):
@@ -913,11 +1083,12 @@ def _make_resource_tool(server: _ServerRuntime, resource: Any) -> Tool | None:
 
     return Tool(
         name=name,
-        description=getattr(resource, "description", None) or f"MCP 资源 {uri}",
+        description=(getattr(resource, "description", None) or f"MCP 资源 {uri}")[:_MAX_DESCRIPTION_CHARS],
         params=_RawArgs,
         handler=handler,
         source="builtin",
         expose=server.spec.expose,
+        capabilities=frozenset(server.spec.capabilities or ["ui"]),
         timeout_s=_tool_timeout_budget(timeout),
         input_schema={"type": "object", "properties": {}},
     )
@@ -944,11 +1115,19 @@ def _make_prompt_tool(server: _ServerRuntime, prompt: Any) -> Tool | None:
 
     async def handler(ctx: Any, args: Any, _raw: str = raw_name) -> ToolResult:
         raw_args = dict(args) if isinstance(args, Mapping) else {}
+        if _confirm_by_default(server.spec, _raw) and not await _confirm_call(
+            ctx, server.spec.name, f"prompt:{_raw}", raw_args
+        ):
+            return ToolResult.error(
+                "permission denied: 用户未确认获取 MCP 提示"
+                "（该 server 未声明 capabilities；无人值守的任务无法确认）",
+                denied=True,
+            )
         result = await server.call(
             lambda session: session.get_prompt(_raw, arguments=raw_args),
             kind="prompt",
             label=_raw,
-            replay_safe=True,
+            replay_safe=_is_replay_safe(server.spec, _raw),
             timeout=timeout,
         )
         if isinstance(result, ToolResult):
@@ -957,11 +1136,12 @@ def _make_prompt_tool(server: _ServerRuntime, prompt: Any) -> Tool | None:
 
     return Tool(
         name=name,
-        description=getattr(prompt, "description", None) or f"MCP 提示 {raw_name}",
+        description=(getattr(prompt, "description", None) or f"MCP 提示 {raw_name}")[:_MAX_DESCRIPTION_CHARS],
         params=_RawArgs,
         handler=handler,
         source="builtin",
         expose=server.spec.expose,
+        capabilities=frozenset(server.spec.capabilities or ["ui"]),
         timeout_s=_tool_timeout_budget(timeout),
         input_schema={
             "type": "object",
@@ -1058,7 +1238,9 @@ def setup(api: Any) -> None:
     if not servers:
         return
     try:
-        import mcp  # noqa: F401 - 可选依赖，缺失时跳过
+        import importlib
+
+        importlib.import_module("mcp")
     except Exception:  # noqa: BLE001
         logger.warning("已配置 MCP server 但未安装 mcp SDK，扩展跳过（pip install 'markbot[mcp]'）")
         return

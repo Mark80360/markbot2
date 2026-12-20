@@ -216,7 +216,7 @@ def test_spawn_agent_exposes_selected_deferred_tool(make_kernel):
                         name="spawn_agent",
                         args={
                             "task": "调用一次",
-                            "role": "explorer",
+                            "role": "general",
                             "tools": ["mcp_demo_search"],
                         },
                     )
@@ -234,6 +234,7 @@ def test_spawn_agent_exposes_selected_deferred_tool(make_kernel):
             params=EmptyIn,
             handler=handler,
             expose="deferred",
+            safe_readonly=True,
         )
     )
 
@@ -259,7 +260,7 @@ def test_large_tool_result_spills_with_index(make_kernel):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="big_tool", description="大结果工具", params=EmptyIn, handler=handler)
+        Tool(name="big_tool", description="大结果工具", params=EmptyIn, handler=handler, safe_readonly=True)
     )
 
     result = asyncio.run(kernel.run("测试工具结果落盘"))

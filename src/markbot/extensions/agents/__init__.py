@@ -11,10 +11,16 @@
 
 一次回复里的多个 ``spawn_agent`` 会并行执行（上限 ``[subagents] max_parallel``）。子代理的权限、
 确认 UI 与工作区和主代理相同，不能再派生子代理。
+
+结果统一为五段结构：结论 / 证据 / 改动文件 / 风险 / 未完成。子代理被要求按
+``【结论】`` 等标题输出，:func:`parse_subagent_result` 可解析该结构（容错
+``## 结论``、``结论：``、``**结论**`` 与英文标题）；旧角色的纯文本输出无标题时
+整段作为结论，其余字段为空。改动文件以运行器上报的实际文件集合为准并入。
 """
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import Any
 
@@ -74,6 +80,156 @@ BUILTIN_ROLES: dict[str, dict[str, Any]] = {
 }
 
 
+RESULT_SECTIONS = ("conclusion", "evidence", "changed_files", "risks", "unfinished")
+_SECTION_LABELS: dict[str, str] = {
+    "conclusion": "结论",
+    "evidence": "证据",
+    "changed_files": "改动文件",
+    "risks": "风险",
+    "unfinished": "未完成",
+}
+_SECTION_ALIASES: dict[str, str] = {
+    "结论": "conclusion", "結論": "conclusion", "任务结果": "conclusion",
+    "conclusion": "conclusion", "summary": "conclusion",
+    "证据": "evidence", "依据": "evidence", "evidence": "evidence",
+    "改动文件": "changed_files", "修改文件": "changed_files", "变更文件": "changed_files",
+    "changed files": "changed_files", "changed_files": "changed_files",
+    "files changed": "changed_files",
+    "风险": "risks", "risks": "risks", "risk": "risks",
+    "未完成": "unfinished", "未完成事项": "unfinished", "遗留事项": "unfinished",
+    "待办": "unfinished", "unfinished": "unfinished", "todo": "unfinished",
+}
+# 标题行：## 结论 / 【结论】 / **结论** / 结论：正文 / Conclusion: text
+_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:【\s*(?P<bracket>[^】]{1,20})\s*】"
+    r"|\*\*\s*(?P<bold>[^*]{1,20}?)\s*\*\*"
+    r"|(?P<plain>[A-Za-z_ ]{3,20}|[\u4e00-\u9fff]{2,6}))"
+    r"\s*(?P<colon>[:：])?\s*(?P<rest>.*)$"
+)
+_EMPTY_FILE_MARKERS = {"", "无", "无改动", "没有改动", "none", "n/a", "-", "—"}
+
+RESULT_FORMAT_INSTRUCTION = (
+    "最终回复必须按以下五段结构输出（标题单独一行、不要改名、不要省略，"
+    "某段无内容时写「无」；角色要求的细节放进【结论】或【证据】）：\n"
+    "【结论】\n直接回答任务的结果\n"
+    "【证据】\n文件:行号、命令与测试输出、来源链接等依据\n"
+    "【改动文件】\n逐行列出你修改/新增的文件路径，无改动写「无」\n"
+    "【风险】\n不确定点、副作用、需要主代理复核的地方\n"
+    "【未完成】\n没做完或被阻塞的事项，无则写「无」"
+)
+
+
+def _heading_of(line: str) -> tuple[str, str] | None:
+    """识别段标题行，返回 (字段名, 标题后同行正文)；普通正文返回 None。"""
+    match = _HEADING_RE.match(line.strip())
+    if not match:
+        return None
+    label = (match.group("bracket") or match.group("bold") or match.group("plain") or "").strip()
+    field = _SECTION_ALIASES.get(label.lower())
+    if field is None:
+        return None
+    rest = match.group("rest").strip()
+    # 裸标题（无括号/加粗/冒号）只认整行就是标题，避免把正文句子误切段
+    if match.group("plain") and not match.group("colon") and rest:
+        return None
+    return field, rest
+
+
+def _parse_changed_files(text: str) -> list[str]:
+    files: list[str] = []
+    for chunk in re.split(r"[\n、，,;；]+", text):
+        item = chunk.strip().lstrip("-*•·").strip()
+        item = re.sub(r"^\d+[.)、]\s*", "", item).strip("` ").strip()
+        # 「src/a.py：新增解析」只取路径部分（前缀像路径时才切）
+        for sep in ("：", " - ", " — "):
+            head, found, _ = item.partition(sep)
+            if found and ("/" in head or "." in head) and " " not in head.strip():
+                item = head.strip("` ")
+                break
+        if item.lower() not in _EMPTY_FILE_MARKERS and item not in files:
+            files.append(item)
+    return files
+
+
+def parse_subagent_result(
+    text: str | None, *, changed_files: list[str] | None = None
+) -> dict[str, Any]:
+    """把子代理回复解析为统一结构（JSON 可序列化）。
+
+    返回 ``{conclusion, evidence, changed_files: list[str], risks, unfinished,
+    structured}``。无段标题的纯文本整段作为 ``conclusion``（``structured=False``，
+    兼容旧角色输出）；有标题时标题前的前言并入结论。``changed_files`` 为运行器
+    上报的实际改动文件，优先并入并去重。
+    """
+    raw = str(text or "").strip()
+    sections: dict[str, list[str]] = {name: [] for name in RESULT_SECTIONS}
+    preamble: list[str] = []
+    current: str | None = None
+    structured = False
+    for line in raw.splitlines():
+        heading = _heading_of(line)
+        if heading is not None:
+            current, rest = heading
+            structured = True
+            if rest:
+                sections[current].append(rest)
+        elif current is None:
+            preamble.append(line)
+        else:
+            sections[current].append(line)
+    if not structured:
+        parsed: dict[str, Any] = {
+            "conclusion": raw, "evidence": "", "changed_files": [],
+            "risks": "", "unfinished": "", "structured": False,
+        }
+    else:
+        conclusion_parts = ["\n".join(preamble).strip(), "\n".join(sections["conclusion"]).strip()]
+        parsed = {
+            "conclusion": "\n\n".join(part for part in conclusion_parts if part),
+            "evidence": "\n".join(sections["evidence"]).strip(),
+            "changed_files": _parse_changed_files("\n".join(sections["changed_files"])),
+            "risks": "\n".join(sections["risks"]).strip(),
+            "unfinished": "\n".join(sections["unfinished"]).strip(),
+            "structured": True,
+        }
+    merged: list[str] = []
+    for name in [*(changed_files or []), *parsed["changed_files"]]:
+        cleaned = str(name).strip()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    parsed["changed_files"] = merged
+    return parsed
+
+
+def format_subagent_result(result: dict[str, Any]) -> str:
+    """把结构化结果渲染为规范五段文本（与解析格式互逆）。"""
+    lines: list[str] = []
+    for field in RESULT_SECTIONS:
+        lines.append(f"【{_SECTION_LABELS[field]}】")
+        if field == "changed_files":
+            files = [str(name) for name in result.get(field) or []]
+            lines.extend([f"- {name}" for name in files] or ["无"])
+        else:
+            lines.append(str(result.get(field) or "").strip() or "无")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def _fit_result(result: dict[str, Any], limit: int) -> dict[str, Any]:
+    """把渲染结果压进字符上限：先截证据/结论，保住改动文件/风险/未完成段。"""
+    fitted = dict(result)
+    note = "\n…（子代理结果过长，此段已截断）"
+    for field in ("evidence", "conclusion", "risks", "unfinished"):
+        excess = len(format_subagent_result(fitted)) - limit
+        if excess <= 0:
+            break
+        value = str(fitted.get(field) or "")
+        keep = max(0, len(value) - excess - len(note))
+        if keep < len(value):
+            fitted[field] = value[:keep].rstrip() + note
+    return fitted
+
+
 def _parse_role(text: str) -> dict[str, Any]:
     body = text.lstrip("\ufeff")
     meta: dict[str, Any] = {}
@@ -115,7 +271,7 @@ class SpawnIn(BaseModel):
     task: str = Field(description="交给子代理的完整任务说明：目标、范围、需要返回什么（子代理看不到主会话历史）")
     role: str = Field(default="explorer", description="角色：explorer / reviewer / tester / researcher / general 或自定义角色")
     context: str = Field(default="", description="子代理需要知道的背景（相关文件、已知结论、约束）")
-    tools: list[str] = Field(default_factory=list, description="覆盖角色默认的工具列表（只能是现有工具）")
+    tools: list[str] = Field(default_factory=list, description="在角色工具集内进一步缩小工具列表（不能超出角色定义）")
     max_steps: int = Field(default=0, ge=0, le=60, description="步数上限；0 用默认值")
 
 
@@ -150,10 +306,21 @@ def setup(api: ExtensionAPI) -> None:
         if spec is None:
             return ToolResult.error(f"未知角色: {args.role}。可用角色：{'、'.join(catalog)}")
         available = _available(session)
-        wanted = args.tools or list(spec["tools"])
-        if "*" in wanted:
-            wanted = [name for name in available if name not in {"spawn_agent", "list_agents"}]
-        tools = [name for name in wanted if name in available and name != "spawn_agent"]
+        # 工具集只能取交集：角色定义 ∩ 当前可用 ∩ 本次请求（请求只能缩小，
+        # 不能把只读角色扩成可写；"*" 只在角色本身为全量时有效）
+        role_tools = list(spec["tools"])
+        if "*" in role_tools:
+            allowed = [name for name in available if name not in {"spawn_agent", "list_agents"}]
+        else:
+            allowed = [name for name in role_tools if name in available]
+        if args.tools:
+            requested = set(args.tools)
+            tools = [name for name in allowed if name in requested]
+        else:
+            tools = allowed
+        tools = list(dict.fromkeys(
+            name for name in tools if name not in {"spawn_agent", "list_agents"}
+        ))
         if not tools:
             return ToolResult.error("子代理没有可用工具：检查 tools 参数或角色定义")
         key = str(getattr(session, "id", ""))
@@ -164,7 +331,7 @@ def setup(api: ExtensionAPI) -> None:
         prompt = (
             f"{spec['prompt']}\n\n## 任务\n{args.task.strip()}"
             + (f"\n\n## 背景\n{args.context.strip()}" if args.context.strip() else "")
-            + "\n\n完成后直接给出结果（不要寒暄）；你的回复会原样交给主代理。"
+            + f"\n\n完成后直接给出结果（不要寒暄）。{RESULT_FORMAT_INSTRUCTION}"
         )
         try:
             outcome = await runner(
@@ -174,22 +341,30 @@ def setup(api: ExtensionAPI) -> None:
             with _LOCK:
                 _ACTIVE[key] = max(0, _ACTIVE.get(key, 1) - 1)
         text = str(outcome.get("text") or "").strip()
-        if len(text) > result_chars:
-            text = text[:result_chars] + f"\n…（子代理结果过长，已截断到 {result_chars} 字符）"
         reason = outcome.get("stopped_reason")
         head = (
             f"[子代理 {args.role} · {outcome.get('steps', 0)} 步 · 工具调用 {outcome.get('tool_calls', 0)} 次"
             + ("" if reason == "completed" else f" · 结束原因 {reason}") + "]"
         )
-        changed = outcome.get("changed_files") or []
-        if changed:
-            head += "\n子代理修改了文件：" + "、".join(changed[:10])
-        if outcome.get("error"):
-            head += f"\n错误：{outcome['error']}"
+        # 统一五段结构：纯文本整段作结论；实际改动文件以运行器上报为准并入。
+        parsed = parse_subagent_result(text, changed_files=outcome.get("changed_files") or [])
+        if outcome.get("error") and not parsed["unfinished"]:
+            parsed["unfinished"] = f"子代理错误：{outcome['error']}"
+        if not text and not parsed["conclusion"]:
+            parsed["conclusion"] = "（子代理没有返回内容）"
+        parsed = _fit_result(parsed, result_chars)
+        body = format_subagent_result(parsed)
+        if len(body) > result_chars:  # 改动文件清单本身超限时的兜底
+            body = body[:result_chars] + f"\n…（子代理结果过长，已截断到 {result_chars} 字符）"
         return ToolResult(
-            content=f"{head}\n{text or '（子代理没有返回内容）'}",
+            content=f"{head}\n{body}",
             is_error=reason not in ("completed", "max_steps") and not text,
-            details={k: outcome.get(k) for k in ("session_id", "steps", "tool_calls", "stopped_reason", "usage")},
+            details={
+                **{k: outcome.get(k) for k in
+                   ("session_id", "steps", "tool_calls", "stopped_reason", "usage")},
+                "changed_files": parsed["changed_files"],
+                "result": parsed,
+            },
         )
 
     async def list_agents(ctx, args: EmptyIn) -> ToolResult:
@@ -210,13 +385,24 @@ def setup(api: ExtensionAPI) -> None:
             ),
             params=SpawnIn,
             handler=spawn_agent,
+            # 子代理实际能用的工具各自走权限策略；spawn 本身只是会话级调度
+            capabilities=frozenset({"ui"}),
             timeout_s=1800.0,
             concurrency_safe=True,
         )
     )
     api.register_tool(
-        Tool(name="list_agents", description="列出可用的子代理角色", params=EmptyIn, handler=list_agents)
+        Tool(name="list_agents", description="列出可用的子代理角色", params=EmptyIn, handler=list_agents,
+             capabilities=frozenset({"ui"}), safe_readonly=True)
     )
 
 
-__all__ = ["BUILTIN_ROLES", "roles", "setup"]
+__all__ = [
+    "BUILTIN_ROLES",
+    "RESULT_FORMAT_INSTRUCTION",
+    "RESULT_SECTIONS",
+    "format_subagent_result",
+    "parse_subagent_result",
+    "roles",
+    "setup",
+]

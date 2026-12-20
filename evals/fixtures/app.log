@@ -1,0 +1,4 @@
+2026-01-01T08:00:00 INFO app started
+2026-01-01T08:01:12 INFO request ok path=/health
+2026-01-01T08:02:03 ERROR disk full on /var/data, write failed
+2026-01-01T08:03:44 WARN retrying background job

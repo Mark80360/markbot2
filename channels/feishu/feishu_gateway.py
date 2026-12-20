@@ -3,7 +3,7 @@
 从 channel.py 拆出（ADR 0005）；入口仍是 channel.py。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import hmac
 import json
@@ -18,6 +18,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# channels/_shared.py 在父目录：独立进程启动时 sys.path 未必含它，先补齐再导入
+import sys as _sys
+from pathlib import Path as _Path
+
+_CHANNELS_DIR = str(_Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in _sys.path:
+    _sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import (
+    MAX_MARKBOT_BYTES,
+    call_send_answer,
+    enqueue_inbox,
+    fallback_inbox_key,
+    filter_outbound_media,
+    is_allowed,
+    media_roots_for,
+    prune_media_dir,
+    read_limited,
+    retry_received,
+)
 from feishu_client import (
     _ALL_WORDS,
     _NO_WORDS,
@@ -39,6 +59,7 @@ from feishu_common import (
     _auth_token,
     _preview,
     log,
+    markbot_home,
 )
 from feishu_parse import (
     _extract_post_attachments,
@@ -134,7 +155,7 @@ def _parse_core_command(text: str) -> tuple[str, str] | None:
 def _verify_token(settings: Settings, data: dict[str, Any]) -> bool:
     expected = settings.verification_token
     if not expected:
-        return True
+        return False
     header = data.get("header") or {}
     token = str(header.get("token") or data.get("token") or "")
     # 定时比较：token 是唯一的事件来源凭据，逐字节比较会泄露前缀
@@ -396,6 +417,12 @@ class _TaskPump:
                         f"任务完成 {self.task_id} 耗时={time.monotonic() - self._submitted:.1f}s "
                         f"state={event.get('state')}"
                     )
+                    # ack 告知服务端结果已领取，避免 30s 后补投重复推送；
+                    # 回复随后落发件箱，渠道崩溃时 inbox 重放 + 幂等键可恢复。
+                    try:
+                        self._call("POST", f"/tasks/{self.task_id}/ack", {})
+                    except Exception:  # noqa: BLE001 - ack 失败只会导致补投，不丢结果
+                        pass
                     return _task_result(event, self.session_id)
             self._after = int(data.get("next") or self._after)
 
@@ -433,7 +460,8 @@ class Gateway:
         # chat_id -> (token, 过期时间, 发起人的 open_id)
         self._pending: dict[str, tuple[str, float, str]] = {}
         # 本轮问答内已选择“不再重复确认”的 chat_id，回合结束即清除
-        self._auto_approve: set[str] = set()
+        # (chat_id, 发起人 open_id)：自动放行绑定发起人，群里其他人不共享
+        self._auto_approve: set[tuple[str, str]] = set()
         # chat_id -> 当前回合的回复目标（消息 id, 是否在话题内）。
         # 确认提示不是由回合线程直接发送的，需要靠它回到用户发起对话的那个话题。
         self._turn_targets: dict[str, tuple[str | None, bool]] = {}
@@ -449,6 +477,12 @@ class Gateway:
         # 当前工作线程正在处理的收件箱条目（提交任务后记下 task_id，重启时不重复提交）
         self._local = threading.local()
         self._outbox_wake = threading.Event()
+        self._queued_inbox: set[str] = set()
+        self._queued_lock = threading.Lock()
+        self._allow_warned = False
+        if not settings.allow_from:
+            log("警告：[channels.feishu].allow_from 未配置，普通消息暂不限制发送者，"
+                "但授权确认将被拒绝；请尽快填入 open_id 白名单")
 
     @property
     def confirm_hook(self) -> str:
@@ -467,15 +501,22 @@ class Gateway:
         return f"http://{host}:{self._settings.port}/notify"
 
     def request_confirmation(self, payload: dict[str, Any]) -> bool:
-        """服务端要求用户在聊天里确认时调用：发消息并登记 token。"""
+        """服务端要求用户在聊天里确认时调用：发消息并登记 token。
+
+        确认是授权动作：allow_from 为空、或发起人不在白名单内时一律拒绝，
+        也不走“本轮不再确认”的自动放行。
+        """
         chat_id = str(payload.get("chat_id") or "")
         token = str(payload.get("token") or "")
         if not chat_id or not token:
             return False
-        now = time.monotonic()
         user_id = str(payload.get("user_id") or "")
+        if not is_allowed(self._settings.allow_from, user_id):
+            log(f"拒绝确认请求：发起人不在 allow_from chat={chat_id} user={user_id or '-'}")
+            return False
+        now = time.monotonic()
         with self._pending_lock:
-            auto = chat_id in self._auto_approve
+            auto = (chat_id, user_id) in self._auto_approve
             if not auto:
                 for key, (_, expire_at, _user) in list(self._pending.items()):
                     if expire_at < now:
@@ -495,11 +536,17 @@ class Gateway:
             f"（{int(CONFIRM_TTL_S // 60)} 分钟内有效）",
             reply_to=reply_to,
             reply_in_thread=reply_in_thread,
+            durable=False,
         )
         return True
 
     def intercept_confirmation(self, data: dict[str, Any]) -> bool:
-        """识别“1/2”这类确认回复并在收事件线程里直接处理，避免阻塞工作线程。"""
+        """识别“1/2”这类确认回复并在收事件线程里直接处理，避免阻塞工作线程。
+
+        必须同时满足：sender 在 allow_from 内（为空即拒绝）、sender 与发起人
+        一致、同一 message_id 只处理一次。不满足时吞掉该确认词（不进普通
+        消息流程），且不清除 pending，发起人仍可正常回复。
+        """
         header = data.get("header") or {}
         if str(header.get("event_type") or "") != "im.message.receive_v1":
             return False
@@ -514,11 +561,6 @@ class Gateway:
             entry = self._pending.get(chat_id)
         if not entry:
             return False
-        token, expire_at, user_id = entry
-        # 群里只认发起人的回复，避免其他人替人拍板
-        sender = ((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or ""
-        if user_id and sender and sender != user_id:
-            return False
         try:
             payload = json.loads(message.get("content") or "{}")
         except ValueError:
@@ -529,6 +571,21 @@ class Gateway:
         approved = approve_all or text in _YES_WORDS
         if not approved and text not in _NO_WORDS:
             return False
+        token, expire_at, user_id = entry
+        sender_ids = (event.get("sender") or {}).get("sender_id") or {}
+        sender = str(sender_ids.get("open_id") or "")
+        message_id = str(message.get("message_id") or "")
+        if message_id and not self._store.first_seen(f"msg:{message_id}"):
+            log(f"忽略重复确认消息 {message_id}")
+            return True
+        if not user_id or sender != user_id or not is_allowed(
+            self._settings.allow_from, sender, str(sender_ids.get("user_id") or "")
+        ):
+            log(
+                f"拒绝确认回复：sender 与发起人不一致或不在 allow_from "
+                f"chat={chat_id} sender={sender or '-'}"
+            )
+            return True
         with self._pending_lock:
             self._pending.pop(chat_id, None)
         reply_to, reply_in_thread = self._turn_target(chat_id)
@@ -538,11 +595,12 @@ class Gateway:
                 "确认已过期，请重新发起请求。",
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
+                durable=False,
             )
             return True
         if approve_all:
             with self._pending_lock:
-                self._auto_approve.add(chat_id)
+                self._auto_approve.add((chat_id, user_id))
         self._send_confirm(token, approved)
         if approve_all:
             self._reply(
@@ -550,6 +608,7 @@ class Gateway:
                 "已允许，本轮后续操作不再询问。",
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
+                durable=False,
             )
         else:
             self._reply(
@@ -557,6 +616,7 @@ class Gateway:
                 "已允许，继续执行…" if approved else "已拒绝执行。",
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
+                durable=False,
             )
         return True
 
@@ -619,7 +679,7 @@ class Gateway:
 
     def _clear_auto_approve(self, chat_id: str) -> None:
         with self._pending_lock:
-            self._auto_approve.discard(chat_id)
+            self._auto_approve = {item for item in self._auto_approve if item[0] != chat_id}
 
     def _send_confirm(self, token: str, approved: bool) -> None:
         url = self._settings.markbot_url.rstrip("/") + "/confirm"
@@ -632,7 +692,7 @@ class Gateway:
         )
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
-                response.read()
+                read_limited(response, MAX_MARKBOT_BYTES)
             log(f"确认结果已提交 token={token[:8]} approved={approved}")
         except Exception as exc:  # noqa: BLE001 - 失败只记录，不能影响收消息
             log(f"提交确认结果失败 token={token[:8]}: {type(exc).__name__}: {exc}")
@@ -642,29 +702,25 @@ class Gateway:
         event_id = str(header.get("event_id") or "")
         event_type = str(header.get("event_type") or "")
         log(f"接收到事件 event_type={event_type or '-'} event_id={event_id or '-'}")
-        key = _inbox_key(data)
-        if key:
-            # 先落库再入队：进程在处理前/处理中崩溃，重启后能从收件箱恢复（ADR 0011）
-            if not self._store.inbox_add(key, json.dumps(data, ensure_ascii=False)):
-                log(f"忽略重复事件 {key}")
-                return False
-            data = {**data, "_inbox": key}
-        shard = self._shard_of(data)
-        target = self.queues[shard]
-        try:
-            target.put_nowait(data)
-        except queue.Full:
-            log(
-                f"队列已满（分片 {shard} 当前 {target.qsize()}），"
-                f"丢弃事件 event_id={event_id or '-'}"
-            )
-            if key:
-                self._store.inbox_mark(key, "failed", "queue full")
-            return False
-        log(
-            f"事件已入队 event_id={event_id or '-'} 分片={shard} "
-            f"队列长度={target.qsize()}/{self.queue_size()}"
+        key = _inbox_key(data) or fallback_inbox_key(data)
+        status = enqueue_inbox(
+            store=self._store,
+            queues=self.queues,
+            shard=self._shard_of(data),
+            key=key,
+            item=data,
+            queued=self._queued_inbox,
+            queued_lock=self._queued_lock,
         )
+        if status == "deferred":
+            # 队列满：保持 received，由 outbox_worker 周期重试入队，不丢事件；
+            # 对飞书仍返回已接收，避免其重试风暴（本地已落库）
+            log(f"队列已满，事件保持 received 等待重试 {key}")
+            return True
+        if status == "duplicate":
+            log(f"忽略重复事件 {key}")
+            return False
+        log(f"事件已入队 event_id={event_id or '-'} key={key}")
         return True
 
     def _shard_of(self, data: dict[str, Any]) -> int:
@@ -685,6 +741,8 @@ class Gateway:
         while True:
             data = source.get()
             key = str(data.get("_inbox") or "")
+            with self._queued_lock:
+                self._queued_inbox.discard(key)
             self._local.inbox_key = key
             self._local.handed_off = False
             if key:
@@ -692,8 +750,6 @@ class Gateway:
             try:
                 self.process(data)
                 if key:
-                    # 交接给 tail 的任务还没结束：标 handed_off，重启时不重复提交，
-                    # 结果由 tail 或服务端兜底推送送达
                     handed = bool(getattr(self._local, "handed_off", False))
                     self._store.inbox_mark(key, "handed_off" if handed else "done")
             except Exception as exc:  # noqa: BLE001 - 单个事件失败不退出
@@ -712,12 +768,7 @@ class Gateway:
 
     # ------------------------------------------------------------ 收件箱恢复
     def recover_inbox(self, *, max_attempts: int = 2) -> dict[str, int]:
-        """启动时处理上次没处理完的事件（ADR 0011）。
-
-        - 已提交为服务端任务的：不重复提交（服务端会在无人领取时主动推送结果），标记 handed_off；
-        - 处理过 ``max_attempts`` 次仍没完成的（可能每次都把渠道搞崩）：放弃并告知用户重发；
-        - 其余重新入队。
-        """
+        """启动时处理上次没处理完的事件（ADR 0011）；队列满保持 received 重试。"""
         counts = {"replayed": 0, "handed_off": 0, "abandoned": 0}
         for row in self._store.inbox_pending():
             key = row["key"]
@@ -744,14 +795,21 @@ class Gateway:
             try:
                 self.queues[self._shard_of(data)].put_nowait(data)
             except queue.Full:
-                self._store.inbox_mark(key, "failed", "queue full")
+                if row.get("state") != "received":
+                    self._store.inbox_mark(key, "received", "queue full, retrying")
+                counts["deferred"] = counts.get("deferred", 0) + 1
                 continue
+            with self._queued_lock:
+                self._queued_inbox.add(key)
             counts["replayed"] += 1
         if any(counts.values()):
             log(f"收件箱恢复完成 {counts}")
         return counts
 
     # ------------------------------------------------------------ 发件箱
+    def _media_roots(self):
+        return media_roots_for(self._settings, markbot_home())
+
     def _send(
         self,
         chat_id: str,
@@ -759,40 +817,46 @@ class Gateway:
         *,
         reply_to: str | None = None,
         reply_in_thread: bool = False,
+        progress: int = 0,
+        on_progress=None,
     ) -> tuple[bool, str]:
-        # 后台任务结果、定时任务结果里的 ![..](本地路径) 同样作为图片/文件发出
-        media = _extract_local_media(text)
+        media = _extract_local_media(text, self._media_roots())
         try:
-            if media:
-                return bool(
-                    self._client.send_answer(
-                        chat_id,
-                        text,
-                        media=media,
-                        reply_to=reply_to,
-                        reply_in_thread=reply_in_thread,
-                    )
-                ), ""
-            return bool(
-                self._client.send_answer(
-                    chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
-                )
-            ), ""
+            ok = call_send_answer(
+                self._client.send_answer,
+                chat_id,
+                text,
+                media=media or None,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                progress=progress,
+                on_progress=on_progress,
+            )
+            return bool(ok), ""
         except Exception as exc:  # noqa: BLE001 - 由发件箱重试
             return False, f"{type(exc).__name__}: {exc}"
 
     def outbox_worker(self, interval_s: float = 5.0) -> None:
-        """后台重试发送失败的主动通知（指数退避，最多 8 次）。"""
+        """后台重试：队列满滞留的 received 入队 + 发件箱退避重试（最多 8 次）。"""
         while True:
             self._outbox_wake.wait(interval_s)
             self._outbox_wake.clear()
             try:
+                retry_received(
+                    store=self._store,
+                    queues=self.queues,
+                    shard_of=self._shard_of,
+                    queued=self._queued_inbox,
+                    queued_lock=self._queued_lock,
+                )
                 for item in self._store.outbox_due():
                     ok, error = self._send(
                         item["chat_id"],
                         item["text"],
                         reply_to=item.get("reply_to"),
                         reply_in_thread=bool(item.get("reply_in_thread")),
+                        progress=int(item.get("progress") or 0),
+                        on_progress=lambda n, item_id=item["id"]: self._store.outbox_progress(item_id, n),
                     )
                     state = self._store.outbox_result(item["id"], ok, error=error)
                     log(
@@ -835,11 +899,14 @@ class Gateway:
         )
 
         if not self._is_allowed(sender_id, str(sender_ids.get("user_id") or "")):
-            if chat_type == "p2p":
+            if chat_type == "p2p" and self._store.first_seen(
+                f"allow-guidance:{sender_id}"
+            ):
                 self._reply(
                     chat_id,
                     f"未授权：你的 open_id 是 {sender_id}，"
                     "请把该 id 加入 [channels.feishu].allow_from 后重启渠道。",
+                    durable=False,
                 )
             log(f"发送者不在 allow_from，忽略 chat={chat_id} sender={sender_id}")
             return
@@ -971,10 +1038,11 @@ class Gateway:
             f"MarkBot 返回 chat={ctx.chat_id} 耗时={elapsed:.2f}s "
             f"长度={len(answer)} 错误={error or '无'} 内容={_preview(answer)}"
         )
-        media = [
-            str(item) for item in (result.get("media") or []) if str(item).strip()
-        ]
-        for path in _extract_local_media(answer):
+        media = filter_outbound_media(
+            [str(item) for item in (result.get("media") or []) if str(item).strip()],
+            self._media_roots(),
+        )
+        for path in _extract_local_media(answer, self._media_roots()):
             if path not in media:
                 media.append(path)
         # 卡片定稿前先去掉本地图片/文件 Markdown：它们已作为媒体单独发送，
@@ -996,10 +1064,19 @@ class Gateway:
         )
 
     def _is_allowed(self, open_id: str, user_id: str) -> bool:
+        """普通消息/控制命令的发送者校验。
+
+        allow_from 为空时暂不限制（兼容旧配置）但明确警告；授权确认不走
+        这里，见 request_confirmation / intercept_confirmation 的严格校验。
+        """
         allowed = self._settings.allow_from
         if not allowed:
+            if not self._allow_warned:
+                self._allow_warned = True
+                log("警告：allow_from 为空，普通消息不限制发送者；"
+                    "请在 [channels.feishu].allow_from 填入 open_id 白名单")
             return True
-        return open_id in allowed or (bool(user_id) and user_id in allowed)
+        return is_allowed(allowed, open_id, user_id)
 
     @staticmethod
     def _parse_content(raw: Any) -> dict[str, Any]:
@@ -1099,6 +1176,7 @@ class Gateway:
         target = self._settings.media_dir / safe_name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        prune_media_dir(self._settings.media_dir)
         log(f"已下载 {msg_type} -> {target} ({len(data)} 字节)")
         note = f"[{msg_type}: {target}]"
         if msg_type == "audio":
@@ -1139,9 +1217,9 @@ class Gateway:
                 method="POST",
             )
             with urllib.request.urlopen(request, timeout=120) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_limited(response, MAX_MARKBOT_BYTES).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
+            detail = exc.read(65536).decode("utf-8", "replace")
             log(f"语音转写失败 HTTP {exc.code}: {_preview(detail, 200)}")
             return ""
         except (OSError, ValueError) as exc:
@@ -1355,6 +1433,11 @@ class Gateway:
                 payload["notify_hook"]["reply_in_thread"] = reply_in_thread
         # 告诉服务端回复发往飞书：模型据此知道可以在回复里嵌入本地图片/文件
         payload["channel"] = "feishu"
+        # 幂等键 = 收件箱 key：渠道重试/重投时服务端可据此去重
+        # （服务端幂等实现不在渠道侧；payload 与 Idempotency-Key 头都带上）
+        inbox_key = getattr(getattr(self, "_local", None), "inbox_key", "")
+        if inbox_key:
+            payload["idempotency_key"] = inbox_key
         if getattr(self._settings, "async_tasks", True) and self._tasks_supported:
             try:
                 if on_progress is not None:
@@ -1379,7 +1462,12 @@ class Gateway:
         request = urllib.request.Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", AUTH_HEADER: self.auth_token},
+            headers={
+                "Content-Type": "application/json",
+                AUTH_HEADER: self.auth_token,
+                **({"Idempotency-Key": str(payload["idempotency_key"])}
+                   if payload.get("idempotency_key") else {}),
+            },
             method="POST",
         )
         started = time.monotonic()
@@ -1389,15 +1477,15 @@ class Gateway:
             ) as response:
                 if on_delta is not None:
                     return self._consume_stream(response, on_delta, started)
-                body = response.read().decode("utf-8")
+                body = read_limited(response, MAX_MARKBOT_BYTES).decode("utf-8")
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", "replace")
+            raw = exc.read(65536).decode("utf-8", "replace")
             log(
                 f"请求 MarkBot 失败 HTTP {exc.code} 耗时={time.monotonic() - started:.1f}s "
                 f"body={_preview(raw, 300)}"
             )
             raise RuntimeError(f"MarkBot HTTP {exc.code}: {_preview(raw, 200)}") from exc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(
                 f"请求 MarkBot 失败 耗时={time.monotonic() - started:.1f}s "
                 f"超时={self._settings.markbot_timeout_s}s "
@@ -1451,15 +1539,17 @@ class Gateway:
         url = self._settings.markbot_url.rstrip("/") + path
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         headers = {AUTH_HEADER: self.auth_token}
+        if payload and payload.get("idempotency_key"):
+            headers["Idempotency-Key"] = str(payload["idempotency_key"])
         if data is not None:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                body = response.read().decode("utf-8", "replace")
+                body = read_limited(response, MAX_MARKBOT_BYTES).decode("utf-8", "replace")
                 status = response.status
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
+            body = exc.read(65536).decode("utf-8", "replace")
             status = exc.code
         except Exception as exc:  # noqa: BLE001 - 由调用方决定是否重试
             log(f"调用 MarkBot 失败 {method} {path}: {type(exc).__name__}: {exc}")
@@ -1646,7 +1736,11 @@ class Gateway:
     ) -> dict[str, Any]:
         """逐行读取 NDJSON：delta 交给 on_delta，done/error 结束本轮。"""
         result: dict[str, Any] | None = None
+        total = 0
         for raw in response:
+            total += len(raw)
+            if total > MAX_MARKBOT_BYTES:
+                raise RuntimeError("MarkBot 流式响应超过上限")
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
@@ -1685,17 +1779,68 @@ class Gateway:
         reply_to: str | None = None,
         reply_in_thread: bool = False,
         media: list[str] | None = None,
-    ) -> None:
-        try:
-            self._client.send_answer(
-                chat_id,
-                text,
-                media=media,
-                reply_to=reply_to,
-                reply_in_thread=reply_in_thread,
+        durable: bool = True,
+    ) -> bool:
+        """普通回复也走发件箱：先落库再发送，失败退避重试且按分片进度续发。
+
+        ``durable=False`` 用于确认提示/未授权引导等一次性消息，直接发送。
+        媒体路径以 Markdown 引用并入落库文本，重试时重新提取发送。
+        """
+        stored = (text or "").strip()
+        for raw in filter_outbound_media(media or [], self._media_roots()):
+            if raw not in stored:
+                stored = f"{stored}\n![媒体]({raw})".strip()
+        if not stored:
+            return False
+        if not durable:
+            ok, error = self._send(
+                chat_id, stored, reply_to=reply_to, reply_in_thread=reply_in_thread
             )
-        except Exception as exc:  # noqa: BLE001
-            log(f"发送飞书消息失败 chat={chat_id}: {exc}")
+            if not ok:
+                log(f"发送飞书消息失败 chat={chat_id}: {error}")
+            return ok
+        result = self._enqueue_and_send(
+            chat_id, stored, reply_to=reply_to, reply_in_thread=reply_in_thread
+        )
+        return bool(result["stored"] or result["delivered"])
+
+    def _enqueue_and_send(
+        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False
+    ) -> dict:
+        """落库与送达分开报告：stored=已进发件箱，delivered=本次已送达。"""
+        try:
+            item_id = self._store.outbox_add(
+                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+            )
+        except Exception as exc:  # noqa: BLE001 - 落库失败时至少尝试直接发送
+            log(f"发件箱写入失败，直接发送 chat={chat_id}: {exc}")
+            ok, _error = self._send(
+                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+            )
+            return {"stored": False, "delivered": ok,
+                    "state": "sent" if ok else "failed", "id": None}
+        ok, error = self._send(
+            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+            on_progress=lambda n: self._store.outbox_progress(item_id, n),
+        )
+        state = self._store.outbox_result(item_id, ok, error=error)
+        if not ok:
+            log(f"发送失败，已进入发件箱重试 id={item_id} state={state}: {error or '-'}")
+            self._outbox_wake.set()
+        return {"stored": True, "delivered": ok, "state": state, "id": item_id}
+
+    def notify_result(
+        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False
+    ) -> dict:
+        """主动通知，区分落库（stored）与送达（delivered）。"""
+        chat_id = str(chat_id or "").strip()
+        text = str(text or "").strip()
+        if not chat_id or not text:
+            return {"stored": False, "delivered": False, "state": "rejected", "id": None}
+        log(f"主动通知 chat={chat_id} 长度={len(text)} 话题={reply_to or '-'}")
+        return self._enqueue_and_send(
+            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+        )
 
     def notify(
         self,
@@ -1705,31 +1850,8 @@ class Gateway:
         reply_to: str | None = None,
         reply_in_thread: bool = False,
     ) -> bool:
-        """后台流程主动发消息（定时任务结果、后台任务结果、告警）。
-
-        先写发件箱再发送：发送失败由 :meth:`outbox_worker` 退避重试，渠道重启也不丢（ADR 0011）。
-        ``reply_to`` / ``reply_in_thread`` 让结果回到发起任务的话题，而不是群里。
-        返回 True 表示已接收（已落库），不代表已送达。
-        """
-        chat_id = str(chat_id or "").strip()
-        text = str(text or "").strip()
-        if not chat_id or not text:
-            return False
-        log(f"主动通知 chat={chat_id} 长度={len(text)} 话题={reply_to or '-'}")
-        try:
-            item_id = self._store.outbox_add(
-                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
-            )
-        except Exception as exc:  # noqa: BLE001 - 落库失败时至少尝试直接发送
-            log(f"发件箱写入失败，直接发送 chat={chat_id}: {exc}")
-            return self._send(
-                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
-            )[0]
-        ok, error = self._send(
+        """兼容旧接口：返回 True 表示已落库（将重试送达），不代表已送达。"""
+        result = self.notify_result(
             chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
         )
-        state = self._store.outbox_result(item_id, ok, error=error)
-        if not ok:
-            log(f"主动通知发送失败，已进入发件箱重试 id={item_id} state={state}: {error or '-'}")
-            self._outbox_wake.set()
-        return True
+        return bool(result["stored"] or result["delivered"])

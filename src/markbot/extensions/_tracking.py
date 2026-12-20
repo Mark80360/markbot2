@@ -11,7 +11,10 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,29 @@ NON_CODE_SUFFIXES = frozenset(
     {".md", ".markdown", ".txt", ".rst", ".log", ".csv", ".json", ".yaml", ".yml", ".toml",
      ".ini", ".cfg", ".html", ".css", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".pdf"}
 )
+
+
+# 同文件写锁：并行工具调用/多会话同时改同一文件时串行化「读-改-写」，
+# 避免后写覆盖先写。锁表只增不减（路径数有界于工作区文件数）。
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def file_locks(paths: Any) -> Iterator[None]:
+    """按排序后的路径依次加锁（防死锁），退出时逆序释放。"""
+    keys = sorted({str(Path(path)) for path in paths})
+    locks: list[threading.Lock] = []
+    with _FILE_LOCKS_GUARD:
+        for key in keys:
+            locks.append(_FILE_LOCKS.setdefault(key, threading.Lock()))
+    for lock in locks:
+        lock.acquire()
+    try:
+        yield
+    finally:
+        for lock in reversed(locks):
+            lock.release()
 
 
 def _digest(data: bytes) -> str:
@@ -62,14 +88,16 @@ def stale_reason(session: Any, path: Path) -> str | None:
     current = file_state(path)
     if current is None:
         return f"{path} 在读取之后被删除了"
-    if current["mtime_ns"] == known["mtime_ns"] and current["size"] == known["size"]:
-        return None
     if "sha1" in known:
+        # 有哈希时以内容为准复检：mtime/size 相同也可能被同尺寸改写
+        # 并恢复时间戳，不能只看元数据就放行
         try:
             if _digest(path.read_bytes()) == known["sha1"]:
-                return None  # 只是 touch 过，内容没变
+                return None
         except OSError:
             pass
+    elif current["mtime_ns"] == known["mtime_ns"] and current["size"] == known["size"]:
+        return None
     return (
         f"{path} 在你上次读取之后被修改过（可能是用户在编辑器里改的）。"
         "请先重新读取文件，确认最新内容后再修改，避免覆盖别人的改动"
@@ -143,6 +171,7 @@ def changes_summary(session: Any, limit: int = 20) -> str:
 
 __all__ = [
     "changes_summary",
+    "file_locks",
     "file_state",
     "mark_verified",
     "needs_verification",

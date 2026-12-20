@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +17,7 @@ from markbot.memory.store import (
     INDEX_REL,
     RESIDENT_LIMIT,
     RESIDENT_REL,
+    MemoryStore,
     render_index,
 )
 
@@ -45,7 +45,12 @@ class MemoryProvider:
         self._block = ""
 
     def render(self) -> str:
-        stamp = (self._stamp_of(self._resident_path), self._stamp_of(self._index_path))
+        # 缓存键必须含日期：待复核标注按天变化，文件没变、跨天也要重渲染
+        stamp = (
+            _today(),
+            self._stamp_of(self._resident_path),
+            self._stamp_of(self._index_path),
+        )
         if stamp == self._stamp:
             return self._block
 
@@ -97,12 +102,9 @@ def _render_resident(path: Path, *, show_stale: bool) -> str:
 
 
 def _render_index(path: Path, limit: int) -> str:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    entries = data.get("entries") if isinstance(data, dict) else None
-    if not isinstance(entries, dict) or not entries:
+    learned = path.parent.parent.parent
+    entries = MemoryStore(learned).read_index()
+    if not entries:
         return ""
     text = render_index(entries, today=_today())
     if len(text) > limit:

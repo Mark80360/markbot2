@@ -96,19 +96,28 @@ class OpenAICompatProvider:
         # 标准 OpenAI 兼容端点只有显式要求才会在流尾带 usage；没有它缓存命中与成本都看不见
         if self._stream_usage:
             body["stream_options"] = {"include_usage": True}
+        emitted = False
+
+        def tracking(chunk: str) -> None:
+            nonlocal emitted
+            if chunk:
+                emitted = True
+            on_delta(chunk)
+
         try:
             return await stream_sse(
                 url,
                 body,
                 headers,
                 new_accumulator=_OpenAIStream,
-                on_delta=on_delta,
+                on_delta=tracking,
                 timeout_s=self.timeout_s,
                 max_retries=self.max_retries,
                 backoff_s=self.retry_backoff_s,
             )
         except ProviderError as exc:
-            if self._stream_usage and "stream_options" in str(exc).lower():
+            # 降级重放只允许在尚未向用户输出任何文本时：已输出再重发会重复交付
+            if not emitted and self._stream_usage and "stream_options" in str(exc).lower():
                 self._stream_usage = False
                 body.pop("stream_options", None)
                 return await stream_sse(
@@ -236,15 +245,43 @@ def _messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):  # 部分兼容网关把正文拆成 parts
+        parts = [
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") in (None, "text")
+        ]
+        if parts:
+            return "".join(parts)
+    raise ProviderError(f"provider 响应畸形: message.content 类型 {type(content).__name__}")
+
+
 def _parse(data: dict[str, Any]) -> ModelReply:
+    if not isinstance(data, dict):
+        raise ProviderError("provider 响应畸形: 顶层不是 JSON 对象")
     choices = data.get("choices") or []
+    if not isinstance(choices, list):
+        raise ProviderError("provider 响应畸形: choices 不是数组")
     if not choices:
         raise ProviderError("模型返回为空")
     choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ProviderError("provider 响应畸形: choices[0] 不是对象")
     message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        raise ProviderError("provider 响应畸形: message 不是对象")
     calls: list[ToolCall] = []
     for raw in message.get("tool_calls") or []:
+        if not isinstance(raw, dict):
+            raise ProviderError("provider 响应畸形: tool_calls 元素不是对象")
         fn = raw.get("function") or {}
+        if not isinstance(fn, dict):
+            raise ProviderError("provider 响应畸形: tool_calls.function 不是对象")
         calls.append(
             make_tool_call(
                 str(raw.get("id") or ""), str(fn.get("name") or ""), fn.get("arguments")
@@ -252,7 +289,7 @@ def _parse(data: dict[str, Any]) -> ModelReply:
         )
     usage = data.get("usage") or {}
     return ModelReply(
-        text=message.get("content") or "",
+        text=_content_text(message.get("content")),
         tool_calls=calls,
         usage=usage_items(usage),
         finish_reason=normalize_finish_reason(choice.get("finish_reason")),
@@ -281,15 +318,21 @@ class _OpenAIStream:
         choices = event.get("choices") or []
         if not choices:
             return None
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            raise ProviderError("provider 流式响应畸形: choices 不是对象数组")
         if choices[0].get("finish_reason"):
             self.finished = True
             self.finish_reason = str(choices[0]["finish_reason"])
         delta = choices[0].get("delta") or {}
+        if not isinstance(delta, dict):
+            raise ProviderError("provider 流式响应畸形: delta 不是对象")
         for field in _REASONING_FIELDS:
             reasoning = delta.get(field)
             if isinstance(reasoning, str) and reasoning:
                 self.reasoning.setdefault(field, []).append(reasoning)
         for raw_call in delta.get("tool_calls") or []:
+            if not isinstance(raw_call, dict):
+                raise ProviderError("provider 流式响应畸形: tool_calls 元素不是对象")
             try:
                 index = int(raw_call.get("index") or 0)
             except (TypeError, ValueError):

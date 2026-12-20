@@ -1,8 +1,10 @@
 """HTTP 应用层：`markbot serve` 的服务实现（与 CLI 参数解析分离）。
 
 职责：
-- ``POST /chat``（含 NDJSON 流式）、``POST /confirm``、``GET /health``；
-- 异步任务 ``POST /tasks``、``GET /tasks/<id>[/events]``、``POST /tasks/<id>/cancel|detach``、
+- ``POST /chat``（含 NDJSON 流式）、``POST /confirm``、``GET /health``（未鉴权只回
+  ``status``，细节需令牌）；
+- 异步任务 ``POST /tasks``（支持 ``Idempotency-Key`` 去重）、``GET /tasks/<id>[/events]``、
+  ``POST /tasks/<id>/cancel|detach|ack``、
   会话控制 ``POST /sessions/<id>/cancel``、``GET /sessions/<id>/status``、
   统一命令 ``POST /commands``（ADR 0010、0017）；
 - 后台组件受 :class:`Supervisor` 守护，崩溃自动重启；SIGTERM 时优雅停机；
@@ -17,6 +19,7 @@ CLI（``markbot.cli.main.cmd_serve``）只负责解析参数、校验监听地�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from markbot._resources import bundled_path
 from markbot.api.ui import NullUI
 from markbot.cron.runner import build_failure_notifier, build_job_runner
 from markbot.cron.service import CronService, set_service
@@ -43,9 +47,9 @@ from markbot.kernel.config import markbot_home
 from markbot.kernel.session import new_session_id
 from markbot.kernel.turn import RunGate, session_scope
 from markbot.memory.consolidator import Consolidator
-from markbot.server.commands import SessionCommands
+from markbot.server.commands import SessionCommands, parse_command
 from markbot.server.supervisor import Supervisor, sd_notify
-from markbot.server.tasks import TaskManager
+from markbot.server.tasks import IdempotencyConflict, TaskLimitError, TaskManager
 
 _WATCH_SKIP_DIRS = {"__pycache__", ".git", "node_modules", ".venv", ".ruff_cache"}
 # 学习层里已按回合热刷新的部分：技能索引按目录指纹刷新，常驻记忆每轮重新渲染。
@@ -64,6 +68,7 @@ def _runtime_fingerprint(kernel: Kernel) -> tuple[tuple[str, int, int], ...]:
         kernel.home / "learned",
         kernel.home / "trust.json",
         kernel.project_root / "capabilities",
+        bundled_path("capabilities"),
         kernel.project_root / ".markbot",
     ]
     entries: list[tuple[str, int, int]] = []
@@ -124,6 +129,7 @@ def _watch_runtime(
 
 _CONFIRM_LOCK = threading.Lock()
 _PENDING_CONFIRMS: dict[str, dict[str, Any]] = {}
+MAX_PENDING_CONFIRMS = 128
 
 
 class _ChatConfirmUI(NullUI):
@@ -148,35 +154,39 @@ class _ChatConfirmUI(NullUI):
         self._timeout_s = timeout_s
         self._token = token
 
+    def _post_hook(self, token: str, title: str, message: str) -> None:
+        body = json.dumps(
+            {
+                "token": token,
+                "chat_id": self._chat_id,
+                "user_id": self._user_id,
+                "title": title,
+                "message": message,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers[local_auth.HEADER] = self._token
+        request = urllib.request.Request(self._hook, data=body, headers=headers, method="POST")
+        urllib.request.urlopen(request, timeout=10).read()
+
     async def confirm(self, title: str, message: str) -> bool:
         token = uuid.uuid4().hex
         slot = {"event": threading.Event(), "approved": False}
         with _CONFIRM_LOCK:
+            if len(_PENDING_CONFIRMS) >= MAX_PENDING_CONFIRMS:
+                logging.getLogger("markbot.serve").warning("待确认请求过多，按拒绝处理")
+                return False
             _PENDING_CONFIRMS[token] = slot
         try:
-            body = json.dumps(
-                {
-                    "token": token,
-                    "chat_id": self._chat_id,
-                    "user_id": self._user_id,
-                    "title": title,
-                    "message": message,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if self._token:
-                headers[local_auth.HEADER] = self._token
-            request = urllib.request.Request(
-                self._hook,
-                data=body,
-                headers=headers,
-                method="POST",
-            )
-            urllib.request.urlopen(request, timeout=10).read()
+            # 同步 HTTP 不能跑在事件循环里：渠道慢/挂时不能阻塞整个回合的其它协程
+            await asyncio.to_thread(self._post_hook, token, title, message)
             delivered = True
         except Exception as exc:  # noqa: BLE001 - 渠道不可达时按拒绝处理
-            logging.getLogger("markbot.serve").warning("确认请求发送失败: %s", exc)
+            logging.getLogger("markbot.serve").warning(
+                "确认请求发送失败: %s", type(exc).__name__
+            )
             delivered = False
         if not delivered:
             with _CONFIRM_LOCK:
@@ -191,8 +201,9 @@ class _ChatConfirmUI(NullUI):
 
 
 def _resolve_confirm(token: str, approved: bool) -> bool:
+    # 原子认领：先摘除再唤醒，重复/迟到的回调只有一个生效，不能覆盖先到的决定
     with _CONFIRM_LOCK:
-        slot = _PENDING_CONFIRMS.get(token)
+        slot = _PENDING_CONFIRMS.pop(token, None)
     if slot is None:
         return False
     slot["approved"] = bool(approved)
@@ -299,7 +310,26 @@ def _log_retention_loop(kernel: Kernel, interval_s: float = 6 * 3600) -> None:
 DRAIN_TIMEOUT_S = 60.0
 # 同一组件的崩溃告警最短间隔
 ALERT_INTERVAL_S = 600.0
-_SESSION_ID = re.compile(r"^[A-Za-z0-9_.~-]{1,160}$")
+# 首字符须为字母数字且不允许连续点：拒绝 ".."、"a..b"、".hidden" 这类路径形状
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_~-]*(\.[A-Za-z0-9_~-]+)*$")
+_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:~-]{0,127}$")
+MAX_BODY_BYTES = 2 * 1024 * 1024
+BODY_READ_TIMEOUT_S = 10.0
+MAX_HANDLER_THREADS = 64
+STREAM_PING_S = 15.0
+
+
+def _valid_session_id(value: str) -> bool:
+    return 0 < len(value) <= 160 and bool(_SESSION_ID.match(value))
+
+
+class _BodyError(Exception):
+    """请求体不合法（过大/超时/分块传输），携带要返回的 HTTP 状态码。"""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
 _PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CHANNEL = re.compile(r"^[a-z][a-z0-9_-]{0,19}$")
 # 渠道消息 id（飞书 om_…）：后台结果回到原话题时只接受这种形状
@@ -324,8 +354,11 @@ def parse_chat_request(data: Any) -> tuple[dict[str, Any] | None, str | None]:
         return None, "invalid json"
     prompt = str(data.get("prompt") or "")
     session_id = str(data.get("session_id") or "") or None
-    if session_id and not _SESSION_ID.match(session_id):
+    if session_id and not _valid_session_id(session_id):
         return None, "invalid session_id"
+    idempotency_key = str(data.get("idempotency_key") or "").strip()
+    if idempotency_key and not _IDEMPOTENCY_KEY.match(idempotency_key):
+        return None, "invalid idempotency_key"
     grants, dropped = _sanitize_grants(data.get("grants"))
     confirm_hook = data.get("confirm_hook") or {}
     notify_hook = data.get("notify_hook") or {}
@@ -363,6 +396,7 @@ def parse_chat_request(data: Any) -> tuple[dict[str, Any] | None, str | None]:
         "confirm_hook": confirm_hook,
         "notify_hook": notify_hook,
         "stream": bool(data.get("stream")),
+        "idempotency_key": idempotency_key,
     }, None
 
 
@@ -463,7 +497,7 @@ class _Alerts:
             if now - self._last.get(key, 0.0) < ALERT_INTERVAL_S:
                 return
             self._last[key] = now
-        self.logger.warning("告警 %s: %s", key, text[:300])
+        self.logger.warning("告警 %s chars=%d", key, len(text))
         if target:
             try:
                 self._deliver(target, text)
@@ -517,6 +551,9 @@ def _match(pattern: tuple[Any, ...], parts: list[str]) -> list[str] | None:
 class _Handler(BaseHTTPRequestHandler):
     """请求处理；依赖从 ``self.server.deps`` 取，不靠闭包捕获。"""
 
+    # 慢速连接（slowloris）不能无限占着处理线程；长轮询/流式靠 ping 写保活
+    timeout = 30.0
+
     @property
     def deps(self) -> _ServerDeps:
         return self.server.deps  # type: ignore[attr-defined]
@@ -539,9 +576,31 @@ class _Handler(BaseHTTPRequestHandler):
         return local_auth.verify(self.headers.get(local_auth.HEADER), self.deps.auth_token)
 
     def _read_json(self) -> Any:
-        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Transfer-Encoding"):
+            raise _BodyError(400, "chunked transfer encoding is not supported")
+        raw_length = self.headers.get("Content-Length")
         try:
-            return json.loads(self.rfile.read(length) or b"{}")
+            length = int(raw_length) if raw_length is not None else 0
+        except ValueError:
+            raise _BodyError(400, "invalid content-length") from None
+        if length < 0:
+            raise _BodyError(400, "invalid content-length")
+        if length > MAX_BODY_BYTES:
+            raise _BodyError(413, "request body too large")
+        if length == 0:
+            return {}
+        try:
+            self.connection.settimeout(BODY_READ_TIMEOUT_S)
+            try:
+                body = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(self.timeout)
+        except (TimeoutError, OSError):
+            raise _BodyError(408, "request body read timeout") from None
+        if len(body) < length:
+            raise _BodyError(400, "incomplete request body")
+        try:
+            return json.loads(body or b"{}")
         except ValueError:
             return None
 
@@ -566,7 +625,11 @@ class _Handler(BaseHTTPRequestHandler):
         # 没匹配到的路径也要先过鉴权：不让未鉴权方探测出哪些端点存在
         if (route is None or route.auth) and not self._authorized():
             if self.command == "POST":
-                _LOG.warning("拒绝未鉴权请求 path=%s peer=%s", self.path, self.client_address[0])
+                _LOG.warning(
+                    "拒绝未鉴权请求 path=%s peer=%s",
+                    urllib.parse.urlsplit(self.path).path,
+                    self.client_address[0],
+                )
             self._json(401, {"error": "unauthorized"})
             return
         if route is None:
@@ -574,8 +637,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             route.handler(self, ids, query)
+        except _BodyError as exc:
+            self.close_connection = True
+            try:
+                self._json(exc.status, {"error": exc.message})
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
         except Exception:
-            _HTTP_LOG.exception("处理请求失败 path=%s", self.path)
+            _HTTP_LOG.exception(
+                "处理请求失败 path=%s", urllib.parse.urlsplit(self.path).path
+            )
             try:
                 self._json(500, {"error": "internal error"})
             except OSError:
@@ -583,7 +656,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ GET
     def _get_health(self, ids: list[str], query: dict[str, str]) -> None:
-        self._json(200, self._health())
+        # 未鉴权只给 status（存活探针够用）；组件/模型/用量细节需令牌
+        if self._authorized():
+            self._json(200, self._health())
+        else:
+            self._json(200, {"status": self._health_status()})
 
     def _get_metrics(self, ids: list[str], query: dict[str, str]) -> None:
         deps = self.deps
@@ -634,15 +711,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, payload)
 
     def _get_session_status(self, ids: list[str], query: dict[str, str]) -> None:
+        if not _valid_session_id(ids[0]):
+            self._json(400, {"error": "invalid session_id"})
+            return
         info = self.deps.kernel.turn_status(ids[0])
         info["tasks"] = [
             item.as_dict() for item in self.deps.tasks.list(session_id=ids[0], limit=5)
         ]
         self._json(200, info)
 
-    def _health(self) -> dict[str, Any]:
+    def _health_status(self) -> str:
         deps = self.deps
         status = deps.supervisor.overall()
+        # 线程活着但任务文件持续读不出来：业务已停摆，不能让顶层状态继续报 ok
+        if (
+            deps.cron is not None
+            and deps.cron.health()["state"] == "degraded"
+            and status == "ok"
+        ):
+            status = "degraded"
+        return status
+
+    def _health(self) -> dict[str, Any]:
+        deps = self.deps
+        status = self._health_status()
         jobs = 0
         cron_health: dict[str, Any] = {}
         if deps.cron is not None:
@@ -651,9 +743,6 @@ class _Handler(BaseHTTPRequestHandler):
                 jobs = len(deps.cron.list_jobs())
             except Exception:  # noqa: BLE001 - 健康检查不能因坏文件失败
                 jobs = -1
-            # 线程活着但任务文件持续读不出来：业务已停摆，不能让顶层状态继续报 ok
-            if cron_health["state"] == "degraded" and status == "ok":
-                status = "degraded"
         return {
             "status": status,
             "tools": len(deps.kernel.runtime.tools),
@@ -681,7 +770,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         token = str(data.get("token") or "")
         ok = _resolve_confirm(token, bool(data.get("approved")))
-        _LOG.info("/confirm token=%s approved=%s ok=%s", token[:8], data.get("approved"), ok)
+        _LOG.info("/confirm approved=%s ok=%s", bool(data.get("approved")), ok)
         self._json(200 if ok else 404, {"ok": ok})
 
     def _post_command(self, ids: list[str], query: dict[str, str]) -> None:
@@ -692,6 +781,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid json"})
             return
         session_id = str(data.get("session_id") or "").strip() or None
+        if session_id and not _valid_session_id(session_id):
+            self._json(400, {"error": "invalid session_id"})
+            return
         line = str(data.get("text") or "").strip()
         if line:
             result = service.execute_line(line, session_id=session_id)
@@ -703,12 +795,14 @@ class _Handler(BaseHTTPRequestHandler):
         if result is None:
             self._json(404, {"error": "unknown command"})
             return
+        parsed = parse_command(line) if line else None
         _LOG.info(
-            "命令 %s session=%s ok=%s status=%s",
-            line or data.get("command"),
+            "命令 %s session=%s ok=%s status=%s chars=%d",
+            (parsed[0] if parsed else str(data.get("command") or "-")[:32]),
             session_id or "-",
             result.ok,
             result.status,
+            len(line),
         )
         payload: dict[str, Any] = {"ok": result.ok, "text": result.text}
         if result.data:
@@ -731,10 +825,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         result = self._run_chat(request)
         _LOG.info(
-            "/chat 完成 session=%s reason=%s error=%s",
+            "/chat 完成 session=%s reason=%s has_error=%s",
             result.session_id,
             result.stopped_reason,
-            result.error,
+            bool(result.error),
         )
         self._json(
             200,
@@ -759,18 +853,40 @@ class _Handler(BaseHTTPRequestHandler):
         )
         if notify:
             notify.update(_notify_target(request["notify_hook"]))
-        record = self.deps.tasks.submit(
-            prompt=request["prompt"],
-            session_id=session_id,
-            notify=notify,
-            args={
-                "grants": request["grants"],
-                "confirm_hook": request["confirm_hook"],
-                "notify_hook": request["notify_hook"],
-                "project": request["project"],
-                "channel": request["channel"],
-            },
+        raw_key = (
+            self.headers.get("Idempotency-Key") or request.get("idempotency_key") or ""
+        ).strip()
+        if raw_key and not _IDEMPOTENCY_KEY.match(raw_key):
+            self._json(400, {"error": "invalid idempotency_key"})
+            return
+        # 按目标聊天作用域哈希：不同聊天复用同一键互不干扰，键本身不落盘明文
+        scoped_key = (
+            hashlib.sha256(
+                f"{notify.get('chat_id', '')}\0{raw_key}".encode()
+            ).hexdigest()
+            if raw_key
+            else ""
         )
+        try:
+            record = self.deps.tasks.submit(
+                prompt=request["prompt"],
+                session_id=session_id,
+                notify=notify,
+                args={
+                    "grants": request["grants"],
+                    "confirm_hook": request["confirm_hook"],
+                    "notify_hook": request["notify_hook"],
+                    "project": request["project"],
+                    "channel": request["channel"],
+                },
+                idempotency_key=scoped_key,
+            )
+        except TaskLimitError:
+            self._json(429, {"error": "too many active tasks"})
+            return
+        except IdempotencyConflict:
+            self._json(409, {"error": "idempotency key conflict"})
+            return
         _LOG.info(
             "/tasks 提交 task=%s session=%s prompt_chars=%d",
             record.task_id, session_id, len(request["prompt"]),
@@ -783,6 +899,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _post_task_detach(self, ids: list[str], query: dict[str, str]) -> None:
         self._task_action(self.deps.tasks.detach, ids[0])
 
+    def _post_task_ack(self, ids: list[str], query: dict[str, str]) -> None:
+        self._task_action(self.deps.tasks.ack, ids[0])
+
     def _task_action(self, action: Callable[[str], Any], task_id: str) -> None:
         record = action(task_id)
         if record is None:
@@ -791,6 +910,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, record.as_dict())
 
     def _post_session_cancel(self, ids: list[str], query: dict[str, str]) -> None:
+        if not _valid_session_id(ids[0]):
+            self._json(400, {"error": "invalid session_id"})
+            return
         cancelled = self.deps.tasks.cancel_session(ids[0])
         direct = self.deps.kernel.cancel(ids[0])
         self._json(200, {"cancelled": bool(cancelled or direct), "tasks": cancelled})
@@ -800,16 +922,16 @@ class _Handler(BaseHTTPRequestHandler):
         request, error = parse_chat_request(self._read_json())
         if error:
             if error.startswith("callback url"):
-                _LOG.warning("拒绝回调地址: %s", error)
+                _LOG.warning("拒绝非本机回调地址")
             self._json(400, {"error": error})
             return None
         assert request is not None
         if request["dropped"]:
-            _LOG.warning("丢弃不合法的运行时授权: %s", ",".join(request["dropped"])[:200])
+            _LOG.warning("丢弃不合法的运行时授权 count=%d", len(request["dropped"]))
         self.deps.alerts.remember(request["notify_hook"])
         return request
 
-    def _run_chat(self, request: dict[str, Any], on_delta=None):
+    def _run_chat(self, request: dict[str, Any], on_delta=None, should_run=None):
         deps = self.deps
         return execute_chat(
             deps.kernel,
@@ -823,60 +945,102 @@ class _Handler(BaseHTTPRequestHandler):
             on_delta=on_delta,
             project=request["project"],
             channel=request["channel"],
+            should_run=should_run,
         )
 
     def _stream_chat(self, request: dict[str, Any]) -> None:
-        """NDJSON 流式返回：每行一个事件，最后一行是 done/error。"""
+        """NDJSON 流式返回：每行一个事件，最后一行是 done/error。
+
+        客户端断开（写失败，含 ping 保活探测）即取消回合：不让无人接收的
+        回合继续消耗模型与工具。ping 是未知 type 事件，旧客户端会忽略。
+        """
+        # 预分配会话 id：断开时才知道要取消哪个回合（新会话也一样）
+        session_id = request["session_id"] or new_session_id()
+        request = {**request, "session_id": session_id}
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        disconnected = False
+        disconnected = threading.Event()
+        write_lock = threading.Lock()
+
+        def write_line(payload: dict[str, Any]) -> bool:
+            with write_lock:
+                try:
+                    self.wfile.write(
+                        (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    return True
+                except OSError:
+                    return False
 
         def emit(payload: dict[str, Any]) -> None:
-            nonlocal disconnected
-            if disconnected:
+            if disconnected.is_set():
                 return
-            try:
-                self.wfile.write(
-                    (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-                )
-                self.wfile.flush()
-            except OSError:
-                disconnected = True
+            if not write_line(payload):
+                disconnected.set()
+                # 回合可能还没拿到会话锁：kernel.cancel 返回 False 时靠
+                # should_run 在开跑前拦下；已在跑则直接取消。
+                try:
+                    self.deps.kernel.cancel(session_id)
+                except Exception:  # noqa: BLE001 - 取消失败不能拖垮连接处理
+                    _LOG.exception("流式断开后取消回合失败 session=%s", session_id)
 
         def on_delta(text: str) -> None:
             emit({"type": "delta", "text": text})
 
+        def ping_loop() -> None:
+            while not disconnected.wait(STREAM_PING_S):
+                emit({"type": "ping"})
+
+        pinger = threading.Thread(target=ping_loop, daemon=True, name="stream-ping")
+        pinger.start()
         try:
-            result = self._run_chat(request, on_delta=on_delta)
+            result = self._run_chat(
+                request, on_delta=on_delta, should_run=lambda: not disconnected.is_set()
+            )
         except Exception as exc:
             _LOG.exception("/chat 流式处理失败")
             emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
             return
+        finally:
+            # 先停 ping 再发 done，避免 done 之后还有 ping 行
+            was_disconnected = disconnected.is_set()
+            disconnected.set()
+            pinger.join(timeout=1.0)
+            if was_disconnected:
+                disconnected.set()
         _LOG.info(
-            "/chat 流式完成 session=%s reason=%s error=%s",
+            "/chat 流式完成 session=%s reason=%s has_error=%s",
             result.session_id,
             result.stopped_reason,
-            result.error,
+            bool(result.error),
         )
-        emit(
-            {
-                "type": "done",
-                "text": result.text,
-                "stopped_reason": result.stopped_reason,
-                "error": result.error,
-                "session_id": result.session_id,
-            }
-        )
+        if not was_disconnected:
+            write_line(
+                {
+                    "type": "done",
+                    "text": result.text,
+                    "stopped_reason": result.stopped_reason,
+                    "error": result.error,
+                    "session_id": result.session_id,
+                }
+            )
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        _HTTP_LOG.info(fmt % args)
+        # 访问日志只记方法/路径（不带 query）/状态：query 里可能有会话 id 等内容
+        request_line = str(args[0]) if args else ""
+        parts = request_line.split()
+        path = urllib.parse.urlsplit(parts[1]).path if len(parts) > 1 else "-"
+        _HTTP_LOG.info(
+            "%s %s %s", parts[0] if parts else "-", path, args[1] if len(args) > 1 else "-"
+        )
 
 
-# /health 与 /metrics 只有计数与耗时、不含对话内容：不需要令牌，便于 Prometheus 抓取。
-# 其余端点一律要求本机令牌（ADR 0004、0010）。
+# /health 未鉴权只回 status、/metrics 只有计数与耗时：不需要令牌，便于探活与抓取；
+# /health 细节与其余端点一律要求本机令牌（ADR 0004、0010）。
 _GET_ROUTES = (
     _Route(("health",), _Handler._get_health, auth=False),
     _Route(("metrics",), _Handler._get_metrics, auth=False),
@@ -893,8 +1057,44 @@ _POST_ROUTES = (
     _Route(("tasks",), _Handler._post_task),
     _Route(("tasks", _SEG, "cancel"), _Handler._post_task_cancel),
     _Route(("tasks", _SEG, "detach"), _Handler._post_task_detach),
+    _Route(("tasks", _SEG, "ack"), _Handler._post_task_ack),
     _Route(("sessions", _SEG, "cancel"), _Handler._post_session_cancel),
 )
+
+
+class _LimitedHTTPServer(ThreadingHTTPServer):
+    """处理线程有上限的 HTTP 服务：超限连接直接 503，不无界起线程。"""
+
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args: Any, max_threads: int = MAX_HANDLER_THREADS, **kwargs: Any):
+        self._slots = threading.BoundedSemaphore(max(1, int(max_threads)))
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: 24\r\n"
+                    b"Connection: close\r\n\r\n{\"error\": \"server busy\"}"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def _start_cron(kernel: Kernel, run_lock: Any, supervisor: Supervisor) -> CronService | None:
@@ -1010,7 +1210,7 @@ def run_server(
     """启动 HTTP 入口并阻塞到退出；返回进程退出码。"""
     # 先占住端口再装配：端口被占用时不能先去恢复任务、启动后台线程，
     # 否则启动失败的实例会改写正在运行的实例的任务状态。
-    server = ThreadingHTTPServer((host, port), _Handler)
+    server = _LimitedHTTPServer((host, port), _Handler)
     try:
         deps = _assemble(kernel, auth_token)
     except Exception:
@@ -1097,12 +1297,14 @@ def _float(value: Any, default: float) -> float:
 
 __all__ = [
     "_ChatConfirmUI",
+    "_LimitedHTTPServer",
     "_hook_url",
     "_idle_archive_loop",
     "_memory_idle_loop",
     "_resolve_confirm",
     "_runtime_fingerprint",
     "_sanitize_grants",
+    "_valid_session_id",
     "_watch_runtime",
     "execute_chat",
     "parse_chat_request",

@@ -45,7 +45,7 @@ def test_cancelled_tool_batch_still_pairs_results(make_kernel):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="slow", description="slow", params=_Empty, handler=slow),
+        Tool(name="slow", description="slow", params=_Empty, handler=slow, safe_readonly=True),
         origin="test",
     )
 
@@ -74,10 +74,10 @@ def test_repeated_identical_calls_are_guarded(make_kernel):
 
     result = asyncio.run(kernel.run("go", archive=False))
 
-    assert result.stopped_reason == "completed"
+    # 停滞检测接管：相同调用重复达上限以 stagnation 停止并报告已尝试路径
+    assert result.stopped_reason == "stagnation"
     results = [message for message in kernel.session.messages if message.role == "tool"]
     assert len(results) == 5
-    assert sum("guard:" in message.content for message in results) == 2
     assert all(message.tool_call_id for message in results)
 
 

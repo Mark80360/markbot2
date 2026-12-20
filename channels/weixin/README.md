@@ -17,7 +17,7 @@ iLink HTTP 长轮询，不需要公网地址，也不需要本地微信客户端
 ```toml
 [channels.weixin]
 markbot_url = "http://127.0.0.1:8787"   # markbot serve 地址
-allow_from = ["wxid_xxx"]               # 留空不限制；修改后自动生效，无需重启
+allow_from = ["wxid_xxx"]               # 必填：留空拒绝所有（首次消息回复引导）；修改后自动生效
 send_typing = true                      # 处理期间显示「对方正在输入」
 # 下面都有默认值，一般不用写
 # token = ""                            # 手动指定；默认用扫码登录保存的凭据
@@ -102,5 +102,6 @@ markbot gateway stop
 ## 安全建议
 
 - `account.json` 与 `secrets.toml` 都是凭据，注意文件权限，不要提交到仓库；
-- 用 `allow_from` 限制只有自己的微信 id 可用；未授权用户发消息时，渠道会回复一条提示；
+- `allow_from` 限制只有自己的微信 id 可用；留空拒绝所有，未授权用户首次发消息时回复一条引导；
+- 出站媒体只允许 `media_dir`、`~/.markbot/workspace` 与已登记项目目录内的文件（扩展名白名单 + 大小上限，符号链接逃逸拒绝）；可用 `media_roots` 追加目录；
 - 确认回调只监听 `127.0.0.1`，并要求 `X-MarkBot-Token`，不会把「允许执行」暴露给外网。

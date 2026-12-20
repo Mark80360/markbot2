@@ -5,12 +5,15 @@ from markbot.optimizer.evals import Check, EvalCase, EvalSuite, Score, load_case
 from markbot.optimizer.gate import GateResult, evaluate, illegal_paths
 from markbot.optimizer.run import OptimizationReport, OptimizerSettings, optimize
 from markbot.optimizer.snapshots import (
+    create_learned_snapshot,
     create_snapshot,
+    list_learned_snapshots,
     list_snapshots,
     promote,
     read_manifest,
     read_tree,
     restore_snapshot,
+    rollback_learned,
     write_tree,
 )
 
@@ -25,9 +28,11 @@ __all__ = [
     "OptimizerSettings",
     "Score",
     "SessionStore",
+    "create_learned_snapshot",
     "create_snapshot",
     "evaluate",
     "illegal_paths",
+    "list_learned_snapshots",
     "list_snapshots",
     "load_cases",
     "optimize",
@@ -35,6 +40,7 @@ __all__ = [
     "read_manifest",
     "read_tree",
     "restore_snapshot",
+    "rollback_learned",
     "score_text",
     "write_tree",
 ]

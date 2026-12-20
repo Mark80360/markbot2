@@ -1,5 +1,8 @@
-# 提交与 PR 门禁（ADR 0016）：Linux + Windows 双平台跑 ruff、全量测试与 shell 冒烟测试。
-# 严格 lint（scripts/lint_strict.sh）只报告不阻断。
+# 提交与 PR 门禁（ADR 0016）：Linux + Windows 双平台跑 ruff、全量测试与 shell 冒烟测试；
+# test-compat 补 Python 3.13 与 macOS；package 构建 wheel/sdist 并在空目录装 wheel 验证
+# 运行时资源（channels/capabilities/evals -> markbot/_bundled/）齐全；extras 逐个验证
+# 可选依赖可解析安装。严格 lint（scripts/lint_strict.sh）只报告不阻断，
+# 但工具缺失时脚本本身 fail，不再静默报「未回退」。
 name: ci
 
 on:
@@ -68,9 +71,142 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: python -m pip install -e ".[dev]"
       - name: Strict lint (ratchet)
+        # 不用 || true 掩盖缺失：ruff/pyright 没装上时这一步就该红（job 本身不阻断）
         run: |
           mkdir -p .venv/bin
           ln -sf "$(command -v python)" .venv/bin/python
           ln -sf "$(command -v ruff)" .venv/bin/ruff
-          ln -sf "$(command -v pyright || true)" .venv/bin/pyright || true
+          ln -sf "$(command -v pyright)" .venv/bin/pyright
           bash scripts/lint_strict.sh
+
+  test-compat:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: python -m pip install -e ".[dev,cron,mcp,office,channels,pdf,sysops]"
+
+      - name: Tests
+        run: python -m pytest -q -p no:cacheprovider
+
+      - name: Selftest
+        run: python -m markbot selftest
+
+  package:
+    name: package (build + empty-dir install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build sdist + wheel
+        run: |
+          python -m pip install "build>=1.2,<2"
+          python -m build --outdir dist
+          ls -la dist
+
+      - name: Verify bundled resources in wheel and sdist
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+
+          wheel = glob.glob("dist/*.whl")
+          sdist = glob.glob("dist/*.tar.gz")
+          assert len(wheel) == 1 and len(sdist) == 1, (wheel, sdist)
+          names = zipfile.ZipFile(wheel[0]).namelist()
+          for rel in (
+              "markbot/_bundled/channels/feishu/channel.py",
+              "markbot/_bundled/channels/weixin/channel.py",
+              "markbot/_bundled/capabilities/office/markbot.toml",
+              "markbot/_bundled/evals/baselines.json",
+          ):
+              assert rel in names, f"wheel 缺少 {rel}"
+          for prefix in ("markbot/_bundled/channels/", "markbot/_bundled/capabilities/",
+                         "markbot/_bundled/evals/"):
+              assert any(n.startswith(prefix) for n in names), f"wheel 缺少 {prefix}"
+          assert not [n for n in names if "__pycache__" in n], "wheel 不应含 __pycache__"
+          stray = [n for n in names if n.split("/")[0] in ("channels", "capabilities", "evals")]
+          assert not stray, f"资源不应装到 site-packages 顶层: {stray[:3]}"
+          members = tarfile.open(sdist[0]).getnames()
+          for part in ("/channels/feishu/channel.py", "/capabilities/office/markbot.toml",
+                       "/evals/baselines.json", "/docs/ARCHITECTURE.md"):
+              assert any(m.endswith(part) for m in members), f"sdist 缺少 *{part}"
+          print(f"wheel {len(names)} files, sdist {len(members)} files: bundled resources OK")
+          PY
+
+      - name: Install wheel into empty directory and smoke-test
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/pkg-venv"
+          "$RUNNER_TEMP/pkg-venv/bin/pip" install dist/*.whl
+          mkdir -p "$RUNNER_TEMP/empty"
+          cd "$RUNNER_TEMP/empty"
+          export MARKBOT_HOME="$RUNNER_TEMP/empty/home"
+          "$RUNNER_TEMP/pkg-venv/bin/markbot" --help > /dev/null
+          "$RUNNER_TEMP/pkg-venv/bin/python" -m markbot selftest
+          "$RUNNER_TEMP/pkg-venv/bin/python" - <<'PY'
+          import pathlib
+
+          import markbot
+
+          root = pathlib.Path(markbot.__file__).resolve().parent
+          assert "site-packages" in root.parts, root
+          for rel in ("_bundled/channels/feishu/channel.py",
+                      "_bundled/channels/weixin/channel.py",
+                      "_bundled/capabilities/office/markbot.toml",
+                      "_bundled/evals/baselines.json",
+                      "_bundled/evals/cases"):
+              assert (root / rel).exists(), f"安装后缺少 {rel}"
+          print("empty-dir install OK:", root)
+          PY
+
+  extras:
+    name: extras (${{ matrix.extra }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        extra: [office, channels, weixin, cron, mcp, browser, pdf, desktop, sysops, all]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install ".[${{ matrix.extra }}]" and smoke-test
+        run: |
+          python -m pip install ".[${{ matrix.extra }}]"
+          python -c "import markbot; print(markbot.__file__)"
+          python -m markbot selftest

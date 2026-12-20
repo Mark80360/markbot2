@@ -18,7 +18,7 @@ class ToolResult:
     details: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def error(cls, message: str, **details: Any) -> "ToolResult":
+    def error(cls, message: str, **details: Any) -> ToolResult:
         return cls(content=message, is_error=True, details=details)
 
 
@@ -76,6 +76,11 @@ class Tool:
     # （如 kill_process 拒绝结束自身/父进程/系统关键进程）时可置 False；
     # 能力范围、受保护路径与 strict 档位仍然生效。
     confirm_exec: bool = True
+    # 无 capabilities 时的显式声明：True 表示该工具只读且无副作用（如回显、
+    # 查索引），权限策略可直接放行。默认 False = fail-closed：既没声明能力
+    # 又没声明 safe_readonly 的工具会被 PermissionPolicy 拒绝（行为变化，
+    # 旧工具需补 capabilities 或 safe_readonly=True）。
+    safe_readonly: bool = False
 
     def is_concurrency_safe(self) -> bool:
         if self.concurrency_safe is not None:

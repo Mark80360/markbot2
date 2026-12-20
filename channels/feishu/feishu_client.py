@@ -3,10 +3,9 @@
 从 channel.py 拆出（ADR 0005）；入口仍是 channel.py。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import json
-import mimetypes
 import os
 import re
 import threading
@@ -19,6 +18,30 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+# channels/_shared.py 在父目录：独立进程启动时 sys.path 未必含它，先补齐再导入
+import sys as _sys
+from pathlib import Path as _Path
+
+_CHANNELS_DIR = str(_Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in _sys.path:
+    _sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import (
+    MAX_API_BYTES,
+    MAX_DOWNLOAD_BYTES,
+    PayloadTooLarge,
+    media_roots_for,
+    multipart_body,
+    outbound_limit,
+    read_limited,
+    urlopen_limited,
+    validate_outbound_media,
+)
+from _shared import extract_local_media as _shared_extract
+from _shared import failure_text as _failure_text  # gateway 按旧名导入
+
+__all__ = ["_failure_text"]
+from _shared import strip_local_media_markdown as _shared_strip
 from feishu_common import (
     AUDIO_EXTS,
     CARD_TEXT_LIMIT,
@@ -31,9 +54,6 @@ from feishu_common import (
     log,
     markbot_home,
 )
-from feishu_settings import (
-    Settings,
-)
 from feishu_parse import (
     _content_text,
 )
@@ -44,6 +64,9 @@ from feishu_render import (
     _markdown_to_post,
     _split_elements_by_table_limit,
     images_to_links,
+)
+from feishu_settings import (
+    Settings,
 )
 
 
@@ -79,10 +102,10 @@ class FeishuClient:
             )
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
-                    raw_body = response.read().decode("utf-8")
+                    raw_body = read_limited(response, MAX_API_BYTES).decode("utf-8")
                 data = json.loads(raw_body) if raw_body.strip() else {"code": 0}
             except urllib.error.HTTPError as exc:
-                raw = exc.read().decode("utf-8", "replace")
+                raw = exc.read(65536).decode("utf-8", "replace")
                 try:
                     data = json.loads(raw)
                 except ValueError:
@@ -184,69 +207,82 @@ class FeishuClient:
         media: list[str] | None = None,
         reply_to: str | None = None,
         reply_in_thread: bool = False,
+        progress: int = 0,
+        on_progress=None,
     ) -> bool:
-        """先发媒体，再按内容复杂度选择 text / post / 卡片发送；全部文本发送成功返回 True。"""
+        """先发媒体，再按内容复杂度选择 text / post / 卡片发送；全部成功返回 True。
+
+        ``progress`` / ``on_progress`` 是发件箱分片进度：0=未发送，1=媒体阶段
+        完成，>1 表示已送达 progress-1 个文本单元；重试时跳过已送达部分。
+        """
+        roots = media_roots_for(self._settings, markbot_home())
+        valid_media = [
+            str(path)
+            for raw in (media or [])
+            if (path := validate_outbound_media(raw, roots)) is not None
+        ]
         sent_media: list[str] = []
-        if media:
-            try:
-                sent_media = self.send_media(
-                    chat_id, media, reply_to=reply_to, reply_in_thread=reply_in_thread
-                )
-            except RuntimeError as exc:
-                # 媒体失败不应拖累文本回复
-                log(f"发送媒体失败 chat={chat_id}: {exc}")
-            # 话题内回复要保留回复位，让后续文本仍留在同一话题；引用模式只引用第一条，
-            # 避免多条消息叠在同一条原消息下
+        if progress >= 1:
+            # 媒体阶段此前已完成（重试续发），只剥离引用不再重发
+            sent_media = valid_media
             if not reply_in_thread:
                 reply_to = None
+        elif valid_media:
+            try:
+                sent_media = self.send_media(
+                    chat_id, valid_media, reply_to=reply_to, reply_in_thread=reply_in_thread
+                )
+            except RuntimeError as exc:
+                log(f"发送媒体失败 chat={chat_id}: {exc}")
+            if not reply_in_thread:
+                reply_to = None
+        if progress < 1 and on_progress is not None:
+            on_progress(1)
         text = (text or "").strip()
         if sent_media:
-            # 已经作为图片/文件单独发出的本地路径不能再用字面量 Markdown 发一遍
             stripped = strip_local_media_markdown(text, only=sent_media)
             if stripped != text:
                 log(f"文本已剔除已发送的媒体引用 chat={chat_id} 数量={len(sent_media)}")
             text = stripped
         if not text:
             return True
-        ok = True
+        units: list[tuple[str, str]] = []
         fmt = _detect_msg_format(text)
         chunks = (
             _split_text(text) if fmt == "interactive" and len(text) > CARD_TEXT_LIMIT else [text]
         )
-        first = True
         for chunk in chunks:
             if fmt == "interactive":
                 for elements in _split_elements_by_table_limit(_build_card_elements(chunk)):
-                    card = json.dumps(
-                        {"config": {"wide_screen_mode": True}, "elements": elements},
-                        ensure_ascii=False,
-                    )
-                    target = reply_to if (first or reply_in_thread) else None
-                    ok = self._deliver(
-                        chat_id,
+                    units.append((
                         "interactive",
-                        card,
-                        target,
-                        reply_in_thread if target else False,
-                    ) and ok
-                    first = False
+                        json.dumps(
+                            {"config": {"wide_screen_mode": True}, "elements": elements},
+                            ensure_ascii=False,
+                        ),
+                    ))
                 continue
             for part in _split_text(chunk):
                 if fmt == "post":
-                    content = _markdown_to_post(part)
-                    msg_type = "post"
+                    units.append(("post", _markdown_to_post(part)))
                 else:
-                    content = json.dumps({"text": part}, ensure_ascii=False)
-                    msg_type = "text"
-                target = reply_to if (first or reply_in_thread) else None
-                ok = self._deliver(
-                    chat_id,
-                    msg_type,
-                    content,
-                    target,
-                    reply_in_thread if target else False,
-                ) and ok
-                first = False
+                    units.append(("text", json.dumps({"text": part}, ensure_ascii=False)))
+        ok = True
+        start_unit = max(0, progress - 1)
+        for index, (msg_type, content) in enumerate(units):
+            if index < start_unit:
+                continue
+            target = reply_to if (index == 0 or reply_in_thread) else None
+            delivered = self._deliver(
+                chat_id, msg_type, content, target, reply_in_thread if target else False
+            )
+            ok = delivered and ok
+            if not delivered:
+                # 后面的分片不再发：进度停在这里，发件箱重试时从这一片续发，
+                # 避免乱序与已送达分片重复
+                return False
+            if on_progress is not None:
+                on_progress(index + 2)
         return ok
 
     def _deliver(
@@ -355,7 +391,11 @@ class FeishuClient:
     def download_resource(
         self, message_id: str, file_key: str, resource_type: str
     ) -> tuple[bytes | None, str | None]:
-        """下载消息里的图片/文件；type 只接受 image 与 file。"""
+        """下载消息里的图片/文件；type 只接受 image 与 file。
+
+        只连配置的飞书域名（及官方域名），重定向也校验；流式限长读，
+        超过上限放弃，避免入站大文件打爆内存/磁盘。
+        """
         if resource_type not in ("image", "file"):
             resource_type = "file"
         path = (
@@ -367,19 +407,21 @@ class FeishuClient:
             headers={"Authorization": f"Bearer {self.token()}"},
             method="GET",
         )
+        base_host = urllib.parse.urlparse(self._settings.feishu_base).hostname or ""
+        allowed = {base_host, "open.feishu.cn", "open.larksuite.com"}
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                payload = response.read()
-                filename = _filename_from_headers(response.headers)
-                return payload, filename
+            payload, headers, _final = urlopen_limited(
+                request, timeout=60, limit=MAX_DOWNLOAD_BYTES, allowed_hosts=allowed
+            )
+            return payload, _filename_from_headers(headers)
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", "replace")
+            raw = exc.read(65536).decode("utf-8", "replace")
             log(
                 f"下载飞书资源失败 status={exc.code} key={file_key} "
                 f"body={_preview(raw, 160)}"
             )
-        except OSError as exc:
-            log(f"下载飞书资源网络错误 key={file_key}: {exc}")
+        except (OSError, PayloadTooLarge) as exc:
+            log(f"下载飞书资源失败 key={file_key}: {exc}")
         return None, None
 
     # ---------------------------------------------------------------- 媒体上传
@@ -397,7 +439,7 @@ class FeishuClient:
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read().decode("utf-8")
+            raw = read_limited(response, MAX_API_BYTES).decode("utf-8")
         data = json.loads(raw) if raw.strip() else {"code": 0}
         code = data.get("code", 0)
         if code not in (0, None):
@@ -452,11 +494,13 @@ class FeishuClient:
         """按扩展名选择 image / audio / media / file 消息逐条发送，返回发送成功的本地路径。"""
         sent: list[str] = []
         first = True
+        roots = media_roots_for(self._settings, markbot_home())
         for raw in paths:
-            path = Path(str(raw)).expanduser()
-            if not path.is_file():
-                log(f"媒体文件不存在，跳过: {raw}")
+            validated = validate_outbound_media(raw, roots)
+            if validated is None:
+                log(f"媒体不在出站白名单内或超限，跳过: {raw}")
                 continue
+            path = validated
             ext = path.suffix.lower()
             if ext in IMAGE_EXTS:
                 key = self.upload_image(path)
@@ -638,119 +682,17 @@ def _receive_id_type(chat_id: str) -> str:
 def _multipart_body(
     fields: dict[str, str], file_field: str, file_path: Path
 ) -> tuple[bytes, str]:
-    """标准库构造 multipart/form-data，用于图片/文件上传与语音转写。"""
-    boundary = f"----markbot{uuid.uuid4().hex}"
-    chunks: list[bytes] = []
-    for name, value in fields.items():
-        chunks.append(
-            (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{value}\r\n"
-            ).encode("utf-8")
-        )
-    mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-    filename = file_path.name.replace('"', "_")
-    chunks.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{file_field}"; '
-            f'filename="{filename}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n"
-        ).encode("utf-8")
-    )
-    chunks.append(file_path.read_bytes())
-    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+    """multipart/form-data（实现见 _shared，文件限长读入）。"""
+    return multipart_body(fields, file_field, file_path, max_bytes=outbound_limit(file_path))
 
 
-_LOCAL_MEDIA_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
-# 围栏代码块与行内代码：里面的 ![](路径) 只是示例，不能当真实媒体
-_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
+def _extract_local_media(text: str, roots=None) -> list[str]:
+    """从回复 Markdown 里提取允许发送的本地媒体（白名单校验见 _shared）。"""
+    return _shared_extract(text, roots, home=markbot_home())
 
 
-def _resolve_local_media(raw: str) -> Path | None:
-    """把 Markdown 链接目标解析成本地文件；不是已存在的本地文件时返回 None。"""
-    raw = raw.strip().strip("<>")
-    if raw.startswith(("http://", "https://", "data:")):
-        return None
-    if raw.startswith("file://"):
-        raw = urllib.parse.unquote(raw[len("file://") :])
-    else:
-        raw = urllib.parse.unquote(raw)
-    candidates = [Path(raw).expanduser()]
-    if not candidates[0].is_absolute():
-        candidates = [
-            Path.cwd() / candidates[0],
-            markbot_home() / candidates[0],
-        ]
-    for path in candidates:
-        try:
-            if path.is_file():
-                return path.resolve()
-        except OSError:
-            continue
-    return None
-
-
-def _iter_local_media_refs(text: str):
-    """遍历文本里指向本地文件的 Markdown 引用，产出 (match, resolved_path)。"""
-    if not text:
-        return
-    code_spans = [(m.start(), m.end()) for m in _CODE_SPAN_RE.finditer(text)]
-    for match in _LOCAL_MEDIA_RE.finditer(text):
-        if any(start <= match.start() < end for start, end in code_spans):
-            continue
-        path = _resolve_local_media(match.group(1))
-        if path is not None:
-            yield match, path
-
-
-def _extract_local_media(text: str) -> list[str]:
-    """从回复的 Markdown 图片/链接里提取已存在的本地文件，作为出站媒体。"""
-    found: list[str] = []
-    for _match, path in _iter_local_media_refs(text):
-        resolved = str(path)
-        if resolved not in found:
-            found.append(resolved)
-    return found
-
-
-def strip_local_media_markdown(
-    text: str, *, only: Iterable[str] | None = None
-) -> str:
-    """删除已作为飞书媒体单独发送的本地图片/文件 Markdown 引用。
-
-    只处理指向存在本地文件的引用，http(s)/data 图片与代码块内示例保持原样；
-    ``only`` 给定时只删这些路径（通常是发送成功的媒体），其余保留成文本回退。
-    独占一行的引用整行删除，行内引用只删引用本身。
-    """
-    if not text:
-        return text
-    keep = None if only is None else {str(Path(item).resolve()) for item in only}
-    targets = [
-        match
-        for match, path in _iter_local_media_refs(text)
-        if keep is None or str(path) in keep
-    ]
-    for match in reversed(targets):
-        start, end = match.start(), match.end()
-        line_start = text.rfind("\n", 0, start) + 1
-        line_end = text.find("\n", end)
-        if line_end == -1:
-            line_end = len(text)
-        before = text[line_start:start]
-        after = text[end:line_end]
-        if not before.strip() and not after.strip():
-            # 整行只有这一个媒体引用：连同换行一起删，并合并两侧空行
-            cut_end = line_end + 1 if line_end < len(text) else line_end
-            prefix, suffix = text[:line_start], text[cut_end:]
-            if prefix.endswith("\n") and suffix.startswith("\n"):
-                suffix = suffix[1:]
-            text = prefix + suffix
-        else:
-            text = text[:start] + text[end:]
-    return text
+def strip_local_media_markdown(text: str, *, only: Iterable[str] | None = None) -> str:
+    return _shared_strip(text, only=only, home=markbot_home())
 
 
 def _transcription_endpoint(settings: Settings) -> str:
@@ -760,16 +702,3 @@ def _transcription_endpoint(settings: Settings) -> str:
     if base.endswith("/audio/transcriptions"):
         return base
     return base.rstrip("/") + "/audio/transcriptions"
-
-
-def _failure_text(exc: Exception, elapsed: float) -> str:
-    """失败时给用户的回复：超时单独说明，其余带上异常类型，避免“只显示空白错误”。"""
-    detail = str(exc).strip()
-    if isinstance(exc, TimeoutError) or "timed out" in detail.lower():
-        return (
-            f"处理失败：模型服务响应超时（已等待 {elapsed:.0f} 秒）。\n"
-            "请检查模型服务是否可用，详情见服务端日志。"
-        )
-    if not detail:
-        return f"处理失败：{type(exc).__name__}"
-    return f"处理失败：{type(exc).__name__}: {detail}"

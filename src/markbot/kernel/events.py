@@ -1,4 +1,9 @@
-"""事件总线：按注册顺序执行，异常隔离，block 短路。"""
+"""事件总线：按注册顺序执行，block 短路。
+
+非阻断事件的钩子异常被隔离（单个扩展失败不影响其它扩展）；阻断事件
+（``BLOCKABLE``）的钩子异常 fail-closed：钩子本意是把关，把关者崩了
+不能等于放行。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from markbot.api.events import BLOCKABLE
 
 Handler = Callable[..., Any]
 
@@ -45,8 +52,14 @@ class EventBus:
                 result = handler(**kwargs)
                 if inspect.isawaitable(result):
                     result = await result
-            except Exception as exc:  # noqa: BLE001 - 单个扩展失败不影响其它扩展
+            except Exception as exc:  # noqa: BLE001 - 钩子异常按事件类型处置（见模块说明）
                 outcome.data.setdefault("errors", []).append({"owner": owner, "error": str(exc)})
+                if event in BLOCKABLE:
+                    outcome.blocked = True
+                    outcome.block_reason = (
+                        f"阻断钩子 {owner} 异常，已按 fail-closed 拦截: {exc}"
+                    )
+                    break
                 continue
             if isinstance(result, dict):
                 if result.get("block"):
@@ -58,11 +71,20 @@ class EventBus:
         return outcome
 
     def emit_sync(self, event: str, **kwargs: Any) -> EventOutcome:
-        """同步上下文触发非阻塞事件；已经在事件循环里时转为后台任务。"""
+        """同步上下文触发事件；已经在事件循环里时转为后台任务。
+
+        阻断事件在事件循环里无法同步等待钩子结果：与其假装放行，不如
+        fail-closed 返回 blocked，调用方应改用 ``await emit``。
+        """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(self.emit(event, **kwargs))
+        if event in BLOCKABLE:
+            return EventOutcome(
+                blocked=True,
+                block_reason=f"阻断事件 {event} 不能在事件循环里同步触发，已按 fail-closed 拦截",
+            )
         asyncio.ensure_future(self.emit(event, **kwargs))
         return EventOutcome()
 

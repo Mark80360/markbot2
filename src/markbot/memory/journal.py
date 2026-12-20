@@ -12,14 +12,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from markbot.api.redaction import redact_secrets
 from markbot.schema.session_log import SessionLog
+from markbot.schema.trees import atomic_write_text
 
 _logger = logging.getLogger("markbot.memory")
 
@@ -106,23 +106,14 @@ def _count(value: Any) -> int:
 
 
 def save_cursor(home: Path, cursor: Cursor) -> None:
-    path = cursor_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "consumed": cursor.consumed,
         "last_run": cursor.last_run,
     }
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    atomic_write_text(
+        cursor_path(home), json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    )
 
 
 class Journal:
@@ -139,7 +130,7 @@ class Journal:
         for directory in self._session_dirs():
             for source, rows in self._views(directory):
                 for number, row in rows:
-                    text = _row_text(row)
+                    text = redact_secrets(_row_text(row))
                     if not text or not any(term in text.lower() for term in terms):
                         continue
                     hits.append(
@@ -182,11 +173,9 @@ class Journal:
                 break
         return batches
 
-    def excerpt(self, batch: SessionBatch, *, chars: int = EXCERPT_CHARS) -> str:
-        """为整理器抽取会话文本（有上限，避免把整段历史塞进提示）。"""
+    def _excerpt_lines(self, batch: SessionBatch) -> list[str]:
         directory = self.root / batch.session_id
         lines: list[str] = []
-        used = 0
         # 优先 compacted：其中是被压缩掉的原文，信息密度更高
         for source, rows in reversed(self._views(directory)):
             for _, row in rows:
@@ -194,13 +183,43 @@ class Journal:
                 if not text:
                     continue
                 role = str(row.get("role") or source)
-                line = f"[{role}] {text}"
-                if used + len(line) > chars:
-                    lines.append("…（已截断）")
-                    return "\n".join(lines)
-                lines.append(line)
-                used += len(line)
+                lines.append(f"[{role}] {text}")
+        return lines
+
+    def excerpt(self, batch: SessionBatch, *, chars: int = EXCERPT_CHARS) -> str:
+        """为整理器抽取会话文本（有上限，避免把整段历史塞进提示）。"""
+        lines: list[str] = []
+        used = 0
+        for line in self._excerpt_lines(batch):
+            if used + len(line) > chars:
+                lines.append("…（已截断）")
+                return "\n".join(lines)
+            lines.append(line)
+            used += len(line)
         return "\n".join(lines)
+
+    def excerpt_chunks(self, batch: SessionBatch, *, chars: int) -> list[str]:
+        """把会话摘录切成每片不超过 ``chars`` 的分片，不丢任何一行。
+
+        整理器逐片调用模型、全部成功才推进游标；单行超长时按字符硬切。
+        """
+        chars = max(100, int(chars))
+        chunks: list[str] = []
+        current: list[str] = []
+        used = 0
+        for line in self._excerpt_lines(batch):
+            pieces = [line[i : i + chars] for i in range(0, len(line), chars)] or [line]
+            for piece in pieces:
+                extra = len(piece) + (1 if current else 0)
+                if current and used + extra > chars:
+                    chunks.append("\n".join(current))
+                    current, used = [], 0
+                    extra = len(piece)
+                current.append(piece)
+                used += extra
+        if current:
+            chunks.append("\n".join(current))
+        return chunks
 
     # --------------------------------------------------------------- helpers
     def _session_dirs(self) -> list[Path]:

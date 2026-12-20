@@ -12,14 +12,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 EVAL_KIND = "eval"
+
+
+def case_set_hash(cases: Mapping[str, bool]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(cases):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+    return "sha256:" + digest.hexdigest()
 
 
 @dataclass
@@ -45,6 +54,11 @@ class EvalRecord:
     def ratio(self) -> float:
         return self.passed / self.total if self.total else 0.0
 
+    @property
+    def case_set_hash(self) -> str:
+        """用例集合指纹：集合变了，两次通过率就不可直接比较。"""
+        return case_set_hash(self.cases)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "kind": EVAL_KIND,
@@ -54,6 +68,7 @@ class EvalRecord:
             "total": self.total,
             "ratio": round(self.ratio, 4),
             "cases": dict(self.cases),
+            "case_set_hash": self.case_set_hash,
             "reasons": {name: text[:200] for name, text in self.reasons.items()},
             "model": self.model,
             "revision": self.revision,
@@ -64,6 +79,9 @@ class EvalRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EvalRecord:
         cases = data.get("cases") if isinstance(data.get("cases"), dict) else {}
+        stored = str(data.get("case_set_hash") or "")
+        if stored and stored != case_set_hash({str(k): bool(v) for k, v in cases.items()}):
+            raise ValueError("评测记录 case_set_hash 与 cases 不一致")
         reasons = data.get("reasons") if isinstance(data.get("reasons"), dict) else {}
         return cls(
             suite=str(data.get("suite") or ""),
@@ -78,7 +96,7 @@ class EvalRecord:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
 def record_from_results(suite: str, results: Iterable[Any], **meta: Any) -> EvalRecord:
@@ -119,7 +137,10 @@ def load_history(path: Path, suite: str | None = None) -> list[EvalRecord]:
             continue
         if suite is not None and data.get("suite") != suite:
             continue
-        records.append(EvalRecord.from_dict(data))
+        try:
+            records.append(EvalRecord.from_dict(data))
+        except ValueError:
+            continue
     return records
 
 
@@ -145,6 +166,12 @@ def regressions(
     if previous is None or not previous.total:
         return []
     problems: list[str] = []
+    if previous.case_set_hash != current.case_set_hash:
+        problems.append(
+            f"{current.suite} 用例集合已变化"
+            f"（{previous.total} -> {current.total} 条，case_set_hash 不同），"
+            "通过率不可直接比较"
+        )
     if current.ratio < previous.ratio - max(0.0, tolerance) - 1e-9:
         problems.append(
             f"{current.suite} 通过率下降：{previous.passed}/{previous.total}（{previous.ratio:.0%}）"
@@ -157,22 +184,37 @@ def regressions(
 
 
 def load_baselines(path: Path) -> dict[str, float]:
+    """读取基线；文件缺失/损坏/数值不合法直接报错（fail-fast）。
+
+    旧实现把坏基线当成空基线，``--baseline`` 门禁会静默失效。
+    """
     path = Path(path)
     if not path.is_file():
-        return {}
+        raise FileNotFoundError(f"基线文件不存在: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return {}
-    suites = data.get("suites", data) if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"基线文件不可读 {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"基线文件格式错误 {path}: 顶层必须是映射")
+    suites = data.get("suites", data)
+    if not isinstance(suites, dict) or not suites:
+        raise ValueError(f"基线文件格式错误 {path}: suites 必须是非空映射")
     out: dict[str, float] = {}
-    for name, value in (suites or {}).items():
+    for name, value in suites.items():
+        if str(name).startswith("_"):
+            continue
         if isinstance(value, dict):
             value = value.get("min_ratio")
         try:
-            out[str(name)] = float(value)
-        except (TypeError, ValueError):
-            continue
+            ratio = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"基线数值不合法 {path}: {name}={value!r}") from exc
+        if not 0.0 <= ratio <= 1.0:
+            raise ValueError(f"基线数值超出 [0,1] {path}: {name}={ratio}")
+        out[str(name)] = ratio
+    if not out:
+        raise ValueError(f"基线文件没有有效套件 {path}")
     return out
 
 
@@ -199,6 +241,7 @@ __all__ = [
     "EvalRecord",
     "append_record",
     "baseline_failures",
+    "case_set_hash",
     "describe_flips",
     "flipped_cases",
     "load_baselines",

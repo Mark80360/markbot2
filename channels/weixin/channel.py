@@ -36,7 +36,7 @@
     weixin_gateway.py   消息处理、确认、命令、调用 MarkBot、主动通知
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import argparse
 import json
@@ -50,9 +50,12 @@ from typing import Any
 
 # 由 `markbot gateway` 以 runpy.run_path 启动：sys.path 不含本目录，先补上再导入同级模块
 _HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_CHANNELS_DIR = str(Path(__file__).resolve().parents[1])
+for _dir in (_CHANNELS_DIR, _HERE):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
 
+from _shared import MAX_WEBHOOK_BYTES, prune_media_dir
 from weixin_client import WeixinAPIError, WeixinAuthError, WeixinClient
 from weixin_common import (
     AUTH_HEADER,
@@ -77,7 +80,7 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) 
 
 def make_handler(gateway: Gateway):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/health":
                 _json_response(
                     self,
@@ -101,15 +104,22 @@ def make_handler(gateway: Gateway):
             )
 
         def _read_payload(self) -> dict[str, Any] | None:
-            length = int(self.headers.get("Content-Length") or 0)
             try:
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                _json_response(self, 400, {"error": "invalid content-length"})
+                return None
+            if length < 0 or length > MAX_WEBHOOK_BYTES:
+                _json_response(self, 413, {"error": "payload too large"})
+                return None
+            try:
+                payload = json.loads(self.rfile.read(length) if length else b"{}")
             except ValueError:
                 _json_response(self, 400, {"error": "invalid json"})
                 return None
             return payload if isinstance(payload, dict) else {}
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if self.path not in ("/confirm-request", "/notify"):
                 log(f"[http] POST {self.path} -> 404")
                 _json_response(self, 404, {"error": "not found"})
@@ -126,10 +136,11 @@ def make_handler(gateway: Gateway):
                 ok = gateway.request_confirmation(payload)
                 _json_response(self, 200 if ok else 400, {"ok": ok})
                 return
-            ok = gateway.notify(
+            result = gateway.notify_result(
                 str(payload.get("chat_id") or ""), str(payload.get("text") or "")
             )
-            _json_response(self, 200 if ok else 400, {"ok": ok})
+            ok = bool(result["stored"] or result["delivered"])
+            _json_response(self, 200 if ok else 400, {"ok": ok, **result})
 
         def log_message(self, fmt: str, *args: Any) -> None:
             log(f"[http] {fmt % args}")
@@ -161,6 +172,7 @@ def poll_loop(client: WeixinClient, gateway: Gateway, stopping: threading.Event)
             stopping.wait(delay)
             continue
         failures = 0
+        batch_ok = True
         for msg in data.get("msgs") or []:
             if not isinstance(msg, dict):
                 continue
@@ -169,8 +181,15 @@ def poll_loop(client: WeixinClient, gateway: Gateway, stopping: threading.Event)
                     continue
                 gateway.enqueue(msg)
             except Exception:  # noqa: BLE001 - 单条消息失败不能终止轮询
+                batch_ok = False
                 log(f"消息入队失败: {msg.get('message_id') or '-'}")
                 log(traceback.format_exc())
+        if batch_ok:
+            # 整批都已落收件箱（或被确认/控制处理）后才持久化游标；
+            # 失败时保留旧游标，服务端重投整批，靠收件箱/去重表幂等
+            client.commit_get_updates_buf(str(data.get("get_updates_buf") or ""))
+        else:
+            log("本批消息未全部落库，游标不推进，等待服务端重投")
 
 
 def check(settings: Settings, client: WeixinClient) -> int:
@@ -183,7 +202,7 @@ def check(settings: Settings, client: WeixinClient) -> int:
     print(f"markbot: {settings.markbot_url}")
     print(f"workers: {settings.workers}  poll_timeout: {settings.poll_timeout_s}s")
     print(f"typing: {'on' if settings.send_typing else 'off'}")
-    print(f"allow_from: {'、'.join(settings.allow_from) or '不限制'}")
+    print(f"allow_from: {'、'.join(settings.allow_from) or '未配置（拒绝所有，首次消息会回复引导）'}")
     if settings.transcribe_enabled:
         print(f"transcription: on ({settings.transcribe_provider}/{settings.transcribe_model})")
     else:
@@ -244,12 +263,16 @@ def main(argv: list[str] | None = None) -> int:
         f"配置已加载 {gateway.config_path} markbot={settings.markbot_url} "
         f"会话库={settings.session_db} 媒体目录={settings.media_dir}"
     )
-    log(f"allow_from: {'、'.join(settings.allow_from) or '不限制'}（修改后自动生效）")
+    log(f"allow_from: {'、'.join(settings.allow_from) or '未配置（拒绝所有）'}（修改后自动生效）")
     log(f"消息处理线程已启动 workers={len(gateway.queues)}（同一用户串行）")
     try:
         store.prune_seen(7)
     except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
         log(f"清理过期记录失败: {exc}")
+    try:
+        prune_media_dir(settings.media_dir)
+    except Exception as exc:  # noqa: BLE001
+        log(f"媒体目录清理失败: {exc}")
     threading.Thread(target=gateway.outbox_worker, daemon=True, name="weixin-outbox").start()
     gateway.recover_inbox()
 

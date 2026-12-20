@@ -10,10 +10,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from markbot._resources import bundled_path
 from markbot.api.extension import Command
 from markbot.api.tool import Tool
 from markbot.api.ui import UI, NullUI
-from markbot.kernel.config import Config
+from markbot.kernel.config import Config, secret_values, strip_secrets_from_config
 from markbot.kernel.permissions import (
     Capability,
     CapabilityError,
@@ -34,10 +35,21 @@ from markbot.kernel.trust import TrustStore
 from markbot.schema.models import PackageManifest, PackagePermissions
 from markbot.schema.version import API_VERSION
 
+PRIORITY_BUILTIN = 500
 PRIORITY_LEARNED = 1000
 PRIORITY_USER = 2000
 PRIORITY_REPO = 3000
 PRIORITY_PROJECT = 4000
+
+def _inside(base: Path, target: Path) -> Path:
+    """解析后的 target 必须在 base 内（含符号链接指向），否则抛 CapabilityError。"""
+    resolved = Path(target).resolve()
+    try:
+        resolved.relative_to(Path(base).resolve())
+    except ValueError:
+        raise CapabilityError(f"资源路径越界: {target}") from None
+    return resolved
+
 
 CONVENTION_DIRS = ("extensions", "skills")
 # 无 manifest 的约定目录包使用保守默认能力：只允许读写包内相对路径。
@@ -84,16 +96,22 @@ class StagedExtensionAPI:
         ui: UI,
         ceiling: list[Capability] | None = None,
         config: Mapping[str, Any] | None = None,
+        package_dir: Path | None = None,
+        package_digest: str = "",
     ) -> None:
         self.id = ext_id
         self._source = source
         self._ui = ui
         self._ceiling = ceiling
         self.config: Mapping[str, Any] = config or {}
+        # 包/项目扩展的技能根必须在包内，且刷新时按批准 hash 复核
+        self._package_dir = Path(package_dir) if package_dir else None
+        self._package_digest = package_digest
         self._tools: list[Tool] = []
         self._commands: list[Command] = []
         self._providers: list[Any] = []
         self._skill_roots: list[Path] = []
+        self._skill_guards: dict[str, tuple[Path, str]] = {}
         self._subscriptions: list[tuple[str, str, Any]] = []
         self._entries: dict[str, list[Any]] = {}
 
@@ -108,6 +126,13 @@ class StagedExtensionAPI:
         return unsubscribe
 
     def register_tool(self, tool: Tool) -> None:
+        if not tool.capabilities and not getattr(tool, "safe_readonly", False):
+            # fail-closed 机制在 PermissionPolicy.check；这里先提示作者补声明，
+            # 否则工具注册成功却每次调用都被拒绝。
+            self._source.warnings.append(
+                f"工具 {tool.name} 未声明 capabilities 且未声明 safe_readonly，"
+                "调用时会被权限策略拒绝；请补能力声明或 safe_readonly=True"
+            )
         if self._ceiling is not None:
             missing = uncovered_capabilities(tool.capabilities, self._ceiling)
             if missing:
@@ -131,7 +156,12 @@ class StagedExtensionAPI:
         self._providers.append(provider)
 
     def register_skill_root(self, path: Path) -> None:
-        self._skill_roots.append(Path(path))
+        root = Path(path)
+        if self._package_dir is not None:
+            root = _inside(self._package_dir, root)
+            if self._package_digest:
+                self._skill_guards[str(root)] = (self._package_dir, self._package_digest)
+        self._skill_roots.append(root)
 
     def append_entry(self, key: str, value: Any) -> None:
         self._entries.setdefault(key, []).append(value)
@@ -147,6 +177,7 @@ class StagedExtensionAPI:
         self._source.commands.extend(self._commands)
         self._source.providers.extend(self._providers)
         self._source.skill_roots.extend(self._skill_roots)
+        self._source.skill_guards.update(self._skill_guards)
         self._source.subscriptions.extend(self._subscriptions)
         for key, values in self._entries.items():
             self._source.entries.setdefault(key, []).extend(values)
@@ -175,8 +206,13 @@ def load_extension(
     ui: UI,
     ceiling: list[Capability] | None = None,
     config: Mapping[str, Any] | None = None,
+    package_dir: Path | None = None,
+    package_digest: str = "",
 ) -> bool:
-    api = StagedExtensionAPI(ext_id, source=source, ui=ui, ceiling=ceiling, config=config)
+    api = StagedExtensionAPI(
+        ext_id, source=source, ui=ui, ceiling=ceiling, config=config,
+        package_dir=package_dir, package_digest=package_digest,
+    )
     try:
         module = _import_from_path(Path(path))
         setup = getattr(module, "setup", None)
@@ -204,6 +240,8 @@ def load_extensions_from_dir(
     ui: UI,
     ceiling: list[Capability] | None = None,
     config: Mapping[str, Any] | None = None,
+    package_dir: Path | None = None,
+    package_digest: str = "",
 ) -> None:
     directory = Path(directory)
     if not directory.exists():
@@ -212,9 +250,7 @@ def load_extensions_from_dir(
     for child in sorted(directory.iterdir()):
         if child.name.startswith((".", "_")):
             continue
-        if child.is_dir() and (child / "__init__.py").exists():
-            candidates.append(child)
-        elif child.suffix == ".py" and child.name != "__init__.py":
+        if (child.is_dir() and (child / "__init__.py").exists()) or (child.suffix == ".py" and child.name != "__init__.py"):
             candidates.append(child)
     for candidate in candidates:
         ext_id = f"{source.origin}:{candidate.stem}"
@@ -225,6 +261,8 @@ def load_extensions_from_dir(
             ui=ui,
             ceiling=ceiling,
             config=config,
+            package_dir=package_dir,
+            package_digest=package_digest,
         )
 
 
@@ -278,14 +316,29 @@ def read_manifest(path: Path) -> PackageManifest:
     return PackageManifest.model_validate(payload)
 
 
-def _read_prompts(package_dir: Path, patterns: list[str]) -> list[str]:
+def _read_prompts(
+    package_dir: Path, patterns: list[str], warnings: list[str] | None = None
+) -> list[str]:
+    """包内 prompts：模式不能是绝对路径或含 ``..``，命中文件（含链接）须在包内。"""
     prompts: list[str] = []
     for pattern in patterns:
+        parts = Path(str(pattern)).parts
+        if Path(str(pattern)).is_absolute() or ".." in parts:
+            if warnings is not None:
+                warnings.append(f"包 prompts 路径越界，已跳过: {pattern}")
+            continue
         for path in sorted(package_dir.glob(pattern)):
-            if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
-                text = path.read_text(encoding="utf-8", errors="replace").strip()
-                if text:
-                    prompts.append(text)
+            if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
+                continue
+            try:
+                resolved = _inside(package_dir, path)
+            except CapabilityError:
+                if warnings is not None:
+                    warnings.append(f"包 prompts 路径越界，已跳过: {path}")
+                continue
+            text = resolved.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                prompts.append(text)
     return prompts
 
 
@@ -293,8 +346,19 @@ def _load_sub_agents(package_dir: Path, source: SourceSet) -> None:
     directory = package_dir / "sub_agents"
     if not directory.exists():
         return
+    try:
+        directory = _inside(package_dir, directory)
+    except CapabilityError:
+        source.warnings.append(f"sub_agents 路径越界，已跳过: {directory}")
+        return
     for path in sorted(directory.glob("*.md")):
-        source.sub_agents[path.stem] = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            resolved = _inside(package_dir, path)
+        except CapabilityError:
+            continue
+        source.sub_agents[path.stem] = resolved.read_text(
+            encoding="utf-8", errors="replace"
+        )
 
 
 class RuntimeAssembler:
@@ -349,8 +413,12 @@ class RuntimeAssembler:
         return source
 
     def _extension_config(self) -> dict[str, Any]:
-        """传给内置扩展的公开配置；密钥只能经 ctx.secret() 获取。"""
-        return {key: value for key, value in self.config.raw.items() if key != "secrets"}
+        """传给内置扩展的公开配置；密钥只能经 ctx.secret() 获取。
+
+        递归剥离：agent.api_key、channels 凭据、MCP headers 明文值等都不进
+        扩展 config；纯 ``${VAR}``/``env:`` 引用保留（MCP 运行期展开）。
+        """
+        return strip_secrets_from_config(self.config.raw, secret_values(self.config))
 
     def _learned_source(self) -> SourceSet:
         source = SourceSet(name="learned", origin="learned", priority=PRIORITY_LEARNED)
@@ -366,6 +434,14 @@ class RuntimeAssembler:
             (self.home / "packages", "user"),
             (self.project_root / "capabilities", "repo"),
         ]
+        # 随包分发的内置能力（仓库 capabilities/ 或 wheel 的 _bundled/capabilities）：
+        # 与用户项目自己的 capabilities/ 区分——前者是产品的一部分、默认信任，
+        # 后者是不可信仓库代码、走 hash trust。project_root 恰为仓库根时两者相同，不重复加载。
+        bundled_caps = bundled_path("capabilities")
+        if bundled_caps.is_dir() and bundled_caps.resolve() != (self.project_root / "capabilities").resolve():
+            roots.append((bundled_caps, "builtin"))
+        elif bundled_caps.is_dir():
+            roots = [(p, "builtin" if s == "repo" else s) for p, s in roots]
         sources: list[SourceSet] = []
         for directory, scope in discover_packages(roots):
             source = self._load_package(directory, scope)
@@ -389,9 +465,15 @@ class RuntimeAssembler:
         source = SourceSet(
             name="project", origin="project", priority=PRIORITY_PROJECT, strategy=Strategy()
         )
-        load_extensions_from_dir(directory / "extensions", source=source, ui=self.ui)
-        # 允许运行期新增项目技能；索引会在目录变化后自动刷新。
-        source.skill_roots.append(directory / "skills")
+        digest = self.trust.hash_of(directory)
+        load_extensions_from_dir(
+            directory / "extensions", source=source, ui=self.ui,
+            package_dir=directory, package_digest=digest,
+        )
+        # 项目技能刷新时复核批准 hash：内容变了跳过，需重新 trust（与包一致）
+        skills_root = directory / "skills"
+        source.skill_roots.append(skills_root)
+        source.skill_guards[str(skills_root)] = (directory, digest)
         return source
 
     def _load_package(self, directory: Path, scope: str) -> SourceSet | None:
@@ -416,7 +498,11 @@ class RuntimeAssembler:
             info.error = str(exc)
             self.warnings.append(f"包哈希失败，已跳过: {manifest.name} -> {exc}")
             return None
-        if info.trusted:
+        if scope == "builtin":
+            # 内置包随产品分发（与 kernel 代码同等信任）；用户/项目包仍走 hash trust。
+            info.trusted = True
+            info.trust_source = "builtin"
+        elif info.trusted:
             info.trust_source = "trust.json"
         elif (
             scope == "repo"
@@ -439,28 +525,36 @@ class RuntimeAssembler:
             return None
 
         base = {
+            "builtin": PRIORITY_BUILTIN,
             "user": PRIORITY_USER,
             "repo": PRIORITY_REPO,
             "project": PRIORITY_PROJECT,
         }.get(scope, PRIORITY_USER)
+        # priority 只在所属 scope 的带宽内排序（各 scope 相隔 1000）：包不能靠
+        # 写一个大 priority 跨 scope 覆盖 project/learned/builtin 的工具与技能。
+        priority = max(0, min(int(manifest.priority or 0), 999))
+        if priority != manifest.priority:
+            self.warnings.append(
+                f"包 {manifest.name} 的 priority={manifest.priority} 超出 scope 内范围，"
+                f"已钳制为 {priority}"
+            )
         source = SourceSet(
             name=f"package:{manifest.name}",
             origin=f"package:{manifest.name}",
-            priority=base + manifest.priority,
+            priority=base + priority,
             strategy=Strategy(),
         )
         ceiling = parse_capabilities(manifest.permissions.capabilities)
         try:
             for entry in manifest.resources.extensions:
-                target = (directory / entry).resolve()
                 # relative_to 而不是字符串前缀：``../foo-evil/x`` 会解析成兄弟目录，
                 # 前缀匹配放得过
-                try:
-                    target.relative_to(directory.resolve())
-                except ValueError:
-                    raise CapabilityError(f"资源路径越界: {entry}") from None
+                target = _inside(directory, directory / entry)
                 if target.is_dir():
-                    load_extensions_from_dir(target, source=source, ui=self.ui, ceiling=ceiling)
+                    load_extensions_from_dir(
+                        target, source=source, ui=self.ui, ceiling=ceiling,
+                        package_dir=directory, package_digest=info.digest,
+                    )
                 elif target.suffix == ".py":
                     load_extension(
                         target,
@@ -468,14 +562,19 @@ class RuntimeAssembler:
                         source=source,
                         ui=self.ui,
                         ceiling=ceiling,
+                        package_dir=directory,
+                        package_digest=info.digest,
                     )
             if source.entries.get("__capability_violation__"):
                 raise CapabilityError("; ".join(source.entries["__capability_violation__"]))
             for entry in manifest.resources.skills:
-                target = (directory / entry).resolve()
+                target = _inside(directory, directory / entry)
                 if target.is_dir():
                     source.skill_roots.append(target)
-            prompts = _read_prompts(directory, list(manifest.resources.prompts))
+                    source.skill_guards[str(target)] = (directory, info.digest)
+            prompts = _read_prompts(
+                directory, list(manifest.resources.prompts), self.warnings
+            )
             if prompts:
                 source.strategy.prompts.extend(prompts)
             _load_sub_agents(directory, source)

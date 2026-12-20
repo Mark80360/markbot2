@@ -35,7 +35,8 @@ def settings(channel_path, tmp_path):
         state_dir=tmp_path / "state",
         session_db=tmp_path / "weixin.db",
         media_dir=tmp_path / "media",
-        allow_from=(),
+        allow_from=("u1",),
+        media_roots=(tmp_path,),
         markbot_url="http://127.0.0.1:8787",
         markbot_timeout_s=10.0,
         poll_timeout_s=35,
@@ -153,7 +154,7 @@ def test_local_media_extraction_skips_code(channel_path, tmp_path):
     picture = tmp_path / "shot.png"
     picture.write_bytes(b"png")
     assert common.extract_local_media(f"```\n![图]({picture})\n```") == []
-    assert common.extract_local_media(f"![图]({picture})") == [str(picture.resolve())]
+    assert common.extract_local_media(f"![图]({picture})", (tmp_path,)) == [str(picture.resolve())]
     assert str(picture) not in common.strip_local_media_markdown(f"![图]({picture})")
 
 

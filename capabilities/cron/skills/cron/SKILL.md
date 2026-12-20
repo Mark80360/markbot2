@@ -1,5 +1,6 @@
 ---
 name: cron
+allowed-tools: [cron]
 description: 创建、查看和管理定时任务；任务到点后由同一个 Agent 执行，可只归档或发回聊天。
 ---
 

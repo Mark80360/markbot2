@@ -96,12 +96,29 @@ class CaseResult:
 
 
 def load_cases(directory: Path) -> list[CodingCase]:
+    # fail-fast：坏 case 静默跳过会缩小分母、让门禁假绿（与 optimizer 回归集一致）
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise ValueError(f"评测集目录不存在: {directory}")
     cases: list[CodingCase] = []
-    for case_dir in sorted(Path(directory).iterdir() if Path(directory).is_dir() else []):
-        spec_path = case_dir / "case.yaml"
-        if not spec_path.is_file() or not (case_dir / "repo").is_dir():
+    seen: set[str] = set()
+    for case_dir in sorted(directory.iterdir()):
+        if not case_dir.is_dir():
             continue
-        spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+        spec_path = case_dir / "case.yaml"
+        if not spec_path.is_file():
+            raise ValueError(f"评测用例缺 case.yaml: {case_dir}")
+        if not (case_dir / "repo").is_dir() and not (case_dir / "site").is_dir():
+            raise ValueError(f"评测用例缺 repo/site 目录: {case_dir}")
+        if case_dir.name in seen:
+            raise ValueError(f"评测用例重名: {case_dir.name}")
+        seen.add(case_dir.name)
+        try:
+            spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ValueError(f"评测用例 YAML 损坏 {spec_path}: {exc}") from exc
+        if not isinstance(spec, dict):
+            raise ValueError(f"评测用例不是映射: {spec_path}")
         cases.append(
             CodingCase(
                 name=case_dir.name,
@@ -113,7 +130,12 @@ def load_cases(directory: Path) -> list[CodingCase]:
                 timeout_s=float(spec.get("timeout_s") or 900),
             )
         )
-    return [case for case in cases if case.prompt]
+    empty = [case.name for case in cases if not case.prompt]
+    if empty:
+        raise ValueError(f"评测用例缺 prompt: {', '.join(empty)}")
+    if not cases:
+        raise ValueError(f"评测集为空: {directory}")
+    return cases
 
 
 def _snapshot(root: Path) -> dict[str, str]:
@@ -199,7 +221,7 @@ async def run_case(
         )
         try:
             result = await asyncio.wait_for(kernel.run(case.prompt, archive=False), timeout=case.timeout_s)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return CaseResult(case.name, False, "Agent 超时", seconds=time.monotonic() - started)
         finally:
             await kernel.shutdown(archive=False)
@@ -348,7 +370,14 @@ def eval_command(argv: list[str]) -> int:
     if suite not in SUITES:
         print(f"error: 未知评测集 {suite}（当前支持 coding、browser；回归集用 markbot optimize --dry-run）", file=sys.stderr)
         return 2
-    directory = Path(_flag(argv, "--cases") or Path.cwd() / "evals" / suite)
+    _cases_flag = _flag(argv, "--cases")
+    if _cases_flag:
+        directory = Path(_cases_flag)
+    else:
+        from markbot._resources import bundled_path
+
+        local = Path.cwd() / "evals" / suite
+        directory = local if local.is_dir() else bundled_path("evals", suite)
     results = _run_suite(suite, argv, directory)
     if results is None:
         return 2
@@ -373,7 +402,15 @@ def eval_command(argv: list[str]) -> int:
         warnings.append(describe_flips(record, flips))
     if "--baseline" in argv:
         gating = True
-        problems += baseline_failures(record, load_baselines(Path(_flag(argv, "--baseline") or "evals/baselines.json")))
+        _baseline_flag = _flag(argv, "--baseline")
+        if _baseline_flag:
+            _baseline_path = Path(_baseline_flag)
+        else:
+            from markbot._resources import bundled_path
+
+            _local_baseline = Path("evals/baselines.json")
+            _baseline_path = _local_baseline if _local_baseline.is_file() else bundled_path("evals", "baselines.json")
+        problems += baseline_failures(record, load_baselines(_baseline_path))
     if "--min-ratio" in argv:
         gating = True
         floor = float(_flag(argv, "--min-ratio", "1") or 1)

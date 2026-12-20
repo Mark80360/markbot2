@@ -9,11 +9,8 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-from urllib.parse import unquote
 
 # 日志直接复用主 agent 的 gateway_log，不另起一套
 try:
@@ -21,6 +18,21 @@ try:
 except ImportError:  # 未 `pip install -e .` 时回退到仓库源码
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
     from markbot.kernel import gateway_log
+
+# 共享逻辑在 channels/_shared.py（两渠道共用，避免各写一份）
+_CHANNELS_DIR = str(Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in sys.path:
+    sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import content_preview as _preview
+from _shared import deep_merge as _deep_merge
+from _shared import failure_text
+from _shared import secret_ref as _secret_ref
+from _shared import string_list as _string_list
+
+__all__ = ["_preview", "_deep_merge", "failure_text", "_secret_ref", "_string_list"]
+
+# 配置/预览小工具实现在 _shared（去重），这里 re-export 供同渠道模块按旧名导入
 
 
 def _register_channel_secrets(*values: str) -> None:
@@ -140,41 +152,7 @@ def _auth_token() -> str:
     return local_auth.load_or_create_token(markbot_home())
 
 
-def _preview(text: str, limit: int = 60) -> str:
-    flat = re.sub(r"\s+", " ", text or "").strip()
-    if len(flat) <= limit:
-        return flat
-    return f"{flat[:limit]}…(共{len(flat)}字)"
-
-
 # ---------------------------------------------------------------- 配置小工具
-def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
-    for key, value in overlay.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _deep_merge(out[key], value)
-        else:
-            out[key] = value
-    return out
-
-
-def _secret_ref(value: Any) -> str:
-    """``env:NAME`` 从环境变量读取，其余原样返回。"""
-    text = "" if value is None else str(value)
-    if text.startswith("env:"):
-        return os.environ.get(text[4:].strip(), "")
-    return text
-
-
-def _string_list(value: Any) -> tuple[str, ...]:
-    """allow_from 既支持 TOML 数组，也支持逗号分隔字符串。"""
-    if isinstance(value, str):
-        items = value.split(",")
-    elif isinstance(value, list):
-        items = [str(item) for item in value]
-    else:
-        return ()
-    return tuple(item.strip() for item in items if item.strip())
 
 
 # ---------------------------------------------------------------- 出站文本
@@ -241,92 +219,16 @@ def split_weixin_message(
 
 
 # ---------------------------------------------------------------- 本地媒体引用
-_LOCAL_MEDIA_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
-# 围栏代码块与行内代码：里面的 ![](路径) 只是示例，不能当真实媒体
-_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
+# 实现在 channels/_shared.py（出站白名单：media_dir + workspace + 已登记项目，
+# 扩展名/大小上限、符号链接逃逸拒绝），这里只绑定 markbot_home。
+from _shared import extract_local_media as _shared_extract
+from _shared import strip_local_media_markdown as _shared_strip
 
 
-def _resolve_local_media(raw: str) -> Path | None:
-    """把 Markdown 链接目标解析成本地文件；不是已存在的本地文件时返回 None。"""
-    raw = raw.strip().strip("<>")
-    if raw.startswith(("http://", "https://", "data:")):
-        return None
-    raw = unquote(raw[len("file://") :]) if raw.startswith("file://") else unquote(raw)
-    candidate = Path(raw).expanduser()
-    candidates = [candidate]
-    if not candidate.is_absolute():
-        candidates = [Path.cwd() / candidate, markbot_home() / candidate]
-    for path in candidates:
-        try:
-            if path.is_file():
-                return path.resolve()
-        except OSError:
-            continue
-    return None
+def extract_local_media(text: str, roots=None) -> list[str]:
+    """从回复 Markdown 里提取允许发送的本地文件（白名单校验见 _shared）。"""
+    return _shared_extract(text, roots, home=markbot_home())
 
 
-def _iter_local_media_refs(text: str):
-    """遍历文本里指向本地文件的 Markdown 引用，产出 (match, resolved_path)。"""
-    if not text:
-        return
-    code_spans = [(m.start(), m.end()) for m in _CODE_SPAN_RE.finditer(text)]
-    for match in _LOCAL_MEDIA_RE.finditer(text):
-        if any(start <= match.start() < end for start, end in code_spans):
-            continue
-        path = _resolve_local_media(match.group(1))
-        if path is not None:
-            yield match, path
-
-
-def extract_local_media(text: str) -> list[str]:
-    """从回复的 Markdown 图片/链接里提取已存在的本地文件，作为出站媒体。"""
-    found: list[str] = []
-    for _match, path in _iter_local_media_refs(text):
-        resolved = str(path)
-        if resolved not in found:
-            found.append(resolved)
-    return found
-
-
-def strip_local_media_markdown(text: str, *, only: Iterable[str] | None = None) -> str:
-    """删除已作为微信媒体单独发送的本地图片/文件 Markdown 引用。
-
-    只处理指向存在本地文件的引用，http(s)/data 图片与代码块内示例保持原样；
-    ``only`` 给定时只删这些路径（通常是发送成功的媒体），其余保留成文本回退。
-    """
-    if not text:
-        return text
-    keep = None if only is None else {str(Path(item).resolve()) for item in only}
-    targets = [
-        match for match, path in _iter_local_media_refs(text) if keep is None or str(path) in keep
-    ]
-    for match in reversed(targets):
-        start, end = match.start(), match.end()
-        line_start = text.rfind("\n", 0, start) + 1
-        line_end = text.find("\n", end)
-        if line_end == -1:
-            line_end = len(text)
-        before = text[line_start:start]
-        after = text[end:line_end]
-        if not before.strip() and not after.strip():
-            cut_end = line_end + 1 if line_end < len(text) else line_end
-            prefix, suffix = text[:line_start], text[cut_end:]
-            if prefix.endswith("\n") and suffix.startswith("\n"):
-                suffix = suffix[1:]
-            text = prefix + suffix
-        else:
-            text = text[:start] + text[end:]
-    return text
-
-
-def failure_text(exc: Exception, elapsed: float) -> str:
-    """失败时给用户的回复：超时单独说明，其余带上异常类型，避免“只显示空白错误”。"""
-    detail = str(exc).strip()
-    if isinstance(exc, TimeoutError) or "timed out" in detail.lower():
-        return (
-            f"处理失败：模型服务响应超时（已等待 {elapsed:.0f} 秒）。\n"
-            "请检查模型服务是否可用，详情见服务端日志。"
-        )
-    if not detail:
-        return f"处理失败：{type(exc).__name__}"
-    return f"处理失败：{type(exc).__name__}: {detail}"
+def strip_local_media_markdown(text: str, *, only=None) -> str:
+    return _shared_strip(text, only=only, home=markbot_home())

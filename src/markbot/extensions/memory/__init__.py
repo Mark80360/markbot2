@@ -2,7 +2,9 @@
 
 目标目录在 workspace 之外，权限策略无法用相对路径表达；实际约束由
 ``markbot.memory.store`` 的白名单（``optimizer.gate.allowed_path``）、容量检查
-与写后校验承担，因此这里不声明 fs 能力。
+与写后校验承担。工具声明 ``ui`` 能力（无能力工具 fail-closed 时不被误杀，
+只读工具另标 ``safe_readonly=True``）；strict 档位下
+记忆只读：remember/forget 在 handler 层直接拒绝。
 """
 
 from __future__ import annotations
@@ -89,6 +91,10 @@ def _journal(ctx) -> Journal | None:
     return Journal(store.root.parent) if store is not None else None
 
 
+def _strict(ctx) -> bool:
+    return str(getattr(getattr(ctx, "policy", None), "profile", "") or "") == "strict"
+
+
 def _memory_off(ctx) -> bool:
     metadata = getattr(ctx.session, "metadata", None) or {}
     return str(metadata.get("memory", "")).lower() == "off"
@@ -158,6 +164,8 @@ def setup(api: ExtensionAPI) -> None:
     search_max_chars = _search_limit(config)
 
     async def remember(ctx, args: RememberIn) -> ToolResult:
+        if _strict(ctx):
+            return ToolResult.error("strict 模式下长期记忆只读，禁止写入", denied=True)
         if _memory_off(ctx):
             _logger.info("记忆写入被拒绝 reason=session_off session=%s", _session_id(ctx))
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
@@ -284,6 +292,8 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult(content=f"{page['path']}\n\n{page['text']}", details=page)
 
     async def forget(ctx, args: ForgetIn) -> ToolResult:
+        if _strict(ctx):
+            return ToolResult.error("strict 模式下长期记忆只读，禁止删除", denied=True)
         if _memory_off(ctx):
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
         store = _store(ctx)
@@ -359,6 +369,7 @@ def setup(api: ExtensionAPI) -> None:
             ),
             params=RememberIn,
             handler=remember,
+            capabilities=frozenset({"ui"}),
         )
     )
     api.register_tool(
@@ -367,6 +378,8 @@ def setup(api: ExtensionAPI) -> None:
             description="检索已沉淀的长期记忆与 wiki 页，返回命中路径与片段",
             params=SearchIn,
             handler=search,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
     api.register_tool(
@@ -375,6 +388,8 @@ def setup(api: ExtensionAPI) -> None:
             description="读取一页长期记忆的完整正文（wiki 页或常驻记忆）；memory_search 只返回片段",
             params=ReadIn,
             handler=read,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
     api.register_tool(
@@ -383,6 +398,7 @@ def setup(api: ExtensionAPI) -> None:
             description="删除常驻记忆条目，或删除整个 wiki 页（删除页面需要用户确认）",
             params=ForgetIn,
             handler=forget,
+            capabilities=frozenset({"ui"}),
         )
     )
     api.register_tool(
@@ -391,6 +407,8 @@ def setup(api: ExtensionAPI) -> None:
             description="查看长期记忆规模与路径，判断是否需要整理",
             params=EmptyIn,
             handler=status,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
 

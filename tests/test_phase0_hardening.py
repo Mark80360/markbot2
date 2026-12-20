@@ -274,7 +274,7 @@ def test_project_settings_cannot_smuggle_plaintext_secrets(tmp_path, monkeypatch
         '[agent]\napi_key = "sk-project-should-not-leak"\n', encoding="utf-8"
     )
     cfg = load_config(home=home, project_root=project)
-    assert cfg.agent.api_key == "sk-project-should-not-leak"  # 项目覆盖仍然生效
+    assert cfg.agent.api_key == ""  # 项目白名单：api_key 只能用户配置，已忽略
     with pytest.raises(PlaintextSecretsError) as info:
         enforce_secret_policy(cfg)
     message = str(info.value)
@@ -343,7 +343,7 @@ def test_sync_handler_timeout_is_enforced(make_kernel):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="slow_sync", description="慢", params=Empty, handler=slow, timeout_s=0.3)
+        Tool(name="slow_sync", description="慢", params=Empty, handler=slow, timeout_s=0.3, safe_readonly=True)
     )
     started = time.monotonic()
     result = asyncio.run(kernel.run("跑慢工具"))
@@ -368,6 +368,7 @@ def test_sync_handler_still_works(make_kernel):
             description="快",
             params=Empty,
             handler=lambda ctx, args: ToolResult(content="quick-ok"),
+            safe_readonly=True,
         )
     )
     result = asyncio.run(kernel.run("跑快工具"))

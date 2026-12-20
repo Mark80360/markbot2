@@ -6,7 +6,7 @@ license = "MIT"
 priority = 80
 
 [permissions]
-capabilities = []
+capabilities = ["exec:tmux", "exec:bash", "fs.read:./**", "fs.write:./**"]
 
 [resources]
 extensions = []

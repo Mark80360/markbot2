@@ -13,5 +13,7 @@ from typing import Any
 PROCS: dict[str, Any] = {}
 PROCS_LOCK = threading.Lock()
 PROC_COUNTER = itertools.count(1)
+# process_start 预留名额（检查上限与登记进程之间不被并发穿透）
+PROC_RESERVED = [0]
 
-__all__ = ["PROCS", "PROCS_LOCK", "PROC_COUNTER"]
+__all__ = ["PROCS", "PROCS_LOCK", "PROC_COUNTER", "PROC_RESERVED"]

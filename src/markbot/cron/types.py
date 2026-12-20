@@ -38,7 +38,7 @@ def ms_to_iso(value: int | None) -> str:
     return datetime.fromtimestamp(value / 1000).astimezone().isoformat(timespec="seconds")
 
 
-def describe_schedule(schedule: "CronSchedule") -> str:
+def describe_schedule(schedule: CronSchedule) -> str:
     if schedule.kind == "at":
         return f"一次性 @ {ms_to_iso(schedule.at_ms)}"
     if schedule.kind == "every":
@@ -69,7 +69,7 @@ class CronSchedule:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CronSchedule":
+    def from_dict(cls, data: dict[str, Any]) -> CronSchedule:
         kind = str(data.get("kind") or "every")
         if kind not in ("at", "every", "cron"):
             kind = "every"
@@ -105,7 +105,7 @@ class CronPayload:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CronPayload":
+    def from_dict(cls, data: dict[str, Any]) -> CronPayload:
         delivery = str(data.get("delivery") or "none")
         if delivery not in ("none", "channel"):
             delivery = "none"
@@ -141,7 +141,7 @@ class CronRun:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CronRun":
+    def from_dict(cls, data: dict[str, Any]) -> CronRun:
         return cls(
             run_id=str(data.get("run_id") or new_run_id()),
             started_at_ms=int(data.get("started_at_ms") or 0),
@@ -171,7 +171,7 @@ class CronJobState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CronJobState":
+    def from_dict(cls, data: dict[str, Any]) -> CronJobState:
         history = [
             CronRun.from_dict(item)
             for item in (data.get("history") or [])
@@ -215,7 +215,7 @@ class CronJob:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CronJob":
+    def from_dict(cls, data: dict[str, Any]) -> CronJob:
         return cls(
             id=str(data.get("id") or new_job_id()),
             name=str(data.get("name") or data.get("id") or "未命名任务"),

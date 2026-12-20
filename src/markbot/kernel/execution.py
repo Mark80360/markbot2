@@ -24,6 +24,11 @@ from markbot.kernel.paths import PathGuard
 logger = logging.getLogger("markbot.execution")
 
 _GLOB_CHARS = frozenset("*?[")
+# 文件整读上限：read_file 分页也先经这里整读，超限明确报错而不是吃光内存
+MAX_READ_BYTES = 8 << 20
+# glob/list_dir 扫描上限：匹配很少时也不能把整个文件树走完
+MAX_SCAN_ENTRIES = 50_000
+MAX_LIST_LIMIT = 1_000
 
 
 def _split_glob(pattern: str) -> tuple[str, str]:
@@ -87,8 +92,8 @@ class LocalExecution:
         except PermissionError as exc:
             raise PermissionError(f"{exc}（原始路径: {raw}）") from exc
 
-    def read_text(self, raw: str) -> str:
-        return self.resolve(raw).read_text(encoding="utf-8", errors="replace")
+    def read_text(self, raw: str, *, max_bytes: int = MAX_READ_BYTES) -> str:
+        return self.read_bytes(raw, max_bytes=max_bytes).decode("utf-8", errors="replace")
 
     def write_text(self, raw: str, content: str, *, create_dirs: bool = True) -> Path:
         """原子写入（临时文件 + ``os.replace``）：写到一半崩溃不会留下半个文件（ADR 0012）。
@@ -102,8 +107,17 @@ class LocalExecution:
         return path
 
     # ---- 以下为 v0.x 兼容新增的可选方法：扩展应先 ``getattr`` 判断（ADR 0012）
-    def read_bytes(self, raw: str) -> bytes:
-        return self.resolve(raw).read_bytes()
+    def read_bytes(self, raw: str, *, max_bytes: int = MAX_READ_BYTES) -> bytes:
+        path = self.resolve(raw)
+        limit = max(1, int(max_bytes))
+        with path.open("rb") as fh:
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(
+                f"文件过大: {raw} 超过整读上限 {limit} 字节；"
+                "请用 shell 分段读取（head/tail/sed）或缩小范围"
+            )
+        return data
 
     def write_bytes(self, raw: str, data: bytes, *, create_dirs: bool = True) -> Path:
         path = self.resolve(raw, write=True)
@@ -154,7 +168,13 @@ class LocalExecution:
         )
 
     def list_dir(self, raw: str, *, limit: int = 200) -> list[Path]:
-        return sorted(self.resolve(raw).iterdir())[:limit]
+        limit = max(1, min(int(limit), MAX_LIST_LIMIT))
+        entries: list[Path] = []
+        for entry in self.resolve(raw).iterdir():
+            entries.append(entry)
+            if len(entries) >= MAX_SCAN_ENTRIES:
+                break
+        return sorted(entries)[:limit]
 
     def glob(self, pattern: str, *, limit: int = 200) -> list[str]:
         """按 glob 模式查找文件。
@@ -173,8 +193,13 @@ class LocalExecution:
             base, rel = self.root, text.replace("\\", "/")
         if not rel or not base.is_dir():
             return []
+        limit = max(1, min(int(limit), MAX_LIST_LIMIT))
         matches: list[str] = []
+        scanned = 0
         for path in base.glob(rel):
+            scanned += 1
+            if scanned > MAX_SCAN_ENTRIES:
+                break
             try:
                 resolved = path.resolve()
             except (OSError, RuntimeError):

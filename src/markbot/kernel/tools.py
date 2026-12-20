@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -222,8 +223,18 @@ class SessionToolCatalog:
         }
 
 
+class ToolCancelled(RuntimeError):
+    """工具已被超时/回合取消标记；同步 handler 应尽快停止副作用并返回。"""
+
+
 class KernelToolContext:
-    """实现 ``markbot.api.ToolContext``。"""
+    """实现 ``markbot.api.ToolContext``。
+
+    取消标记：同步 handler 跑在守护线程里，超时后线程无法强杀。Loop
+    超时/取消时调用 :meth:`cancel`，handler 可轮询 ``cancelled`` 或在
+    副作用前调用 :meth:`check_cancelled` 及时停手，避免超时后仍在
+    写文件/发请求而调用方以为它没执行。
+    """
 
     def __init__(
         self,
@@ -252,6 +263,18 @@ class KernelToolContext:
         )
         self._secrets = secrets or {}
         self._ui = ui or NullUI()
+        self._cancel_event = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise ToolCancelled("工具已被取消（超时或回合中断），停止执行")
 
     async def run_subagent(
         self, prompt: str, *, tools: list[str], max_steps: int = 20, label: str = "sub"
@@ -292,6 +315,7 @@ __all__ = [
     "Conflict",
     "KernelToolContext",
     "SessionToolCatalog",
+    "ToolCancelled",
     "ToolRegistry",
     "tool_summary",
 ]

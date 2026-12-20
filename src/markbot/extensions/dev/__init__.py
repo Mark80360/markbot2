@@ -5,8 +5,11 @@
 - ``run_checks``：运行 lint / 类型检查。命令来自 ``[dev] checks``，没有配置时按项目文件自动识别
   （ruff、mypy、pyright、eslint、tsc）。
 
-命令由工具在执行前按 ``run_command`` 同样的规则做权限检查（放行名单、确认、受保护路径、strict 档位），
-因此工具本身不声明 exec 能力。每次运行都记为一次「验证」，供「改了代码要验证」的提醒使用。
+命令由工具在执行前按 ``run_command`` 同样的规则做权限检查（放行名单、确认、受保护路径、strict 档位）；
+工具声明 ``exec:*``（``confirm_exec=False``，确认由影子检查完成，不重复询问），
+权限策略缺失时 fail-closed 拒绝。自动识别的命令以 argv 形式经 ``exec_argv``
+执行（路径参数不拼 shell 字符串）；用户/配置给出的命令仍走 shell + 影子检查。
+每次运行都记为一次「验证」，供「改了代码要验证」的提醒使用。
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -43,11 +47,17 @@ _SHADOW = Tool(
 
 
 async def _authorize(ctx, command: str) -> ToolResult | None:
-    """按 run_command 的规则检查命令；拒绝或用户未确认时返回错误结果。"""
+    """按 run_command 的规则检查命令；拒绝或用户未确认时返回错误结果。
+
+    fail-closed：没有权限策略/检查函数时拒绝执行，不能默认放行。
+    """
     policy = getattr(ctx, "policy", None)
     check = getattr(policy, "check", None)
     if not callable(check):
-        return None
+        return ToolResult.error(
+            "permission denied: 当前环境没有权限策略，已按 fail-closed 拒绝执行验证命令",
+            denied=True,
+        )
     decision = check(_SHADOW, {"command": command})
     if not decision.allowed:
         return ToolResult.error(f"permission denied: {decision.reason}", denied=True)
@@ -77,7 +87,8 @@ def _python(root: Path) -> str:
 
 
 def _quote(text: str) -> str:
-    return f'"{text}"' if " " in text else text
+    # shlex.quote 做 POSIX 安全引用：空格/引号/$()/反引号都不能逃逸成新命令
+    return shlex.quote(text)
 
 
 def _tool(root: Path, name: str) -> str:
@@ -126,6 +137,59 @@ def detect_tests(root: Path, paths: list[str]) -> tuple[str, str] | None:
     if (root / "Cargo.toml").exists():
         return "cargo", f"cargo test {targets}".strip()
     return None
+
+
+def _python_argv(root: Path) -> str:
+    for candidate in (root / ".venv" / "Scripts" / "python.exe", root / ".venv" / "bin" / "python",
+                      root / "venv" / "Scripts" / "python.exe", root / "venv" / "bin" / "python"):
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which("python") or shutil.which("python3") or sys.executable
+
+
+def _tool_argv(root: Path, name: str) -> str:
+    for candidate in (root / ".venv" / "Scripts" / f"{name}.exe", root / ".venv" / "bin" / name,
+                      root / "node_modules" / ".bin" / name):
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which(name) or name
+
+
+def detect_tests_argv(root: Path, paths: list[str]) -> tuple[str, list[str]] | None:
+    """自动识别测试命令的 argv 形式（不经 shell，路径参数原样传递）。"""
+    detected = detect_tests(root, [])
+    if detected is None:
+        return None
+    framework = detected[0]
+    if framework == "pytest":
+        return framework, [
+            _python_argv(root), "-m", "pytest", "-q", "-rfE", "--tb=short",
+            "--color=no", "-p", "no:cacheprovider", *paths,
+        ]
+    if framework in {"jest", "vitest"}:
+        runner = "pnpm" if (root / "pnpm-lock.yaml").exists() else (
+            "yarn" if (root / "yarn.lock").exists() else "npm"
+        )
+        argv = [shutil.which(runner) or runner, "test"]
+        if paths:
+            argv += ["--", *paths]
+        return framework, argv
+    if framework == "go":
+        return framework, [shutil.which("go") or "go", "test", *(paths or ["./..."])]
+    if framework == "cargo":
+        return framework, [shutil.which("cargo") or "cargo", "test", *paths]
+    return None
+
+
+def detect_checks_argv(root: Path) -> list[list[str]]:
+    """自动识别检查命令的 argv 形式。"""
+    commands: list[list[str]] = []
+    for command in detect_checks(root):
+        parts = shlex.split(command)
+        if parts:
+            parts[0] = _tool_argv(root, Path(parts[0]).name)
+            commands.append(parts)
+    return commands
 
 
 def detect_checks(root: Path) -> list[str]:
@@ -240,7 +304,7 @@ class RunTestsIn(BaseModel):
         description="测试命令；留空自动识别（pytest / npm test / go test / cargo test）",
         json_schema_extra={"x-markbot-role": "command"},
     )
-    paths: list[str] = Field(default_factory=list, description="只运行这些测试文件/目录（自动识别时使用）")
+    paths: list[str] = Field(default_factory=list, description="只运行这些测试文件/目录（自动识别时使用）", json_schema_extra={"x-markbot-role": "path"})
     timeout_s: float = Field(default=600, ge=10, le=1800)
 
 
@@ -256,6 +320,30 @@ def _dev_config(config: Any) -> dict[str, Any]:
     return dev if isinstance(dev, dict) else {}
 
 
+def _bad_test_paths(root: Path, paths: list[str]) -> str | None:
+    for raw in paths:
+        if not raw.strip() or raw.startswith("-") or any(ch in raw for ch in "\n\r\x00"):
+            return f"非法测试路径: {raw!r}"
+        # go 包模式 ./... 等不落盘校验；其余路径必须在工作区内
+        if raw.endswith("/...") or raw == "./...":
+            continue
+        target = Path(raw)
+        resolved = (root / target).resolve() if not target.is_absolute() else target.resolve()
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            return f"测试路径越界（不在工作区内）: {raw}"
+    return None
+
+
+async def _run(ctx, command: str, argv: list[str] | None, timeout_s: float):
+    """有 argv 且执行环境支持时不经 shell 执行；否则走 shell 字符串。"""
+    exec_argv = getattr(getattr(ctx, "env", None), "exec_argv", None)
+    if argv and callable(exec_argv):
+        return await exec_argv(argv, cwd=getattr(ctx.env, "root", None), timeout_s=timeout_s)
+    return await ctx.env.exec(command, timeout_s=timeout_s)
+
+
 def setup(api: ExtensionAPI) -> None:
     config = getattr(api, "config", None)
 
@@ -263,17 +351,22 @@ def setup(api: ExtensionAPI) -> None:
         root = Path(getattr(ctx.env, "root", os.getcwd()))
         command = args.command.strip() or str(_dev_config(config).get("test_command") or "").strip()
         framework = _framework_of(command) if command else ""
+        argv: list[str] | None = None
         if not command:
-            detected = detect_tests(root, args.paths)
-            if detected is None:
+            bad = _bad_test_paths(root, args.paths)
+            if bad:
+                return ToolResult.error(bad)
+            detected_argv = detect_tests_argv(root, args.paths)
+            if detected_argv is None:
                 return ToolResult.error(
                     "没有识别到测试框架：请直接提供 command，或在 config.toml 的 [dev] test_command 配置"
                 )
-            framework, command = detected
+            framework, argv = detected_argv
+            command = shlex.join(argv)
         denied = await _authorize(ctx, command)
         if denied is not None:
             return denied
-        result = await ctx.env.exec(command, timeout_s=args.timeout_s)
+        result = await _run(ctx, command, argv, args.timeout_s)
         output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
         if result.timed_out:
             tracking.mark_verified(ctx.session, ok=False, kind="tests", summary="timeout")
@@ -304,24 +397,29 @@ def setup(api: ExtensionAPI) -> None:
     async def run_checks(ctx, args: ChecksIn) -> ToolResult:
         root = Path(getattr(ctx.env, "root", os.getcwd()))
         commands = [c for c in args.commands if c.strip()]
+        argv_list: list[list[str] | None] = [None] * len(commands)
         if not commands:
             configured = _dev_config(config).get("checks")
             if isinstance(configured, str):
                 configured = [configured]
-            commands = [str(c) for c in (configured or []) if str(c).strip()] or detect_checks(root)
+            commands = [str(c) for c in (configured or []) if str(c).strip()]
+            argv_list = [None] * len(commands)
+            if not commands:
+                argv_list = detect_checks_argv(root)  # type: ignore[assignment]
+                commands = [shlex.join(argv) for argv in argv_list if argv]
         if not commands:
             return ToolResult.error(
                 "没有识别到检查工具：请提供 commands，或在 config.toml 的 [dev] checks 配置"
             )
         results: list[dict[str, Any]] = []
         lines: list[str] = []
-        for command in commands:
+        for command, argv in zip(commands, argv_list, strict=False):
             denied = await _authorize(ctx, command)
             if denied is not None:
                 results.append({"command": command, "ok": False, "issues": None, "denied": True})
                 lines.append(f"⛔ {command}: {denied.content}")
                 continue
-            result = await ctx.env.exec(command, timeout_s=args.timeout_s)
+            result = await _run(ctx, command, argv, args.timeout_s)
             output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
             issues = _issue_count(command, output, result.returncode)
             ok = result.returncode == 0 and not result.timed_out
@@ -351,6 +449,9 @@ def setup(api: ExtensionAPI) -> None:
             ),
             params=RunTestsIn,
             handler=run_tests,
+            capabilities=frozenset({"exec:*"}),
+            confirm_exec=False,
+            arg_roles={"paths": "path"},
             timeout_s=1900.0,
             concurrency_safe=False,
         )
@@ -361,10 +462,13 @@ def setup(api: ExtensionAPI) -> None:
             description="运行 lint / 类型检查（ruff、mypy、pyright、eslint、tsc 等）并汇总结果",
             params=ChecksIn,
             handler=run_checks,
+            capabilities=frozenset({"exec:*"}),
+            confirm_exec=False,
+            arg_roles={"commands": "command"},
             timeout_s=1900.0,
             concurrency_safe=False,
         )
     )
 
 
-__all__ = ["detect_checks", "detect_tests", "parse_test_output", "setup"]
+__all__ = ["detect_checks", "detect_checks_argv", "detect_tests", "detect_tests_argv", "parse_test_output", "setup"]

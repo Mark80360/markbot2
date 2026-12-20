@@ -58,7 +58,9 @@ class SessionStore:
                 continue
             rows.append(meta)
         rows.sort(key=lambda m: m.ended_at or m.started_at)
-        return rows[:limit] if limit else rows
+        # 取最近的 limit 个（旧实现取最旧的，优化器每轮重复看同一批老会话）；
+        # 返回顺序仍按时间升序，调用方 metas[-1] 是最新一条
+        return rows[-limit:] if limit else rows
 
     def trajectory(self, task_id: str) -> list[dict[str, Any]]:
         """会话轨迹：从 events.jsonl 投影；旧归档回退 trajectory.jsonl（ADR 0007）。"""
@@ -121,12 +123,11 @@ class AssistantAdapter:
     def validate_tree(self, tree: dict[str, str]) -> None:
         import tempfile
 
+        from markbot.optimizer.snapshots import write_tree
+
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel, text in tree.items():
-                path = root / rel
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+            root = Path(tmp) / "tree"
+            write_tree(root, tree)
             bad = illegal_paths(root)
         if bad:
             raise ValueError("学习层包含越界路径: " + ", ".join(bad))

@@ -62,7 +62,7 @@ class Supervisor:
                 try:
                     target(*args)
                     reason = "线程意外返回"
-                except Exception as exc:  # noqa: BLE001 - 守护的意义就是兜住它
+                except Exception as exc:
                     reason = f"{type(exc).__name__}: {exc}"
                     logger.exception("后台组件崩溃 component=%s", name)
                 if self._stop.is_set():
@@ -119,7 +119,7 @@ class Supervisor:
             try:
                 if component.restart is not None:
                     component.restart()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.exception("组件重启失败 component=%s", component.name)
                 component.last_error = f"重启失败: {type(exc).__name__}: {exc}"
 
@@ -137,7 +137,7 @@ class Supervisor:
         if self._on_crash is not None:
             try:
                 self._on_crash(component.name, reason)
-            except Exception:  # noqa: BLE001 - 告警失败不影响守护
+            except Exception:
                 logger.exception("组件崩溃告警失败")
 
     # ------------------------------------------------------------ 状态

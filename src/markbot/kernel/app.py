@@ -7,11 +7,11 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
 from markbot.api.events import EventName
 from markbot.api.media import image_block, user_images, vision_enabled
@@ -29,6 +29,7 @@ from markbot.kernel.loop import (
     drain_injections,
     format_injection,
 )
+from markbot.kernel.metrics import normalize_usage, usage_extras
 from markbot.kernel.model_profile import resolve_model_profile
 from markbot.kernel.permissions import PermissionPolicy
 from markbot.kernel.providers import Provider, ProviderError, build_provider, build_role_providers
@@ -45,7 +46,7 @@ from markbot.kernel.session import (
 )
 from markbot.kernel.tools import ToolRegistry
 from markbot.kernel.trust import TrustStore
-from markbot.kernel.turn import TurnContext, bind_turn, turn_workspace
+from markbot.kernel.turn import TokenBudgetLedger, TurnContext, bind_turn, turn_workspace
 
 _DOMAIN_HINTS = {
     "office": ("xlsx", "excel", "ppt", "word", "docx", "表格", "文档", "周报"),
@@ -174,6 +175,8 @@ class Kernel:
         self._sub_counter = 0
         self._turn_started: dict[str, float] = {}
         self._cancelled_tasks: set[int] = set()
+        # 每日 token 预算的并发预留（见 TokenBudgetLedger）
+        self._token_ledger = TokenBudgetLedger()
         self._wire(runtime)
         self._announce_extensions(runtime)
         self.policy = self._policy()
@@ -220,7 +223,7 @@ class Kernel:
         inject_failure: str | None = None,
         workspace: Path | None = None,
         gateway_logs: bool = False,
-    ) -> "Kernel":
+    ) -> Kernel:
         cfg = config or load_config(home=home, project_root=project_root)
         ui = ui or NullUI()
         trust = TrustStore(cfg.home, cfg.project_root)
@@ -337,6 +340,12 @@ class Kernel:
             notice_compaction=self.config.memory.notice_compaction,
             tool_result_max_chars=self.config.agent.tool_result_max_chars,
             verify_reminder=self.config.dev.verify_reminder,
+            verify_mode=self.config.dev.verify_mode,
+            verify_max_attempts=self.config.dev.verify_max_attempts,
+            dev_test_command=self.config.dev.test_command,
+            dev_checks=tuple(self.config.dev.checks or ()),
+            efficiency=self.config.efficiency,
+            routing=self.config.agent.routing,
             explore_streak_limit=int(
                 getattr(self.config.agent, "explore_streak_limit", 8) or 0
             ),
@@ -362,6 +371,7 @@ class Kernel:
             subagent=self.run_subagent,
             token_budget=token_budget,
             vision=self.describe_image,
+            role_providers=self.role_providers,
         )
 
     # ------------------------------------------------------------- 子代理
@@ -394,9 +404,11 @@ class Kernel:
             if tool.expose == "deferred":
                 tool = replace(tool, expose="direct")
             registry.register(tool, origin=self.runtime.tools.origin_of(name))
+        # label 来自工具参数：清洗后才能拼进 session_id（防 ../ 逃逸）
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", str(label or "sub")).strip("_") or "sub"
         with self._state_lock:
             self._sub_counter += 1
-            sub_id = f"{parent.id}~{label}{self._sub_counter}"
+            sub_id = f"{parent.id}~{safe_label}{self._sub_counter}"
         child = Session(
             prompt,
             session_id=sub_id,
@@ -423,6 +435,11 @@ class Kernel:
                 notice_compaction=False,
                 tool_result_max_chars=self.config.agent.tool_result_max_chars,
                 verify_reminder=self.config.dev.verify_reminder,
+                verify_mode=self.config.dev.verify_mode,
+                verify_max_attempts=self.config.dev.verify_max_attempts,
+                dev_test_command=self.config.dev.test_command,
+                dev_checks=tuple(self.config.dev.checks or ()),
+                efficiency=self.config.efficiency,
                 explore_streak_limit=int(
                     getattr(self.config.agent, "explore_streak_limit", 8) or 0
                 ),
@@ -514,7 +531,18 @@ class Kernel:
                 "max_tokens": 1500,
             }
         )
+        # 统一计量：回合累计（原始字段由 add_turn_usage 归一化）+ provider
+        # 事件（每日预算按它聚合，视觉调用不能是盲区）
         add_turn_usage(dict(reply.usage or {}))
+        usage = dict(reply.usage or {})
+        self.logs.event(
+            "provider",
+            model=str(getattr(provider, "last_used", "") or getattr(provider, "name", "-")),
+            ok=True,
+            latency_ms=0,
+            error_class=None,
+            **{**normalize_usage(usage), **usage_extras(usage)},
+        )
         return reply.text.strip()
 
     def _pick_session(
@@ -664,9 +692,18 @@ class Kernel:
                 error=blocked.block_reason or "input blocked",
             )
         budget = int(getattr(self.config.agent, "daily_token_budget", 0) or 0)
+        reservation: int | None = None
         if budget > 0:
             used = self.logs.metrics.tokens_today()
-            if used >= budget:
+            # 并发预留：已用 + 在途回合预留不超预算才准入，避免 N 个并发
+            # 回合同时通过检查后合计远超上限。估算 = 请求字符/3 + 输出上限。
+            estimate = len(request) // 3 + int(
+                getattr(self.config.agent, "max_tokens", 0) or 0
+            )
+            reservation = self._token_ledger.reserve(
+                budget=budget, used=used, estimate=estimate
+            )
+            if reservation is None:
                 self.logs.runtime_log("WARN", "今日 token 已达上限，拒绝新回合", used=used, budget=budget)
                 return TurnResult(
                     stopped_reason="budget",
@@ -676,23 +713,33 @@ class Kernel:
                     ),
                     session_id=session_id,
                 )
-        if new_session and end_previous and self._current is not None:
-            await self.end_session(archive=archive)
-        injections: queue.Queue[str] = queue.Queue()
-        with self._state_lock:
-            session, fresh = self._pick_session(
-                request,
-                new_session=new_session,
-                session_id=session_id,
-                persist_events=archive,
-                end_previous=end_previous,
+        try:
+            if new_session and end_previous and self._current is not None:
+                await self.end_session(archive=archive)
+            injections: queue.Queue[str] = queue.Queue()
+            with self._state_lock:
+                session, fresh = self._pick_session(
+                    request,
+                    new_session=new_session,
+                    session_id=session_id,
+                    persist_events=archive,
+                    end_previous=end_previous,
+                )
+                self._running[session.id] = self._running.get(session.id, 0) + 1
+                self._injections[session.id] = injections
+                task = asyncio.current_task()
+                if task is not None:
+                    self._turn_tasks[session.id] = (asyncio.get_running_loop(), task)
+                    self._turn_started[session.id] = time.time()
+        except ValueError as exc:
+            # invalid session_id 等：明确拒绝，不让异常穿出回合入口
+            self._token_ledger.release(reservation)
+            return TurnResult(
+                stopped_reason="error", error=str(exc), session_id=session_id
             )
-            self._running[session.id] = self._running.get(session.id, 0) + 1
-            self._injections[session.id] = injections
-            task = asyncio.current_task()
-            if task is not None:
-                self._turn_tasks[session.id] = (asyncio.get_running_loop(), task)
-                self._turn_started[session.id] = time.time()
+        except BaseException:
+            self._token_ledger.release(reservation)
+            raise
         try:
             return await self._drive(
                 session, fresh, request, archive, metadata, on_delta, on_event,
@@ -710,6 +757,8 @@ class Kernel:
                 else:
                     self._running[session.id] = left
             session.current_tool = None
+            # 实际用量已计入今日已用，释放预留
+            self._token_ledger.release(reservation)
 
     async def _drive(
         self,

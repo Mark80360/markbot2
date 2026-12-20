@@ -1,21 +1,25 @@
 """定时任务服务：持久化、到点触发与运行历史。
 
 只负责“什么时候跑”，不关心“怎么跑”：到点后调用 ``on_job`` 回调，由
-``markbot.cron.runner`` 复用 ``Kernel.run`` 执行。调度器线程与 HTTP 请求线程
-共享同一个 job 文件，所有读写都在锁内完成。
+``markbot.cron.runner`` 复用 ``Kernel.run`` 执行。调度器、HTTP 请求与 CLI
+是不同进程却共享同一个 job 文件：所有改写都在进程内锁 + 跨进程文件锁内
+完成（读-改-写合并、fsync 后原子替换），执行用 per-job claim 文件防重入。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import re
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from markbot.api.redaction import redact_secrets
@@ -30,6 +34,7 @@ from markbot.cron.types import (
     new_run_id,
     now_ms,
 )
+from markbot.schema.locking import learned_write_lock
 
 logger = logging.getLogger("markbot.cron")
 
@@ -37,17 +42,57 @@ CronCallback = Callable[[CronJob], Awaitable[str]]
 
 # 连续读失败达到这个次数就认为调度已停摆，健康检查标 degraded
 LOAD_FAILURE_THRESHOLD = 3
+# 上限：防止模型/注入把调度器变成刷屏或资源耗尽工具
+MAX_JOBS = 100
+MAX_MESSAGE_CHARS = 8000
+MIN_EVERY_MS = 60_000
+MAX_EVERY_MS = 366 * 24 * 3600 * 1000
+MAX_CRON_EXPR_CHARS = 128
+MAX_AT_HORIZON_MS = 5 * 366 * 24 * 3600 * 1000
+# runs/<job_id>/ 明细保留：与 jobs.json 里的 history 分开清理，避免无限膨胀
+RUNS_KEEP = 20
+RUNS_MAX_AGE_S = 30 * 24 * 3600
+# 同 job 已在另一进程执行时，本进程多久后再试（避免每轮 tick 空转）
+CLAIM_RETRY_S = 30.0
+_JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_NOTIFY_KEYS = ("url", "chat_id", "reply_to", "reply_in_thread")
 
-_SERVICE: "CronService | None" = None
+
+def _clean_notify(notify: dict[str, str] | None) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key in _NOTIFY_KEYS:
+        value = str((notify or {}).get(key) or "").strip()
+        if value:
+            if len(value) > 512:
+                raise CronError(f"notify.{key} 过长")
+            cleaned[key] = value
+    return cleaned
 
 
-def set_service(service: "CronService | None") -> None:
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+_SERVICE: CronService | None = None
+
+
+def set_service(service: CronService | None) -> None:
     """登记进程内唯一的调度服务，供 cron 工具和关闭流程使用。"""
     global _SERVICE
     _SERVICE = service
 
 
-def get_service() -> "CronService | None":
+def get_service() -> CronService | None:
     return _SERVICE
 
 
@@ -79,7 +124,7 @@ def cron_next_ms(expr: str, tz_name: str | None, base_ms: int) -> int:
     base = datetime.fromtimestamp(base_ms / 1000, tz=tz)
     try:
         nxt = croniter(expr, base).get_next(datetime)
-    except Exception as exc:  # noqa: BLE001 - croniter 的异常类型不统一
+    except Exception as exc:
         raise CronError(f"cron 表达式不合法: {expr} -> {exc}") from exc
     return int(nxt.timestamp() * 1000)
 
@@ -102,6 +147,8 @@ class CronService:
         misfire_grace_s: float = 6 * 3600.0,
         alert_after_failures: int = 2,
         on_failure: Callable[[CronJob, int, str], None] | None = None,
+        max_jobs: int = MAX_JOBS,
+        lock_timeout_s: float = 10.0,
     ) -> None:
         self.store_path = Path(store_path)
         self.on_job = on_job
@@ -120,7 +167,11 @@ class CronService:
         self.misfire_grace_s = max(0.0, float(misfire_grace_s))
         self.alert_after_failures = max(0, int(alert_after_failures))
         self.on_failure = on_failure
+        self.max_jobs = max(1, int(max_jobs))
+        self.lock_timeout_s = max(0.05, float(lock_timeout_s))
         self._inflight: dict[str, asyncio.Task[CronRun]] = {}
+        self._executing: set[str] = set()
+        self._blocked_until: dict[str, float] = {}
         self._retries: dict[str, int] = {}
 
         self._lock = threading.RLock()
@@ -138,6 +189,22 @@ class CronService:
     @property
     def store_dir(self):
         return self.store_path.parent
+
+    @contextlib.contextmanager
+    def _store_lock(self):
+        """进程内锁 + 跨进程文件锁：CLI 与 serve 同时改 jobs.json 不互相覆盖。
+
+        复用 schema 的跨进程锁实现（可重入）；锁文件为同目录 ``.jobs.lock``。
+        只包短临界区（读-改-写），执行本身不持锁。
+        """
+        with self._lock:
+            try:
+                with learned_write_lock(
+                    self.store_path.with_suffix(""), timeout_s=self.lock_timeout_s
+                ):
+                    yield
+            except TimeoutError as exc:
+                raise CronError("定时任务文件正被其它进程写入，请稍后重试") from exc
 
     def _load(self) -> list[CronJob]:
         if not self.store_path.exists():
@@ -165,20 +232,61 @@ class CronService:
         tmp = self.store_path.with_name(
             f".{self.store_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
-        tmp.write_text(text + "\n", encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, self.store_path)
+        _fsync_dir(self.store_path.parent)
 
     def _write_run(self, job: CronJob, run: CronRun) -> None:
+        if not _JOB_ID.match(job.id):
+            logger.warning("job id 不合法，跳过运行记录写入 id=%r", job.id[:40])
+            return
         target = self.store_dir / "runs" / job.id
         try:
             target.mkdir(parents=True, exist_ok=True)
             data = {"job_id": job.id, "job_name": job.name, "run": run.to_dict()}
-            (target / f"{run.run_id}.json").write_text(
-                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            path = target / f"{run.run_id}.json"
+            with path.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            _fsync_dir(target)
         except OSError:
             logger.warning("写入运行记录失败 job=%s run=%s", job.id, run.run_id)
+            return
+        self._prune_runs(job.id)
+
+    def _prune_runs(self, job_id: str | None = None) -> None:
+        """清理 runs 明细：每任务保留最近 RUNS_KEEP 条且不超 RUNS_MAX_AGE_S。
+
+        job_id 为空时扫全部目录（含已删除任务的孤儿目录，过期后整目录移除）。
+        """
+        root = self.store_dir / "runs"
+        if not root.is_dir():
+            return
+        keep = max(RUNS_KEEP, self.max_history)
+        cutoff = time.time() - RUNS_MAX_AGE_S
+        dirs = [root / job_id] if job_id else [d for d in root.iterdir() if d.is_dir()]
+        for directory in dirs:
+            try:
+                files = sorted(
+                    (f for f in directory.glob("*.json") if f.is_file()),
+                    key=lambda f: f.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for index, path in enumerate(files):
+                try:
+                    if index >= keep or path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass
+            if job_id is None:
+                with contextlib.suppress(OSError):
+                    directory.rmdir()  # 只在已空时成功
 
     # ----------------------------------------------------------------- queries
     def list_jobs(self, *, include_disabled: bool = True) -> list[CronJob]:
@@ -197,6 +305,38 @@ class CronService:
         return None
 
     # -------------------------------------------------------------------- CRUD
+    @staticmethod
+    def _validate_message(message: str) -> str:
+        text = (message or "").strip()
+        if not text:
+            raise CronError("任务内容不能为空")
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise CronError(f"任务内容过长（{len(text)} 字符，上限 {MAX_MESSAGE_CHARS}）")
+        return text
+
+    def _validate_schedule(self, schedule: CronSchedule, now: int) -> None:
+        """新建/改期时的周期与长度上限（存量任务不回溯校验，避免升级后被停用）。"""
+        if schedule.kind == "every":
+            if not schedule.every_ms or schedule.every_ms < MIN_EVERY_MS:
+                raise CronError(f"every_seconds 不能小于 {MIN_EVERY_MS // 1000} 秒")
+            if schedule.every_ms > MAX_EVERY_MS:
+                raise CronError("every_seconds 过大（上限 366 天）")
+        elif schedule.kind == "cron":
+            expr = (schedule.expr or "").strip()
+            if not expr:
+                raise CronError("cron 表达式不能为空")
+            if len(expr) > MAX_CRON_EXPR_CHARS:
+                raise CronError(f"cron 表达式过长（上限 {MAX_CRON_EXPR_CHARS} 字符）")
+            first = cron_next_ms(expr, schedule.tz, now)
+            second = cron_next_ms(expr, schedule.tz, first)
+            if second - first < MIN_EVERY_MS:
+                raise CronError(f"cron 周期不能小于 {MIN_EVERY_MS // 1000} 秒")
+        elif schedule.kind == "at":
+            if schedule.at_ms is not None and schedule.at_ms - now > MAX_AT_HORIZON_MS:
+                raise CronError("at 时间过远（上限 5 年）")
+        else:
+            raise CronError(f"未知的调度类型: {schedule.kind}")
+
     def add_job(
         self,
         *,
@@ -208,26 +348,27 @@ class CronService:
         notify: dict[str, str] | None = None,
         delete_after_run: bool | None = None,
     ) -> CronJob:
-        if not message.strip():
-            raise CronError("任务内容不能为空")
+        message = self._validate_message(message)
         now = now_ms()
+        self._validate_schedule(schedule, now)
         next_run = self._initial_next(schedule, now)
         if schedule.kind == "at" and (next_run is None or next_run <= now):
             raise CronError("at 时间已经过去")
-        if schedule.kind == "every" and not schedule.every_ms:
-            raise CronError("every_seconds 必须大于 0")
         if delivery not in ("none", "channel"):
             raise CronError("delivery 只能是 none 或 channel")
+        if session_id and (len(session_id) > 160 or ".." in session_id):
+            raise CronError("session_id 不合法")
+        clean_notify = _clean_notify(notify)
         job = CronJob(
             id=new_job_id(),
             name=(name or message).strip()[:60],
             enabled=True,
             schedule=schedule,
             payload=CronPayload(
-                message=message.strip(),
+                message=message,
                 session_id=session_id,
                 delivery=delivery,  # type: ignore[arg-type]
-                notify=dict(notify or {}),
+                notify=clean_notify,
             ),
             state=CronJobState(next_run_at_ms=next_run),
             created_at_ms=now,
@@ -236,15 +377,16 @@ class CronService:
                 schedule.kind == "at" if delete_after_run is None else delete_after_run
             ),
         )
-        with self._lock:
+        with self._store_lock():
             jobs = self._load()
+            if len(jobs) >= self.max_jobs:
+                raise CronError(f"定时任务数量已达上限（{self.max_jobs}），请先删除旧任务")
             jobs.append(job)
             self._save(jobs)
         self.wake()
         logger.info(
-            "新增定时任务 id=%s name=%s schedule=%s delivery=%s",
+            "新增定时任务 id=%s schedule=%s delivery=%s",
             job.id,
-            job.name,
             schedule.describe(),
             delivery,
         )
@@ -261,7 +403,14 @@ class CronService:
         notify: dict[str, str] | None = None,
     ) -> CronJob:
         now = now_ms()
-        with self._lock:
+        if message is not None:
+            message = self._validate_message(message)
+        if schedule is not None:
+            self._validate_schedule(schedule, now)
+        if delivery is not None and delivery not in ("none", "channel"):
+            raise CronError("delivery 只能是 none 或 channel")
+        clean_notify = _clean_notify(notify) if notify is not None else None
+        with self._store_lock():
             jobs = self._load()
             job = next((item for item in jobs if item.id == job_id), None)
             if job is None:
@@ -269,15 +418,11 @@ class CronService:
             if name is not None:
                 job.name = name.strip()[:60] or job.name
             if message is not None:
-                if not message.strip():
-                    raise CronError("任务内容不能为空")
-                job.payload.message = message.strip()
+                job.payload.message = message
             if delivery is not None:
-                if delivery not in ("none", "channel"):
-                    raise CronError("delivery 只能是 none 或 channel")
                 job.payload.delivery = delivery  # type: ignore[assignment]
-                if notify is not None:
-                    job.payload.notify = dict(notify)
+                if clean_notify is not None:
+                    job.payload.notify = clean_notify
             if schedule is not None:
                 next_run = self._initial_next(schedule, now)
                 if schedule.kind == "at" and (next_run is None or next_run <= now):
@@ -294,13 +439,15 @@ class CronService:
     def set_tips(self, job_id: str, tips: str) -> CronJob:
         """整体替换任务的 tips。由执行者（Agent）根据本次执行经验重写，不追加。"""
         text = redact_secrets(str(tips or "")).strip()
+        # 来源隔离标记由 runner 注入，tips 本身不能伪造标记逃逸隔离区
+        text = text.replace("<<<CRON_TIPS", "").replace("CRON_TIPS>>>", "")
         if len(text) > TIPS_MAX_CHARS:
             raise CronError(
                 f"tips 过长（{len(text)} 字符，上限 {TIPS_MAX_CHARS}）："
                 "请精简为可复用的操作经验后再写入"
             )
         now = now_ms()
-        with self._lock:
+        with self._store_lock():
             jobs = self._load()
             job = next((item for item in jobs if item.id == job_id), None)
             if job is None:
@@ -312,7 +459,7 @@ class CronService:
         return job
 
     def remove_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._store_lock():
             jobs = self._load()
             kept = [job for job in jobs if job.id != job_id]
             if len(kept) == len(jobs):
@@ -324,7 +471,7 @@ class CronService:
 
     def set_enabled(self, job_id: str, enabled: bool) -> CronJob:
         now = now_ms()
-        with self._lock:
+        with self._store_lock():
             jobs = self._load()
             job = next((item for item in jobs if item.id == job_id), None)
             if job is None:
@@ -341,7 +488,7 @@ class CronService:
     def trigger_now(self, job_id: str) -> CronJob:
         """把下次执行时间提前到现在，由调度线程串行执行（不阻塞当前回合）。"""
         now = now_ms()
-        with self._lock:
+        with self._store_lock():
             jobs = self._load()
             job = next((item for item in jobs if item.id == job_id), None)
             if job is None:
@@ -358,7 +505,10 @@ class CronService:
         job = self.get_job(job_id)
         if job is None:
             raise CronError(f"找不到定时任务: {job_id}")
-        return await self._execute(job)
+        record = await self._execute(job)
+        if record.status == "skipped":
+            raise CronError(record.error or "任务正在执行中")
+        return record
 
     # -------------------------------------------------------------- scheduling
     def start_in_thread(self, *, name: str = "cron-scheduler") -> threading.Thread:
@@ -398,12 +548,12 @@ class CronService:
             self._last_load_error = f"{type(exc).__name__}: {exc}"
 
     def running_jobs(self) -> list[str]:
-        return sorted(self._inflight)
+        return sorted(set(self._inflight) | self._executing)
 
     def _thread_main(self) -> None:
         try:
             asyncio.run(self._run_forever())
-        except Exception:  # noqa: BLE001 - 调度线程不能静默死掉
+        except Exception:
             logger.exception("定时任务调度线程异常退出")
 
     def stop(self, *, timeout: float = 5.0) -> None:
@@ -454,7 +604,7 @@ class CronService:
                     self._note_load_ok()
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=delay)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
                 else:
                     self._wake.clear()
@@ -462,7 +612,7 @@ class CronService:
                     break
                 try:
                     await self._tick()
-                except Exception:  # noqa: BLE001 - 单个任务失败不能拖垮调度器
+                except Exception:
                     logger.exception("定时任务执行异常")
         finally:
             logger.info("定时任务调度器已停止")
@@ -471,7 +621,8 @@ class CronService:
 
     def _resume_jobs(self) -> None:
         now = now_ms()
-        with self._lock:
+        self._prune_runs()
+        with self._store_lock():
             jobs = self._load()
             changed = False
             for job in jobs:
@@ -518,14 +669,19 @@ class CronService:
         now = now_ms()
         with self._lock:
             jobs = self._load()
+        now_s = time.time()
         upcoming = [
             job.state.next_run_at_ms
             for job in jobs
             if job.enabled
             and job.state.next_run_at_ms is not None
             and job.id not in self._inflight
+            and self._blocked_until.get(job.id, 0.0) <= now_s
         ]
         if not upcoming:
+            waits = [until - now_s for until in self._blocked_until.values() if until > now_s]
+            if waits:
+                return max(0.05, min(self.max_delay_s, min(waits)))
             return self.max_delay_s
         remaining = min(upcoming) - now
         return max(0.05, min(self.max_delay_s, remaining / 1000))
@@ -545,6 +701,7 @@ class CronService:
                 and job.state.next_run_at_ms is not None
                 and job.state.next_run_at_ms <= now
                 and job.id not in self._inflight
+                and self._blocked_until.get(job.id, 0.0) <= time.time()
             ]
         for job in sorted(due, key=lambda item: item.state.next_run_at_ms or 0):
             if len(self._inflight) >= self.max_concurrent:
@@ -560,7 +717,65 @@ class CronService:
         if wake is not None:
             wake.set()
 
+    def _claim_job(self, job_id: str) -> int | None:
+        """per-job 跨进程执行 claim（flock/msvcrt 非阻塞）：拿到返回 fd，被占返回 None。
+
+        超时取消后 claim 仍持有到执行真正结束（runner 等线程收尾），
+        同 job 不会与上一轮未收尾的副作用重叠；进程崩溃时锁自动释放。
+        """
+        if not _JOB_ID.match(job_id):
+            raise CronError(f"job id 不合法: {job_id!r}")
+        claim_dir = self.store_dir / ".claims"
+        claim_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(claim_dir / f"{job_id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:  # pragma: no cover - Windows
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
+    @staticmethod
+    def _release_claim(fd: int) -> None:
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows
+                import msvcrt
+
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+
     async def _execute(self, job: CronJob) -> CronRun:
+        claim = self._claim_job(job.id)
+        if claim is None:
+            self._blocked_until[job.id] = time.time() + CLAIM_RETRY_S
+            logger.info("定时任务已在执行（本进程或其它进程），跳过 id=%s", job.id)
+            now = now_ms()
+            return CronRun(
+                run_id=new_run_id(), started_at_ms=now, finished_at_ms=now,
+                status="skipped", error="任务正在执行中，未重复触发",
+            )
+        self._blocked_until.pop(job.id, None)
+        self._executing.add(job.id)
+        try:
+            return await self._execute_claimed(job)
+        finally:
+            self._executing.discard(job.id)
+            self._release_claim(claim)
+
+    async def _execute_claimed(self, job: CronJob) -> CronRun:
         if self.on_job is None:
             raise CronError("没有配置任务执行器")
         started = now_ms()
@@ -572,14 +787,14 @@ class CronService:
                 response = await asyncio.wait_for(self.on_job(job), timeout=self.job_timeout_s)
             else:
                 response = await self.on_job(job)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             status = "error"
             error = f"执行超时（超过 {int(self.job_timeout_s)}s），已取消"
-            logger.warning("定时任务超时 id=%s name=%s", job.id, job.name)
-        except Exception as exc:  # noqa: BLE001 - 失败写进历史，调度继续
+            logger.warning("定时任务超时 id=%s", job.id)
+        except Exception as exc:
             status = "error"
             error = f"{type(exc).__name__}: {exc}"
-            logger.warning("定时任务失败 id=%s name=%s", job.id, job.name, exc_info=True)
+            logger.warning("定时任务失败 id=%s", job.id, exc_info=True)
         finished = now_ms()
         record = CronRun(
             run_id=new_run_id(),
@@ -589,61 +804,76 @@ class CronService:
             error=error,
             response=response or "",
         )
-        with self._lock:
+        failures = 0
+        with self._store_lock():
             jobs = self._load()
             fresh = next((item for item in jobs if item.id == job.id), None)
-            if fresh is None:
-                return record
-            fresh.state.last_run_at_ms = started
-            fresh.state.last_status = status
-            fresh.state.last_error = error
-            fresh.state.history.insert(0, record)
-            del fresh.state.history[max(self.max_history, self.alert_after_failures) :]
-            retry = status == "error" and self._retries.get(job.id, 0) < self.max_retries
-            if status == "ok":
-                self._retries.pop(job.id, None)
-            if retry:
-                # 失败重试：退避后再跑一次，不等下一个周期
-                self._retries[job.id] = self._retries.get(job.id, 0) + 1
-                fresh.state.next_run_at_ms = finished + int(self.retry_backoff_s * 1000)
-                fresh.updated_at_ms = finished
-                logger.info(
-                    "定时任务将重试 id=%s 第 %d/%d 次 %ds 后",
-                    job.id, self._retries[job.id], self.max_retries, int(self.retry_backoff_s),
+            if fresh is not None:
+                # 写回合并：执行期间的改动（tips/改期/触发/另一进程的运行记录）
+                # 以磁盘上的 fresh 为准，本次只合并自己的运行结果，不整表覆盖。
+                superseded = (fresh.state.last_run_at_ms or 0) > started
+                rescheduled = (
+                    fresh.updated_at_ms >= started
+                    and fresh.state.next_run_at_ms is not None
+                    and fresh.state.next_run_at_ms <= finished
+                    and fresh.state.next_run_at_ms != job.state.next_run_at_ms
                 )
-            elif fresh.delete_after_run:
-                jobs.remove(fresh)
-            else:
-                self._retries.pop(job.id, None)
-                try:
-                    next_run = self._next_after_run(fresh.schedule, finished)
-                except CronError as exc:
-                    # 例如 croniter 被卸载：保留任务但停用，避免每轮空转
-                    next_run = None
-                    fresh.state.last_error = str(exc)
-                fresh.state.next_run_at_ms = next_run
-                if next_run is None:
-                    fresh.enabled = False
-                fresh.updated_at_ms = finished
-            failures = 0
-            for item in fresh.state.history:
-                if item.status != "error":
-                    break
-                failures += 1
-            self._save(jobs)
+                if not superseded:
+                    fresh.state.last_run_at_ms = started
+                    fresh.state.last_status = status
+                    fresh.state.last_error = error
+                if all(item.run_id != record.run_id for item in fresh.state.history):
+                    fresh.state.history.append(record)
+                    fresh.state.history.sort(
+                        key=lambda item: item.started_at_ms, reverse=True
+                    )
+                del fresh.state.history[max(self.max_history, self.alert_after_failures) :]
+                retry = (
+                    status == "error" and self._retries.get(job.id, 0) < self.max_retries
+                )
+                if status == "ok":
+                    self._retries.pop(job.id, None)
+                if superseded or rescheduled:
+                    pass  # 下次时间已被更新的决定接管，不回退
+                elif retry:
+                    # 失败重试：退避后再跑一次，不等下一个周期
+                    self._retries[job.id] = self._retries.get(job.id, 0) + 1
+                    fresh.state.next_run_at_ms = finished + int(self.retry_backoff_s * 1000)
+                    logger.info(
+                        "定时任务将重试 id=%s 第 %d/%d 次 %ds 后",
+                        job.id, self._retries[job.id], self.max_retries,
+                        int(self.retry_backoff_s),
+                    )
+                elif fresh.delete_after_run:
+                    jobs.remove(fresh)
+                    fresh = None
+                else:
+                    self._retries.pop(job.id, None)
+                    try:
+                        next_run = self._next_after_run(fresh.schedule, finished)
+                    except CronError as exc:
+                        # 例如 croniter 被卸载：保留任务但停用，避免每轮空转
+                        next_run = None
+                        fresh.state.last_error = str(exc)
+                    fresh.state.next_run_at_ms = next_run
+                    if next_run is None:
+                        fresh.enabled = False
+                if fresh is not None:
+                    fresh.updated_at_ms = max(fresh.updated_at_ms, finished)
+                    for item in fresh.state.history:
+                        if item.status != "error":
+                            break
+                        failures += 1
+                self._save(jobs)
         self._write_run(job, record)
         n = self.alert_after_failures
         if status == "error" and n > 0 and failures >= n and failures % n == 0 and self.on_failure:
             try:
                 await asyncio.to_thread(self.on_failure, job, failures, error)
-            except Exception:  # noqa: BLE001 - 告警失败不影响调度
+            except Exception:
                 logger.exception("定时任务失败告警发送失败 id=%s", job.id)
         logger.info(
-            "定时任务完成 id=%s name=%s status=%s 耗时=%dms",
-            job.id,
-            job.name,
-            status,
-            finished - started,
+            "定时任务完成 id=%s status=%s 耗时=%dms", job.id, status, finished - started
         )
         return record
 
@@ -668,6 +898,9 @@ class CronService:
 
 
 __all__ = [
+    "MAX_JOBS",
+    "MAX_MESSAGE_CHARS",
+    "MIN_EVERY_MS",
     "CronCallback",
     "CronError",
     "CronService",

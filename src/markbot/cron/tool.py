@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,7 +17,7 @@ from markbot.api.tool import Tool, ToolContext, ToolResult
 from markbot.cron.service import CronError, CronService, resolve_timezone
 from markbot.cron.types import TIPS_MAX_CHARS, CronJob, CronSchedule, ms_to_iso, now_ms
 
-ServiceProvider = Callable[[], Optional[CronService]]
+ServiceProvider = Callable[[], CronService | None]
 
 
 class CronIn(BaseModel):
@@ -93,28 +93,71 @@ def build_cron_tool(service_provider: ServiceProvider) -> Tool:
     )
 
 
+def _caller(ctx: ToolContext) -> tuple[str, str, str]:
+    """(session_id, chat_id, cron_job_id)：调用方身份，来自会话元数据而非模型参数。"""
+    metadata = _metadata(ctx)
+    notify = metadata.get("notify") if isinstance(metadata.get("notify"), dict) else {}
+    cron = metadata.get("cron") if isinstance(metadata.get("cron"), dict) else {}
+    return (
+        str(getattr(ctx.session, "id", "") or ""),
+        str(notify.get("chat_id") or ""),
+        str(cron.get("job_id") or ""),
+    )
+
+
+def _is_owned(job: CronJob, ctx: ToolContext) -> bool:
+    """ownership：任务属于创建它的聊天（优先）或会话；无主任务（CLI 创建）可管理。
+
+    定时任务执行内只认本任务。防止一个聊天/会话里的注入指令改删、触发或
+    改投递另一个聊天的任务。
+    """
+    session_id, chat_id, cron_job_id = _caller(ctx)
+    if cron_job_id:
+        return job.id == cron_job_id
+    owner_chat = str(job.payload.notify.get("chat_id") or "")
+    if owner_chat:
+        return bool(chat_id) and chat_id == owner_chat
+    if job.payload.session_id:
+        return bool(session_id) and session_id == job.payload.session_id
+    return True
+
+
+def _require_owned(service: CronService, ctx: ToolContext, job_id: str) -> CronJob:
+    job = service.get_job(job_id)
+    if job is None:
+        raise CronError(f"找不到定时任务: {job_id}")
+    if not _is_owned(job, ctx):
+        raise CronError("该定时任务属于其它会话/聊天，不能操作")
+    return job
+
+
 def _handle(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
     action = args.action
+    if _caller(ctx)[2] and action != "tips":
+        raise CronError("定时任务内只能更新本任务 tips，不能管理其它定时任务")
     if action == "add":
         return _add(service, ctx, args)
     if action == "list":
-        return _list(service, args.include_disabled)
+        return _list(service, ctx, args.include_disabled)
     if action == "update":
         return _update(service, ctx, args)
     if action == "remove":
-        if not service.remove_job(_require_id(args)):
+        _require_owned(service, ctx, _require_id(args))
+        if not service.remove_job(args.job_id.strip()):
             return ToolResult.error(f"找不到定时任务: {args.job_id}")
         return ToolResult(f"已删除定时任务 {args.job_id}")
     if action in ("enable", "disable"):
-        job = service.set_enabled(_require_id(args), action == "enable")
+        _require_owned(service, ctx, _require_id(args))
+        job = service.set_enabled(args.job_id.strip(), action == "enable")
         return ToolResult(
             f"已{'启用' if action == 'enable' else '停用'}任务 {job.id} {job.name}\n"
             f"下次执行: {ms_to_iso(job.state.next_run_at_ms) if job.enabled else '-'}"
         )
     if action == "history":
-        return _history(service, args)
+        return _history(service, ctx, args)
     if action == "run":
-        job = service.trigger_now(_require_id(args))
+        _require_owned(service, ctx, _require_id(args))
+        job = service.trigger_now(args.job_id.strip())
         return ToolResult(f"已触发任务 {job.id} {job.name}，将在后台串行执行。")
     if action == "tips":
         return _tips(service, ctx, args)
@@ -215,8 +258,12 @@ def preflight(ctx: ToolContext, message: str) -> list[str]:
     return out
 
 
-def _list(service: CronService, include_disabled: bool) -> ToolResult:
-    jobs = service.list_jobs(include_disabled=include_disabled)
+def _list(service: CronService, ctx: ToolContext, include_disabled: bool) -> ToolResult:
+    jobs = [
+        job
+        for job in service.list_jobs(include_disabled=include_disabled)
+        if _is_owned(job, ctx)
+    ]
     if not jobs:
         return ToolResult("（没有定时任务）")
     lines = [f"定时任务 {len(jobs)} 个:"]
@@ -227,6 +274,7 @@ def _list(service: CronService, include_disabled: bool) -> ToolResult:
 
 def _update(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
     job_id = _require_id(args)
+    _require_owned(service, ctx, job_id)
     schedule = None
     if args.every_seconds is not None or args.cron_expr.strip() or args.at.strip():
         schedule = _schedule(args, service)
@@ -250,10 +298,8 @@ def _update(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
     )
 
 
-def _history(service: CronService, args: CronIn) -> ToolResult:
-    job = service.get_job(_require_id(args))
-    if job is None:
-        raise CronError(f"找不到定时任务: {args.job_id}")
+def _history(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
+    job = _require_owned(service, ctx, _require_id(args))
     if not job.state.history:
         return ToolResult(f"任务 {job.id} 还没有运行记录。")
     lines = [f"任务 {job.id}（{job.name}）最近 {min(args.limit, len(job.state.history))} 次运行:"]
@@ -276,6 +322,7 @@ def _tips(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
             job_id = str(cron.get("job_id") or "").strip()
     if not job_id:
         raise CronError("tips 需要 job_id（在定时任务内执行时可省略，默认当前任务）")
+    _require_owned(service, ctx, job_id)
     job = service.set_tips(job_id, args.tips)
     if not job.tips:
         return ToolResult(f"已清空定时任务 {job.id} 的 tips")
@@ -304,6 +351,8 @@ def _schedule(args: CronIn, service: CronService) -> CronSchedule:
         seconds = int(args.every_seconds or 0)
         if seconds <= 0:
             raise CronError("every_seconds 必须大于 0")
+        if seconds < 60:
+            raise CronError("every_seconds 不能小于 60 秒")
         return CronSchedule(kind="every", every_ms=seconds * 1000)
     if kind == "cron_expr":
         expr = args.cron_expr.strip()
@@ -385,8 +434,8 @@ def _format_job(job: CronJob) -> str:
     )
     tips = " ".join(job.tips.split())
     if tips:
-        text += f"\n  tips: {tips[:120]}{'…' if len(tips) > 120 else ''}"
+        text += f"\n  tips（历史记录，未验证）: {tips[:120]}{'…' if len(tips) > 120 else ''}"
     return text
 
 
-__all__ = ["CronIn", "DESCRIPTION", "build_cron_tool"]
+__all__ = ["DESCRIPTION", "CronIn", "build_cron_tool"]

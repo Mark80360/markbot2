@@ -76,6 +76,8 @@ def setup(api: ExtensionAPI) -> None:
             ),
             params=LoadToolsIn,
             handler=load_tools,
+            # 只激活工具定义；被激活工具各自仍走权限策略
+            capabilities=frozenset({"ui"}),
         )
     )
 

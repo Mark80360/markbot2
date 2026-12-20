@@ -16,8 +16,9 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 logger = logging.getLogger("markbot.media")
 

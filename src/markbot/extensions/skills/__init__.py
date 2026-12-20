@@ -1,4 +1,12 @@
-"""技能工具：索引之外按需读取正文，脚本执行走双重关卡。"""
+"""技能工具：索引之外按需读取正文，脚本执行走双重关卡。
+
+脚本信任模型：技能 frontmatter 必须声明 ``run_skill_script``（兼容旧名
+``run_script``）才允许执行其脚本；非 builtin 来源（learned/project/package，
+含 ClawHub 等外部安装）的脚本每次执行前还要用户确认（展示来源、脚本与
+参数），unrestricted 档位除外。脚本经执行环境 argv 形式运行，超时由
+执行环境杀掉整个进程组；工具外层超时大于脚本超时上限，避免外层先取消
+留下孤儿进程。
+"""
 
 from __future__ import annotations
 
@@ -123,8 +131,13 @@ def setup(api: ExtensionAPI) -> None:
         meta = skills.get(args.skill)
         if meta is None:
             return ToolResult.error(f"未知技能: {args.skill}")
-        if "run_script" not in meta.allowed_tools and "*" not in meta.allowed_tools:
-            return ToolResult.error(f"技能 {args.skill} 未声明 run_script 权限")
+        allowed = set(meta.allowed_tools or ())
+        if not ({"run_skill_script", "run_script", "*"} & allowed):
+            return ToolResult.error(
+                f"技能 {args.skill} 未声明 run_skill_script 权限"
+            )
+        if len(args.args) > 32 or any(len(item) > 4096 for item in args.args):
+            return ToolResult.error("脚本参数过多或过长（上限 32 个、每个 4096 字符）")
         skill_dir = meta.path.parent.resolve()
         script = (skill_dir / args.script).resolve()
         try:
@@ -133,6 +146,28 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.error(f"脚本越界: {args.script}")
         if not script.is_file():
             return ToolResult.error(f"脚本不存在: {args.script}")
+        if script.stat().st_size > 1024 * 1024:
+            return ToolResult.error("脚本过大（上限 1 MB），已拒绝执行")
+        # 非 builtin 来源的脚本逐次确认：外部安装/学习层技能的代码
+        # 不应因为 frontmatter 自行声明了权限就静默执行
+        source = str(getattr(meta, "source", "") or "")
+        profile = str(getattr(getattr(ctx, "policy", None), "profile", "") or "")
+        if source != "builtin" and profile != "unrestricted":
+            confirm = getattr(ctx, "confirm", None)
+            approved = bool(
+                confirm
+                and await confirm(
+                    "确认执行技能脚本",
+                    f"技能 {args.skill}（来源：{source or '未知'}）的脚本 "
+                    f"{args.script}，参数：{args.args}",
+                )
+            )
+            if not approved:
+                return ToolResult.error(
+                    "permission denied: 用户未确认执行技能脚本"
+                    "（非 builtin 来源的脚本需要逐次确认；无人值守的任务无法确认）",
+                    denied=True,
+                )
         if script.suffix == ".py":
             cmd = [sys.executable, str(script), *args.args]
         elif script.suffix in {".sh", ".bash"}:
@@ -153,6 +188,12 @@ def setup(api: ExtensionAPI) -> None:
         else:
             result = await run_sandboxed(cmd, cwd=skill_dir, timeout_s=timeout_s)
         content = result.combined()
+        if getattr(result, "timed_out", False):
+            return ToolResult(
+                content=f"脚本超时（{timeout_s:g}s）已被终止（含子进程组）\n{content}",
+                is_error=True,
+                details={"returncode": result.returncode, "timed_out": True},
+            )
         if not result.ok:
             return ToolResult(
                 content=content or f"脚本失败，退出码 {result.returncode}",
@@ -167,6 +208,8 @@ def setup(api: ExtensionAPI) -> None:
             description="列出可用技能；可用 query 按名称/描述关键词检索",
             params=ListSkillsIn,
             handler=list_skills,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
     api.register_tool(
@@ -175,6 +218,8 @@ def setup(api: ExtensionAPI) -> None:
             description="读取技能正文；技能索引里只有名称与描述",
             params=ReadSkillIn,
             handler=read_skill,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
     api.register_tool(
@@ -183,6 +228,8 @@ def setup(api: ExtensionAPI) -> None:
             description="读取技能目录内的附带文件（references/assets 等）",
             params=ReadSkillFileIn,
             handler=read_skill_file,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
     api.register_tool(
@@ -194,7 +241,9 @@ def setup(api: ExtensionAPI) -> None:
             # 后缀白名单（见 handler）只允许 .py / .sh / .bash：声明必须覆盖两个解释器，
             # 只写 exec:python 会让策略对实际会跑的 bash 视而不见
             capabilities=frozenset({"exec:python", "exec:bash"}),
-            timeout_s=120.0,
+            # 外层超时必须大于脚本超时上限（300s），否则外层先取消、
+            # 内层进程组来不及被杀干净
+            timeout_s=330.0,
         )
     )
 

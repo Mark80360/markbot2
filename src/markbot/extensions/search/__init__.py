@@ -14,6 +14,7 @@ import fnmatch
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -67,6 +68,25 @@ def _protected(ctx, path: Path) -> bool:
         return True
 
 
+def _outside_workspace(ctx, path: Path) -> bool:
+    """解析后路径是否在工作区与额外可读目录之外（符号链接逃逸判定）。"""
+    root = getattr(ctx.env, "root", None)
+    if root is None:
+        return False
+    resolved = path.resolve() if hasattr(path, "resolve") else path
+    roots = [Path(root).resolve()]
+    guard = getattr(ctx.env, "guard", None)
+    for item in getattr(guard, "readable", None) or []:
+        roots.append(Path(item).resolve())
+    for base in roots:
+        try:
+            resolved.relative_to(base)
+            return False
+        except ValueError:
+            continue
+    return True
+
+
 # ------------------------------------------------------------------ ripgrep
 async def _rg(ctx, args: GrepIn, base: Path) -> ToolResult | None:
     rg = shutil.which("rg")
@@ -74,7 +94,9 @@ async def _rg(ctx, args: GrepIn, base: Path) -> ToolResult | None:
     if rg is None or not callable(exec_argv):
         return None
     argv = [rg, "--line-number", "--no-heading", "--color", "never", "--max-columns", str(MAX_LINE_CHARS),
-            "--max-columns-preview", "--max-filesize", "2M", "--glob", "!.markbot"]
+            "--max-columns-preview", "--max-filesize", "2M", "--glob", "!.markbot",
+            # 不跟随符号链接：工作区内的链接不能把搜索带到受保护/外部目录
+            "--no-follow"]
     if args.ignore_case:
         argv.append("--ignore-case")
     if args.literal:
@@ -140,20 +162,28 @@ def _python_grep(ctx, args: GrepIn, base: Path) -> ToolResult:
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d not in SKIP_DIRS and not d.startswith(".")
+                and not (current / d).is_symlink()
                 and not _ignored(d, (current / d).relative_to(base).as_posix(), patterns)
                 and not _protected(ctx, current / d)
             )
             for name in sorted(filenames):
                 path = current / name
+                if path.is_symlink():
+                    continue
                 rel = path.relative_to(base).as_posix()
                 if name.startswith(".") or _ignored(name, rel, patterns):
                     continue
                 if args.glob and not (fnmatch.fnmatch(rel, args.glob) or fnmatch.fnmatch(name, args.glob)):
                     continue
                 files.append(path)
+                if len(files) >= 10_000:
+                    break
     lines: list[str] = []
     limit = args.max_results
+    deadline = time.monotonic() + 30.0
     for path in files:
+        if time.monotonic() > deadline:
+            break
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
                 continue
@@ -162,7 +192,10 @@ def _python_grep(ctx, args: GrepIn, base: Path) -> ToolResult:
             continue
         if b"\x00" in data[:8192]:
             continue
-        text = data.decode("utf-8", errors="replace").splitlines()
+        try:
+            text = data.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
         shown = _display(ctx, path)
         hits = [index for index, line in enumerate(text) if regex.search(line)]
         if not hits:
@@ -243,9 +276,20 @@ def _generic_outline(text: str) -> list[str]:
 
 def setup(api: ExtensionAPI) -> None:
     async def grep_search(ctx, args: GrepIn) -> ToolResult:
+        if len(args.pattern) > 2000:
+            return ToolResult.error("搜索模式过长（上限 2000 字符）")
+        if args.glob and (
+            args.glob.startswith(("/", "~")) or ".." in Path(args.glob).parts
+        ):
+            return ToolResult.error(f"glob 模式不允许越界: {args.glob}")
         base = _resolve(ctx, args.path)
         if not base.exists():
             return ToolResult.error(f"路径不存在: {args.path}")
+        if _protected(ctx, base) or _outside_workspace(ctx, base):
+            return ToolResult.error(
+                f"路径不允许搜索（受保护目录或工作区外，可能是符号链接指向外部）: {args.path}",
+                denied=True,
+            )
         try:
             result = await _rg(ctx, args, base)
         except Exception:  # noqa: BLE001 - rg 不可用时退回 Python 实现
@@ -253,12 +297,25 @@ def setup(api: ExtensionAPI) -> None:
         return result if result is not None else _python_grep(ctx, args, base)
 
     async def file_outline(ctx, args: OutlineIn) -> ToolResult:
-        path = _resolve(ctx, args.path)
+        try:
+            path = _resolve(ctx, args.path)
+        except PermissionError as exc:
+            return ToolResult.error(str(exc), denied=True)
         if not path.is_file():
             return ToolResult.error(f"不是文件: {args.path}")
+        if _protected(ctx, path):
+            return ToolResult.error(f"路径不允许读取（受保护目录）: {args.path}", denied=True)
+        if _outside_workspace(ctx, path):
+            return ToolResult.error(
+                f"文件不在工作区内（可能是符号链接指向外部）: {args.path}",
+                denied=True,
+            )
         if path.stat().st_size > MAX_FILE_BYTES:
             return ToolResult.error("文件过大，请用 grep_search 定位")
-        text = path.read_bytes().decode("utf-8", errors="replace")
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return ToolResult.error(f"{args.path} 不是 UTF-8 文本，无法生成大纲")
         total = text.count("\n") + 1
         if path.suffix == ".py":
             try:
@@ -282,6 +339,7 @@ def setup(api: ExtensionAPI) -> None:
             params=GrepIn,
             handler=grep_search,
             capabilities=frozenset({"fs.read:./**"}),
+            safe_readonly=True,
             timeout_s=90.0,
         )
     )
@@ -292,6 +350,7 @@ def setup(api: ExtensionAPI) -> None:
             params=OutlineIn,
             handler=file_outline,
             capabilities=frozenset({"fs.read:./**"}),
+            safe_readonly=True,
         )
     )
 

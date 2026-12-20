@@ -217,8 +217,15 @@ async def post_json(
             else:
                 try:
                     return parse(resp.json())
-                except (ValueError, ProviderError) as exc:
-                    last_error = describe_error(exc)
+                except ProviderError as exc:
+                    # ContentRejectedError 等语义明确的错误不重试、原样上抛
+                    if isinstance(exc, ContentRejectedError):
+                        raise
+                    last_error = f"provider 响应畸形: {describe_error(exc)}"
+                except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+                    # 畸形 JSON / 结构与预期不符：统一成 ProviderError（重试后
+                    # 由 _give_up 抛出），不让 AttributeError 等穿出 provider 边界
+                    last_error = f"provider 响应畸形: {describe_error(exc)}"
         if not await _backoff(
             label="调用", url=url, attempt=attempt, attempts=attempts, started=started,
             backoff_s=backoff_s, last_error=last_error,
@@ -267,8 +274,27 @@ async def stream_sse(
                                 continue
                             event = sse_event(line)
                             if event is None:
+                                if line.startswith("data:") and line[5:].strip():
+                                    # data 行不是合法 JSON 对象：畸形响应，
+                                    # 不能静默跳过后把残缺流当完整回复
+                                    raise ProviderError(
+                                        "provider 流式响应畸形: data 行不是合法 JSON 对象"
+                                    )
                                 continue
-                            text = acc.feed(event)
+                            try:
+                                text = acc.feed(event)
+                            except ProviderError:
+                                raise
+                            except (
+                                TypeError,
+                                AttributeError,
+                                KeyError,
+                                IndexError,
+                                ValueError,
+                            ) as exc:
+                                raise ProviderError(
+                                    f"provider 流式响应畸形: {describe_error(exc)}"
+                                ) from exc
                             if text:
                                 emitted = True
                                 on_delta(text)
@@ -309,9 +335,9 @@ __all__ = [
     "RETRYABLE_EXC",
     "StreamAccumulator",
     "int_items",
-    "usage_items",
     "post_json",
     "sse_event",
     "stream_error",
     "stream_sse",
+    "usage_items",
 ]

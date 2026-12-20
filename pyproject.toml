@@ -1,10 +1,13 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
-build-backend = "setuptools.build_meta"
+# hatchling 而非 setuptools：运行时资源在仓库顶层（channels/、capabilities/、evals/），
+# 需要 force-include 把它们映射进 wheel；setuptools 没有 force-include，
+# package-data 写 "../../channels/**/*" 会被静默丢弃（已实测，wheel 里没有资源）。
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
 
 [project]
 name = "markbot"
-version = "0.1.5"
+version = "0.1.6"
 description = "MarkBot2: a self-hosted personal AI agent with permissioned tools, chat channels, long-term memory, and a regression-gated learning layer"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,20 +28,47 @@ mcp = ["mcp>=1.0,<2"]
 browser = ["playwright>=1.45,<2"]
 pdf = ["pypdf>=4,<6"]
 desktop = [
-    "mss>=9",
-    "pillow>=10",
-    "pyautogui>=0.9.54",
-    "pywinauto>=0.6.8; sys_platform == 'win32'",
+    "mss>=9,<11",
+    "pillow>=10,<13",
+    "pyautogui>=0.9.54,<1",
+    "pywinauto>=0.6.8,<1; sys_platform == 'win32'",
 ]
-sysops = ["psutil>=5.9"]
-dev = ["pytest>=8", "ruff>=0.5", "pyright>=1.1.380"]
+sysops = ["psutil>=5.9,<8"]
+dev = ["pytest>=8,<10", "ruff>=0.5,<1", "pyright>=1.1.380,<2", "build>=1.2,<2"]
+# 全部运行时可选依赖（不含 dev）；CI 的 extras 矩阵逐个与组合都装一遍
+all = ["markbot[office,channels,weixin,cron,mcp,browser,pdf,desktop,sysops]"]
 
 [project.scripts]
 markbot = "markbot.cli.main:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["markbot*"]
+# 运行时资源不在 src/ 下（channels/、capabilities/、evals/ 是仓库顶层目录），
+# 用 force-include 原样映射进 wheel 的 markbot/_bundled/ 下，源文件不移动。
+# 不能映射到 wheel 顶层（site-packages/channels 等）：名字太通用会与其它包冲突，
+# 且现有相对路径逻辑在 site-packages 下也对不上（gateway._channel_script 用
+# Path(__file__).parents[3]，安装后指向 lib/pythonX.Y 而非 site-packages；
+# capabilities/evals 按 project_root/cwd 找）。运行时定位需在代码里加
+# 「仓库顶层 -> markbot/_bundled/」的回退，见 docs/ARCHITECTURE.md「打包」。
+# editable 安装时 _bundled 是 site-packages 里的拷贝（不随源码更新），
+# 开发时靠仓库顶层目录优先命中，不要依赖那份拷贝。
+[tool.hatch.build.targets.wheel]
+packages = ["src/markbot"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"channels" = "markbot/_bundled/channels"
+"capabilities" = "markbot/_bundled/capabilities"
+"evals" = "markbot/_bundled/evals"
+
+# sdist 必须带上同样的顶层目录：从 sdist 构建 wheel 时 force-include 的
+# 源目录才存在，否则资源会静默缺失。docs/scripts/tests 一并进 sdist，
+# 使 sdist 可独立跑测试与查文档（hatchling 不读 MANIFEST.in）。
+[tool.hatch.build.targets.sdist.force-include]
+"channels" = "channels"
+"capabilities" = "capabilities"
+"evals" = "evals"
+"docs" = "docs"
+"scripts" = "scripts"
+"tests" = "tests"
+"AGENTS.md" = "AGENTS.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -58,8 +88,7 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.per-file-ignores]
 # 渠道入口在补齐 sys.path 之后才能导入同级模块
-"channels/feishu/channel.py" = ["E402"]
-"channels/weixin/channel.py" = ["E402"]
+"channels/**/*.py" = ["E402", "I001"]  # sys.path 引导后才能导入同级/_shared 模块
 
 [tool.pyright]
 include = ["src"]

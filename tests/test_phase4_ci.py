@@ -68,12 +68,17 @@ def test_baselines(tmp_path):
     repo = load_baselines(REPO / "evals" / "baselines.json")
     assert {"coding", "browser"} <= set(repo)
     path = tmp_path / "b.json"
-    path.write_text(json.dumps({"coding": 0.8, "browser": {"min_ratio": 0.5}, "bad": "x"}), encoding="utf-8")
+    path.write_text(json.dumps({"coding": 0.8, "browser": {"min_ratio": 0.5}}), encoding="utf-8")
     floors = load_baselines(path)
     assert floors == {"coding": 0.8, "browser": 0.5}
     assert baseline_failures(EvalRecord("coding", {"a": True, "b": False}), floors)
     assert baseline_failures(EvalRecord("browser", {"a": True, "b": False}), floors) == []
-    assert load_baselines(tmp_path / "missing.json") == {}
+    # 坏基线/缺失基线 fail-fast，不能静默当成空基线让门禁失效
+    path.write_text(json.dumps({"coding": "x"}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_baselines(path)
+    with pytest.raises(FileNotFoundError):
+        load_baselines(tmp_path / "missing.json")
 
 
 # ================================================================== 晋升门禁
@@ -113,7 +118,7 @@ def test_gate_rejects_candidate_that_drops_on_extra_suite(tmp_path):
 
 def test_gate_passes_when_extra_suites_hold(tmp_path):
     candidate, current = _dirs(tmp_path)
-    regression = _runner({"current": Score(9, 10), "candidate": Score(9, 10)})
+    regression = _runner({"current": Score(9, 10), "candidate": Score(10, 10)})
     coding = _runner({"current": Score(4, 5), "candidate": Score(5, 5)})
     browser = _runner({"current": Score(0, 0), "candidate": Score(0, 0)})
     result = asyncio.run(
@@ -134,7 +139,7 @@ def test_gate_skips_extra_suites_when_already_failing(tmp_path):
 
 def test_gate_rejects_when_suite_errors(tmp_path):
     candidate, current = _dirs(tmp_path)
-    regression = _runner({"current": Score(1, 1), "candidate": Score(1, 1)})
+    regression = _runner({"current": Score(0, 1), "candidate": Score(1, 1)})
 
     async def broken(directory: Path) -> Score:
         raise RuntimeError("模型网关不可达")

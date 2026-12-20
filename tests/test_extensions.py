@@ -25,10 +25,15 @@ def _tools(module, *names):
     return [registry[name] for name in names]
 
 
-def _ctx(root: Path, **session_kwargs) -> KernelToolContext:
+class _YesUI(NullUI):
+    async def confirm(self, title: str, message: str) -> bool:
+        return True
+
+
+def _ctx(root: Path, ui=None, **session_kwargs) -> KernelToolContext:
     session = Session("测试", **session_kwargs)
     policy = PermissionPolicy(PermissionConfig(profile="trusted"), root=root)
-    return KernelToolContext(session=session, policy=policy)
+    return KernelToolContext(session=session, policy=policy, ui=ui)
 
 
 def _call(tool, ctx, **kwargs):
@@ -269,7 +274,8 @@ def test_skills_read_attached_file(tmp_path):
 def test_skills_script_guards_and_execution(tmp_path):
     index = _skill_index(tmp_path)
     run_script = _tools(skills, "run_skill_script")[0]
-    ctx = _ctx(tmp_path, skills=index)
+    # learned 来源脚本执行前需确认
+    ctx = _ctx(tmp_path, ui=_YesUI(), skills=index)
     skill_dir = index.get("demo").path.parent
 
     assert _call(run_script, ctx, skill="nope", script="x.py").is_error

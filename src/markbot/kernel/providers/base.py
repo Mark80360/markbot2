@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 # 流式回调：模型每产出一段文本就调用一次，用于渠道侧渐进展示。
 DeltaCallback = Callable[[str], None]
@@ -168,8 +169,8 @@ __all__ = [
     "ToolCall",
     "describe_error",
     "is_moderation_rejection",
-    "register_moderation_markers",
     "make_tool_call",
     "normalize_finish_reason",
     "parse_tool_arguments",
+    "register_moderation_markers",
 ]

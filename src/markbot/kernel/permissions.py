@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import urlsplit
 
 from markbot.api.sandbox import ENV_ALLOWLIST
@@ -78,7 +79,7 @@ class Capability:
     value: str = ""
 
     @classmethod
-    def parse(cls, raw: str) -> "Capability":
+    def parse(cls, raw: str) -> Capability:
         text = str(raw).strip()
         if not text:
             raise CapabilityError("空能力声明")
@@ -227,9 +228,7 @@ def unchecked_capabilities(tool: Tool) -> list[str]:
     keys = _keys_for(tool)
     missing: list[str] = []
     for cap in caps:
-        if cap.kind in {FS_READ, FS_WRITE} and not (props & keys.path):
-            missing.append(cap.raw)
-        elif cap.kind == NET and cap.value != "*" and not (props & keys.url):
+        if (cap.kind in {FS_READ, FS_WRITE} and not (props & keys.path)) or (cap.kind == NET and cap.value != "*" and not (props & keys.url)):
             missing.append(cap.raw)
     return missing
 
@@ -318,6 +317,11 @@ class PermissionPolicy:
             return Decision(False, "注入密钥的命令里没有可识别的程序")
         for name in wanted:
             allowed = self.secret_env[name]
+            if not allowed:
+                return Decision(
+                    False,
+                    f"密钥 {name} 在 [permissions.secret_env] 中的程序名单为空或不合法，已拒绝注入",
+                )
             if "*" in allowed:
                 continue
             outside = sorted({program for program in programs if program not in allowed})
@@ -376,9 +380,20 @@ class PermissionPolicy:
         return text == want
 
     def check(self, tool: Tool, args: dict[str, Any]) -> Decision:
-        caps = parse_capabilities(tool.capabilities)
+        try:
+            caps = parse_capabilities(tool.capabilities)
+        except CapabilityError as exc:
+            return Decision(False, f"工具能力声明不合法，已拒绝: {exc}")
         if not caps:
-            return Decision(True)
+            # fail-closed：没声明能力不等于无副作用。只读工具须显式声明
+            # safe_readonly=True，否则拒绝（旧工具补声明后恢复）。
+            if getattr(tool, "safe_readonly", False):
+                return Decision(True)
+            return Decision(
+                False,
+                f"工具 {tool.name} 未声明 capabilities 且未声明 safe_readonly，已拒绝"
+                "（请补能力声明，或确认只读无副作用后声明 safe_readonly=True）",
+            )
         keys = _keys_for(tool)
 
         fs_caps = [c for c in caps if c.kind in {FS_READ, FS_WRITE}]
@@ -456,7 +471,28 @@ class PermissionPolicy:
             reason = self.guard.scan_command(command)
             if reason is not None:
                 return Decision(False, reason)
-        for program in _programs(args, keys.program):
+        # exec:<program> 钉死程序时，命令里的每个程序都要在能力范围内
+        # （command_programs 覆盖 ; | &&、wrapper 与 find -exec 里的程序）；
+        # 只看第一个程序会让 `git status; rm -rf ~` 蒙混过关。看不透的命令
+        # （命令替换/未闭合引号）对非 exec:* 直接拒绝，exec:* 走下面的强制确认。
+        for command in _values(args, keys.command):
+            programs = command_programs(command)
+            if programs is None:
+                if cap.value != "*":
+                    return Decision(
+                        False,
+                        f"命令无法静态解析（命令替换或未闭合引号），"
+                        f"超出 {cap.raw} 的可验证范围，已拒绝",
+                    )
+                continue
+            if not programs and command.strip():
+                if cap.value != "*":
+                    return Decision(False, f"命令里没有可识别的程序，超出 {cap.raw} 范围，已拒绝")
+                continue
+            for program in programs:
+                if not _program_allowed(cap, program):
+                    return Decision(False, f"不允许执行: {program}（能力 {cap.raw}）")
+        for program in _programs(args, keys.program - keys.command):
             if not _program_allowed(cap, program):
                 return Decision(False, f"不允许执行: {program}")
         # 与档位、放行名单无关：看不透的命令（内联解释器、命令替换、提权等）总要确认；
@@ -527,8 +563,10 @@ class PermissionPolicy:
 def _normalize_secret_env(raw: Any) -> dict[str, tuple[str, ...]]:
     """``{NAME: [程序...]}``；也接受 ``[NAME, ...]`` 简写（等价于不限程序）。
 
-    单个值还接受 ``NAME = "curl"`` 与 ``NAME = true``（不限程序）/ ``false``（不登记），
-    写错类型时不要让整个进程起不来。
+    单个值还接受 ``NAME = "curl"`` 与 ``NAME = true``（不限程序）/ ``false``（不登记）。
+    空值或非法类型 fail-closed（行为变化）：``NAME = []`` / ``""`` / ``123``
+    不再等价于不限程序，而是登记为空名单——注入一律拒绝；名字不合法的条目
+    直接丢弃。写错类型仍不要让整个进程起不来。
     """
     if isinstance(raw, (list, tuple, set)):
         raw = {str(name): ["*"] for name in raw}
@@ -537,22 +575,23 @@ def _normalize_secret_env(raw: Any) -> dict[str, tuple[str, ...]]:
     out: dict[str, tuple[str, ...]] = {}
     for name, programs in raw.items():
         key = str(name).strip()
-        if not key:
+        if not key or not _ENV_NAME.match(key):
             continue
         if programs is False:
             continue
         if programs is True:
             programs = ["*"]
         if isinstance(programs, str):
-            programs = [programs]
+            programs = [programs] if programs.strip() else []
         elif not isinstance(programs, (list, tuple, set)):
             programs = []
         names = tuple(
             "*" if str(p).strip() == "*" else PermissionPolicy._program_name(str(p).strip())
             for p in (programs or [])
-            if str(p).strip()
+            if isinstance(p, str) and str(p).strip()
         )
-        out[key] = names or ("*",)
+        # 空/非法 -> 空名单（拒绝注入），绝不回退成 "*"
+        out[key] = names
     return out
 
 
@@ -727,23 +766,23 @@ def _program_allowed(cap: Capability, program: str) -> bool:
     name = PurePath(program.replace("\\", "/")).name
     if name.lower().endswith(".exe"):
         name = name[:-4]
-    wanted = cap.value.lower()
+    wanted = cap.value.split(" ", 1)[0].lower()
     return program.lower() in {wanted, wanted + ".exe"} or name.lower() == wanted
 
 
 __all__ = [
     "BROWSER",
     "DESKTOP",
-    "Capability",
-    "CapabilityError",
-    "Decision",
     "EXEC",
     "FS_READ",
     "FS_WRITE",
     "NET",
-    "PermissionPolicy",
     "SECRET",
     "UI",
+    "Capability",
+    "CapabilityError",
+    "Decision",
+    "PermissionPolicy",
     "capability_covers",
     "command_programs",
     "glob_match",

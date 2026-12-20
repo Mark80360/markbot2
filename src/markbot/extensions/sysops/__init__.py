@@ -1,8 +1,10 @@
 """系统运维（ADR 0015）：查看本机状态、进程、磁盘、端口与服务。
 
-只读工具不声明能力（不访问工作区文件、不执行任意命令）：内部只运行固定的系统查询命令。
-``kill_process`` 声明 ``exec:*`` 但默认不走通用确认（``confirm_exec=False``；strict 档位仍禁止），
-因为它自身拒绝结束 MarkBot、父进程与系统关键进程。
+只读工具声明 ``exec:*``（内部只运行固定的系统查询命令，``confirm_exec=False``
+不逐次确认；strict 档位整体拒绝，避免 strict 下枚举进程/服务）。
+``kill_process`` 声明 ``exec:*`` 且在 handler 内逐次确认（展示 pid/名称/是否强制），
+同时拒绝结束 MarkBot、父进程与系统关键进程。进程命令行展示前脱敏；
+``check_port`` 访问内网/回环地址需确认（或登记在 ``[tools.web] allow_private``）。
 
 有 psutil（``pip install -e ".[sysops]"``）时信息更完整；没有时退回 /proc、ps、tasklist 等。
 """
@@ -27,6 +29,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from markbot.api import ExtensionAPI, Tool, ToolResult
+from markbot.extensions._redact import redact_text
+from markbot.extensions.web import check_target
 
 IS_WINDOWS = sys.platform == "win32"
 PROTECTED_NAMES = {
@@ -45,7 +49,7 @@ def _psutil() -> Any | None:
 
 def _run(argv: list[str], timeout: float = 15) -> tuple[int, str]:
     try:
-        proc = subprocess.run(  # noqa: S603 - 固定的系统查询命令
+        proc = subprocess.run(
             argv, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace"
         )
     except FileNotFoundError:
@@ -136,7 +140,7 @@ def process_rows(limit: int = 15, sort: str = "cpu", name: str = "") -> list[dic
                     "cpu": round(proc.cpu_percent(None), 1),
                     "rss": int(getattr(info.get("memory_info"), "rss", 0) or 0),
                     "user": info.get("username") or "",
-                    "cmd": " ".join(info.get("cmdline") or [])[:160],
+                    "cmd": redact_text(" ".join(info.get("cmdline") or []))[:160],
                 })
             except Exception:  # noqa: BLE001 - 进程已退出或无权限
                 continue
@@ -158,7 +162,7 @@ def process_rows(limit: int = 15, sort: str = "cpu", name: str = "") -> list[dic
                     continue
                 rows.append({"pid": int(parts[0]), "name": parts[4], "cpu": float(parts[1]),
                              "rss": int(parts[2]) * 1024, "user": parts[3],
-                             "cmd": (parts[5] if len(parts) > 5 else "")[:160]})
+                             "cmd": redact_text(parts[5] if len(parts) > 5 else "")[:160]})
     if name:
         needle = name.lower()
         rows = [row for row in rows if needle in row["name"].lower() or needle in row["cmd"].lower()]
@@ -171,8 +175,9 @@ def render_processes(rows: list[dict[str, Any]]) -> str:
     lines = ["  PID    CPU%   内存      名称 / 命令"]
     for row in rows:
         cpu = "-" if row["cpu"] is None else f"{row['cpu']:.1f}"
+        cmd = redact_text(str(row.get("cmd") or ""))
         lines.append(f"{row['pid']:>6} {cpu:>6} {human(row['rss']):>9}  {row['name']}"
-                     + (f"  {row['cmd']}" if row["cmd"] and row["cmd"] != row["name"] else ""))
+                     + (f"  {cmd}" if cmd and cmd != row["name"] else ""))
     return "\n".join(lines)
 
 
@@ -181,7 +186,7 @@ def check_tcp(host: str, port: int, timeout: float) -> tuple[bool, str, float]:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True, "可连接", (time.monotonic() - started) * 1000
-    except socket.timeout:
+    except TimeoutError:
         return False, "连接超时", (time.monotonic() - started) * 1000
     except OSError as exc:
         return False, f"{type(exc).__name__}: {exc.strerror or exc}", (time.monotonic() - started) * 1000
@@ -307,9 +312,11 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult(content=render_processes(rows) + note, details={"processes": rows})
 
     async def disk_usage(ctx: Any, args: DiskIn) -> ToolResult:
-        target = Path(args.path).expanduser()
-        if not target.is_absolute():
-            target = Path(ctx.env.root) / target
+        try:
+            # 经执行环境解析：符号链接指向受保护/工作区外时由路径守卫拒绝
+            target = ctx.env.resolve(args.path)
+        except Exception as exc:  # noqa: BLE001 - 守卫拒绝统一转可读错误
+            return ToolResult.error(f"路径不允许访问: {exc}", denied=True)
         if not target.exists():
             return ToolResult.error(f"路径不存在: {target}")
 
@@ -325,13 +332,39 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult(content=await asyncio.to_thread(collect))
 
     async def check_port(ctx: Any, args: PortIn) -> ToolResult:
-        ok, reason, ms = await asyncio.to_thread(check_tcp, args.host.strip(), args.port, args.timeout_s)
+        host = args.host.strip()
+        # 与 fetch_url 相同的 SSRF 判定：解析失败 fail-closed；内网/回环
+        # 只有登记 allow_private 或用户逐次确认后才探测，避免被诱导扫内网。
+        bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        denial, whitelisted = await check_target(f"http://{bracketed}:{args.port}/", config)
+        if denial and not whitelisted:
+            if "解析" in denial or "缺少主机名" in denial:
+                return ToolResult.error(denial, denied=True)
+            confirm = getattr(ctx, "confirm", None)
+            approved = bool(
+                confirm
+                and await confirm(
+                    "确认探测内网端口",
+                    f"{host}:{args.port} 是非公网地址。确认要探测该端口是否可连接？",
+                )
+            )
+            if not approved:
+                return ToolResult.error(
+                    f"permission denied: 未确认探测内网地址 {host}:{args.port}"
+                    "（可登记到 [tools.web] allow_private 免确认）",
+                    denied=True,
+                )
+        ok, reason, ms = await asyncio.to_thread(check_tcp, host, args.port, args.timeout_s)
         text = f"{args.host}:{args.port} {reason}（{ms:.0f} ms）"
         return ToolResult(content=text, is_error=not ok, details={"open": ok, "ms": round(ms)})
 
     async def service_status(ctx: Any, args: ServiceIn) -> ToolResult:
         name = args.name.strip()
-        if not name or any(ch in name for ch in ";&|`$<>\n"):
+        if (
+            not name
+            or name.startswith("-")
+            or not all(ch.isalnum() or ch in "@._:\\-" for ch in name)
+        ):
             return ToolResult.error("服务名不合法")
 
         def collect() -> str:
@@ -363,7 +396,24 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.error(f"没有进程 {args.pid}")
         if row["name"].lower() in PROTECTED_NAMES:
             return ToolResult.error(f"{row['name']} 是系统关键进程，不允许结束", denied=True)
-        # 确认由权限策略按 exec 规则发起（standard 档位总要确认），这里不再重复询问
+        # handler 内逐次确认（confirm_exec=False 避免与通用 exec 确认重复）；
+        # unrestricted 档位是用户明确的完全信任，不再询问
+        profile = str(getattr(getattr(ctx, "policy", None), "profile", "") or "")
+        if profile != "unrestricted":
+            confirm = getattr(ctx, "confirm", None)
+            approved = bool(
+                confirm
+                and await confirm(
+                    "确认结束进程",
+                    f"结束进程 {args.pid}（{row['name']}）"
+                    + ("，强制结束（SIGKILL）" if args.force else ""),
+                )
+            )
+            if not approved:
+                return ToolResult.error(
+                    "permission denied: 用户未确认结束进程（无人值守的任务无法确认）",
+                    denied=True,
+                )
         ps = _psutil()
         try:
             if ps is not None:
@@ -380,11 +430,11 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult(content=f"已向进程 {args.pid}（{row['name']}）发送{'强制结束' if args.force else '结束'}信号")
 
     specs: list[tuple[str, str, Any, Any, frozenset[str], float]] = [
-        ("system_info", "查看本机状态：系统、CPU、内存、磁盘、运行时长", InfoIn, system_info, frozenset(), 30.0),
-        ("list_processes", "列出占用 CPU / 内存最多的进程，可按名称过滤", ProcIn, list_processes, frozenset(), 30.0),
+        ("system_info", "查看本机状态：系统、CPU、内存、磁盘、运行时长", InfoIn, system_info, frozenset({"exec:*"}), 30.0),
+        ("list_processes", "列出占用 CPU / 内存最多的进程，可按名称过滤", ProcIn, list_processes, frozenset({"exec:*"}), 30.0),
         ("disk_usage", "查看分区剩余空间与目录下占用最大的项目", DiskIn, disk_usage, frozenset({"fs.read:./**"}), 30.0),
         ("check_port", "检查主机端口能否连接（排查服务是否在线）", PortIn, check_port, frozenset({"net:*"}), 40.0),
-        ("service_status", "查看 systemd 服务 / Windows 服务或计划任务的状态与最近日志", ServiceIn, service_status, frozenset(), 30.0),
+        ("service_status", "查看 systemd 服务 / Windows 服务或计划任务的状态与最近日志", ServiceIn, service_status, frozenset({"exec:*"}), 30.0),
         ("kill_process", "结束进程（拒绝自身、父进程与系统关键进程）", KillIn, kill_process, frozenset({"exec:*"}), 30.0),
     ]
     for name, description, params, fn, caps, timeout in specs:
@@ -396,8 +446,12 @@ def setup(api: ExtensionAPI) -> None:
                 handler=fn,
                 capabilities=caps,
                 timeout_s=timeout,
-                # kill_process 自己已做危险进程守卫，不再走通用 exec 确认
-                confirm_exec=(name != "kill_process"),
+                # 固定系统查询 / kill_process 的确认都在 handler 内完成，
+                # 不走通用 exec 确认（避免重复询问）
+                confirm_exec=False,
+                safe_readonly=name in {
+                    "system_info", "list_processes", "disk_usage", "service_status",
+                },
                 expose="deferred",
             )
         )

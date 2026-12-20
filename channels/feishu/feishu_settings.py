@@ -3,13 +3,22 @@
 从 channel.py 拆出（ADR 0005）；入口仍是 channel.py。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+# channels/_shared.py 在父目录：独立进程启动时 sys.path 未必含它，先补齐再导入
+import sys as _sys
+from pathlib import Path as _Path
+
+_CHANNELS_DIR = str(_Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in _sys.path:
+    _sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import default_media_roots
 from feishu_common import (
     FEISHU_BASE,
     LARK_BASE,
@@ -61,6 +70,11 @@ class Settings:
     # 同一聊天的消息由同一个工作线程按顺序处理：内联等太久，期间发来的新消息会排队
     # （2026-11-23：等了 608 秒，两条消息排队 3 分钟）。
     task_wait_s: float = 120.0
+    # webhook 签名校验（X-Lark-Signature）；配置后强制校验
+    encrypt_key: str = ""
+    # 出站媒体允许目录（media_dir + workspace + 已登记项目，见 _shared）
+    media_roots: tuple[Path, ...] = ()
+    config_path: Path | None = None
 
     @property
     def require_mention(self) -> bool:
@@ -162,13 +176,14 @@ def load_settings(config_path: Path | None = None) -> Settings:
         app_secret,
         transcribe_api_key,
         str(section.get("verification_token") or ""),
+        str(section.get("encrypt_key") or ""),
         *(str(value) for value in secrets.values()),
     )
     return Settings(
         app_id=app_id,
         app_secret=app_secret,
         verification_token=str(section.get("verification_token") or "").strip(),
-        host=str(section.get("host") or "0.0.0.0"),
+        host=str(section.get("host") or "127.0.0.1"),
         port=int(section.get("port") or 8790),
         path=str(section.get("path") or "/feishu/event"),
         markbot_url=str(section.get("markbot_url") or "http://127.0.0.1:8787"),
@@ -196,4 +211,16 @@ def load_settings(config_path: Path | None = None) -> Settings:
         workers=max(1, min(16, int(section.get("workers") or 4))),
         async_tasks=bool(section.get("async_tasks", True)),
         task_wait_s=float(section.get("task_wait_s", 120) or 0),
+        encrypt_key=str(
+            _secret_ref(section.get("encrypt_key"))
+            or secrets.get("FEISHU_ENCRYPT_KEY")
+            or ""
+        ).strip(),
+        media_roots=default_media_roots(
+            markbot_home(),
+            media_dir,
+            config_projects=data.get("projects"),
+            extra=_string_list(section.get("media_roots")),
+        ),
+        config_path=path,
     )

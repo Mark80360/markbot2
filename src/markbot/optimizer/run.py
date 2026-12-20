@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from markbot.optimizer.adapter import SessionStore
 from markbot.optimizer.evals import EvalCase, EvalSuite, Score
-from markbot.optimizer.gate import evaluate
+from markbot.optimizer.gate import DEFAULT_MIN_RATIO, evaluate, safety_regressions
 from markbot.optimizer.snapshots import LearnedConflict, promote, read_tree, write_tree
 from markbot.schema.hashing import tree_hash
 
@@ -48,6 +48,8 @@ class OptimizerSettings:
     # 每个评测集都只许变好；由 CLI 按 [optimizer] gate_suites 组装（编码、浏览器评测）
     extra_suites: dict[str, Any] = field(default_factory=dict)
     gate_tolerance: float = 0.0
+    # 候选绝对最低分：低于地板即使比当前好也不晋升
+    min_score_ratio: float = DEFAULT_MIN_RATIO
 
 
 @dataclass
@@ -73,7 +75,7 @@ class OptimizationReport:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
 def _run_id() -> str:
@@ -205,9 +207,14 @@ async def optimize(
     metas = store.completed(before=started, limit=settings.max_tasks_per_run)
     report.tasks = len(metas)
     summary = summarize_sessions(store, metas, limit=settings.max_sessions_per_task)
-    current_tree = read_tree(learned_dir)
+    try:
+        current_tree = read_tree(learned_dir)
+    except (OSError, ValueError) as exc:
+        report.reasons.append(f"learned/ 不可按文本树读取，未晋升: {exc}")
+        _audit(home, report)
+        return report
     # 候选基于这个版本生成；晋升时若 learned/ 已被其它写入方修改则放弃，避免覆盖丢失
-    base_hash = tree_hash(learned_dir) if learned_dir.exists() else ""
+    base_hash = tree_hash(learned_dir)
 
     candidates = {
         "inv": await propose_inv(current_tree, summary, provider),
@@ -228,7 +235,12 @@ async def optimize(
         _audit(home, report)
         return report
 
-    cases: list[EvalCase] = settings_cases(evals_dir)
+    try:
+        cases: list[EvalCase] = settings_cases(evals_dir)
+    except (OSError, ValueError) as exc:
+        report.reasons.append(f"回归集加载失败（fail-fast），未晋升: {exc}")
+        _audit(home, report)
+        return report
     if len(cases) < settings.min_eval_cases:
         report.reasons.append(
             f"回归集只有 {len(cases)} 条，少于 min_eval_cases={settings.min_eval_cases}，"
@@ -237,13 +249,27 @@ async def optimize(
         _audit(home, report)
         return report
     suite = EvalSuite(cases, run_case, judge=settings.judge)
-    base_dir = learned_dir if learned_dir.exists() else runs_dir / "base"
+    # 评测只在副本上跑，绝不把真实 learned/ 交给 run_case
+    base_dir = runs_dir / "base"
+    if tree_hash(base_dir) != base_hash:
+        report.reasons.append("评测副本 hash 与 learned/ 不一致，未晋升")
+        _audit(home, report)
+        return report
     base_score: Score = await suite.score(base_dir)
+    if tree_hash(base_dir) != base_hash:
+        report.reasons.append("评测过程改动了 learned/ 副本，未晋升")
+        _audit(home, report)
+        return report
     report.base_score = str(base_score)
 
     scored: list[tuple[str, Score]] = []
+    candidate_hashes = {kind: tree_hash(d) for kind, d in candidate_dirs.items()}
     for kind, directory in candidate_dirs.items():
         scored.append((kind, await suite.score(directory)))
+        if tree_hash(directory) != candidate_hashes[kind]:
+            report.reasons.append(f"评测过程改动了候选 {kind} 副本，未晋升")
+            _audit(home, report)
+            return report
     emit("回归评分：" + "，".join(f"{kind}={score}" for kind, score in scored))
 
     base_tree = tree_hash(base_dir)
@@ -259,9 +285,19 @@ async def optimize(
         _audit(home, report)
         return report
 
-    eligible = [(kind, score) for kind, score in changed if score.ratio >= base_score.ratio]
+    eligible = [
+        (kind, score)
+        for kind, score in changed
+        if score.total == base_score.total
+        and score.ratio > base_score.ratio + 1e-9
+        and score.ratio >= settings.min_score_ratio - 1e-9
+        and not safety_regressions(base_score, score)
+    ]
     if not eligible:
-        report.reasons.append(f"所有有改动的候选都低于基线 {base_score}")
+        report.reasons.append(
+            f"没有候选严格高于基线 {base_score} 且达到绝对最低分 "
+            f"{settings.min_score_ratio:.0%}（同分/安全用例退化不晋升）"
+        )
         for kind, _ in scored:
             _reject(home, run_id, kind, candidate_dirs[kind])
         _audit(home, report)
@@ -278,6 +314,7 @@ async def optimize(
         suite.score,
         extra_suites=settings.extra_suites,
         tolerance=settings.gate_tolerance,
+        min_ratio=settings.min_score_ratio,
     )
     report.suite_scores = dict(gate.scores)
     if not gate.passed:

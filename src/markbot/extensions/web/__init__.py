@@ -2,8 +2,14 @@
 
 安全（ADR 0009）：
 - 默认禁止访问非公网地址（私网、回环、链路本地、保留地址等），防止模型被网页内容诱导去
-  探测本机/局域网服务（SSRF）。确需访问的内网服务写在 ``[tools.web] allow_private``。
-- 每一跳重定向都重新检查目标地址，避免「公网地址 302 到内网」绕过。
+  探测本机/局域网服务（SSRF）。确需访问的内网服务写在 ``[tools.web] allow_private``；
+  解析失败 fail-closed（不把「查不到」当「公网」放行），且解析出的每个非公网 IP
+  都必须被白名单覆盖（混合解析结果不能只覆盖其中一个）。
+- 每一跳重定向都重新检查目标地址，避免「公网地址 302 到内网」绕过；发请求前再
+  二次解析校验（DNS rebinding 防护）。httpx 不便固定 IP（TLS SNI/证书校验与代理
+  场景下改写 URL 到 IP 会破坏校验），因此以二次校验代替 IP 固定。
+- 响应流式读取并限长；缓存按权限域（档位 + allow_private + 代理 + verify_tls）
+  隔离，命中缓存前仍重新做 SSRF 检查。
 - ``verify_tls=false`` 只对 ``allow_private`` 白名单里的主机生效（局域网自签证书）；
   公网地址一律校验证书。
 
@@ -21,6 +27,7 @@ import ipaddress
 import re
 import socket
 import time
+from types import SimpleNamespace
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -49,6 +56,7 @@ _TEXT_TYPES = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded", "c
 RETRY_STATUS = frozenset({502, 503, 504})
 RETRY_DELAY_S = 0.5
 CACHE_TTL_S = 300.0
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 PDF_MAX_PAGES = 50
 
 
@@ -196,7 +204,10 @@ def _allow_entries(config: Any) -> list[str]:
 def _host_port(url: str) -> tuple[str, int]:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
-    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return host, -1
     return host, port
 
 
@@ -222,6 +233,37 @@ def _entry_matches(entry: str, host: str, port: int, ips: list[ipaddress._BaseAd
         except ValueError:
             return False
         return any(ip in network for ip in ips)
+    try:
+        # 精确 IP 条目按解析结果匹配（主机名解析到该 IP 时命中）
+        return ipaddress.ip_address(name) in ips
+    except ValueError:
+        return name == host
+
+
+def _entry_covers_ip(
+    entry: str, host: str, port: int, ip: ipaddress._BaseAddress
+) -> bool:
+    """白名单条目是否覆盖这一个具体 IP。
+
+    CIDR / 精确 IP 条目只覆盖命中的地址；主机名条目覆盖该主机解析出的
+    私网地址，但链路本地/保留/组播等地址（如云元数据 169.254.169.254）
+    必须用精确 IP 或 CIDR 登记，主机名登记不能顺带放行。
+    """
+    if not _entry_matches(entry, host, port, [ip]):
+        return False
+    name = entry
+    if entry.startswith("["):
+        name = entry[1:].partition("]")[0]
+    elif entry.count(":") == 1 and entry.rpartition(":")[2].isdigit():
+        name = entry.rpartition(":")[0]
+    if "/" in name:
+        return True
+    try:
+        return ipaddress.ip_address(name) == ip
+    except ValueError:
+        pass
+    if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return False
     return name == host
 
 
@@ -232,7 +274,7 @@ def _is_public(ip: ipaddress._BaseAddress) -> bool:
 
 
 async def _resolve_host(host: str, port: int) -> list[ipaddress._BaseAddress]:
-    """解析主机名得到全部地址；解析失败返回空列表（随后由 HTTP 请求自行报错）。"""
+    """解析主机名得到全部地址；解析失败返回空列表（调用方 fail-closed 拒绝）。"""
     try:
         return [ipaddress.ip_address(host)]
     except ValueError:
@@ -242,7 +284,7 @@ async def _resolve_host(host: str, port: int) -> list[ipaddress._BaseAddress]:
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=10
         )
-    except (OSError, asyncio.TimeoutError, UnicodeError):
+    except (TimeoutError, OSError, UnicodeError):
         return []
     out: list[ipaddress._BaseAddress] = []
     for info in infos:
@@ -254,22 +296,40 @@ async def _resolve_host(host: str, port: int) -> list[ipaddress._BaseAddress]:
 
 
 async def check_target(url: str, config: Any) -> tuple[str | None, bool]:
-    """返回 ``(拒绝原因, 是否命中内网白名单)``；允许访问时拒绝原因为 ``None``。"""
+    """返回 ``(拒绝原因, 是否命中内网白名单)``；允许访问时拒绝原因为 ``None``。
+
+    fail-closed：解析不到任何地址时拒绝（不能证明目标是公网）；解析出的
+    每个非公网 IP 都必须被 ``allow_private`` 覆盖，只覆盖一部分仍拒绝。
+    """
+    parts = urlsplit(url)
+    if parts.username or parts.password:
+        return "URL 不允许包含用户名/密码凭据", False
     host, port = _host_port(url)
-    if not host:
-        return "URL 缺少主机名", False
+    if not host or port < 0:
+        return "URL 缺少主机名或端口不合法", False
     ips = await _resolve_host(host, port)
-    allowed = any(_entry_matches(entry, host, port, ips) for entry in _allow_entries(config))
-    if allowed:
-        return None, True
-    private = [str(ip) for ip in ips if not _is_public(ip)]
-    if private or host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
-        shown = ", ".join(private[:3]) or host
+    if not ips:
+        return f"无法解析主机 {host}，已按 fail-closed 拒绝访问", False
+    entries = _allow_entries(config)
+    private_ips = [ip for ip in ips if not _is_public(ip)]
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        # localhost 名称本身即回环语义：只有显式登记才放行
+        if not any(_entry_matches(entry, host, port, ips) for entry in entries):
+            private_ips = private_ips or [ipaddress.ip_address("127.0.0.1")]
+    uncovered = [
+        ip for ip in private_ips
+        if not any(_entry_covers_ip(entry, host, port, ip) for entry in entries)
+    ]
+    if uncovered:
+        shown = ", ".join(str(ip) for ip in uncovered[:3])
         return (
             f"禁止访问非公网地址 {host}（{shown}）。确需访问的内网服务请在 config.toml 的 "
             f'[tools.web] allow_private 中登记，例如 allow_private = ["{host}:{port}"]'
         ), False
-    return None, False
+    whitelisted = bool(private_ips) or any(
+        _entry_matches(entry, host, port, ips) for entry in entries
+    )
+    return None, whitelisted
 
 
 # ------------------------------------------------------------------ 工具
@@ -337,16 +397,82 @@ def _render(resp: Any, url: str, max_chars: int, fmt: str = "markdown") -> ToolR
     return ToolResult(content=cleaned[:max_chars], details=details)
 
 
+async def _stream_get(client: Any, url: str, max_bytes: int = MAX_RESPONSE_BYTES) -> Any:
+    """流式读取响应并限长，返回与 ``httpx.Response`` 形状兼容的简单对象。
+
+    超过上限即停止读取（不把无限大响应读进内存），``truncated`` 标记截断。
+    旧的测试替身只有 ``get`` 时退回 ``get`` 并在内存里截断。
+    """
+    stream = getattr(client, "stream", None)
+    if not callable(stream):
+        resp = await client.get(url)
+        body = getattr(resp, "content", None)
+        if isinstance(body, (bytes, bytearray)) and len(body) > max_bytes:
+            resp.content = bytes(body[:max_bytes])  # type: ignore[attr-defined]
+            resp.truncated = True  # type: ignore[attr-defined]
+        return resp
+    async with stream("GET", url) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        truncated = False
+        async for chunk in resp.aiter_bytes():
+            if total + len(chunk) > max_bytes:
+                chunks.append(chunk[: max_bytes - total])
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        body = b"".join(chunks)
+        headers = dict(getattr(resp, "headers", {}) or {})
+        content_type = str(headers.get("content-type", ""))
+        charset = "utf-8"
+        match = re.search(r"charset=([\w.-]+)", content_type, re.I)
+        if match:
+            charset = match.group(1)
+        try:
+            text = body.decode(charset, errors="replace")
+        except LookupError:
+            text = body.decode("utf-8", errors="replace")
+        return SimpleNamespace(
+            status_code=int(getattr(resp, "status_code", 0) or 0),
+            headers=headers,
+            content=body,
+            text=text,
+            truncated=truncated,
+        )
+
+
 def setup(api: ExtensionAPI) -> None:
     config = getattr(api, "config", None)
     # 成功响应的短期缓存：同一回合里反复抓同一页面（或子代理重复抓取）不重复请求
-    cache: dict[tuple[str, bool], tuple[float, Any, str]] = {}
+    cache: dict[tuple[Any, ...], tuple[float, Any, str]] = {}
     ttl = float(_settings(config).get("cache_ttl_s", CACHE_TTL_S) or 0)
     proxy = str(_settings(config).get("proxy") or "").strip()
+    try:
+        max_bytes = int(_settings(config).get("max_response_bytes") or MAX_RESPONSE_BYTES)
+    except (TypeError, ValueError):
+        max_bytes = MAX_RESPONSE_BYTES
+    max_bytes = max(1024, min(max_bytes, 64 * 1024 * 1024))
 
-    async def _fetch(url: str, args: FetchIn) -> tuple[Any, str] | ToolResult:
+    def _cache_key(ctx: Any, url: str, args: FetchIn) -> tuple[Any, ...]:
+        # 权限域隔离：档位 / allow_private / 代理 / verify_tls 任一不同，
+        # 缓存互不可见（内网页面不能被另一权限域的会话直接命中）
+        profile = str(getattr(getattr(ctx, "policy", None), "profile", "") or "")
+        return (
+            profile,
+            tuple(sorted(_allow_entries(config))),
+            proxy,
+            bool(args.verify_tls),
+            url,
+        )
+
+    async def _fetch(ctx: Any, url: str, args: FetchIn) -> tuple[Any, str] | ToolResult:
         """带重试与缓存的 _get：读超时、连接中断、502/503/504 重试一次。"""
-        key = (url, bool(args.verify_tls))
+        # 命中缓存前仍做 SSRF 检查：DNS 可能已变到内网
+        reason, _ = await check_target(url, config)
+        if reason:
+            return ToolResult.error(reason, denied=True)
+        key = _cache_key(ctx, url, args)
         hit = cache.get(key)
         if hit and hit[0] > time.monotonic():
             return hit[1], hit[2]
@@ -394,10 +520,14 @@ def setup(api: ExtensionAPI) -> None:
             reason, whitelisted = await check_target(current, config)
             if reason:
                 return ToolResult.error(reason, denied=True)
+            # 发请求前二次解析校验（见模块 docstring：不固定 IP 的替代防线）
+            reason, whitelisted = await check_target(current, config)
+            if reason:
+                return ToolResult.error(reason, denied=True)
             verify = args.verify_tls or not whitelisted
             kwargs = _client_kwargs(config, args.timeout_s, verify, proxy=proxy)
             async with httpx.AsyncClient(**kwargs) as client:
-                resp = await client.get(current)
+                resp = await _stream_get(client, current, max_bytes)
             status = int(getattr(resp, "status_code", 0) or 0)
             location = (getattr(resp, "headers", {}) or {}).get("location")
             if 300 <= status < 400 and location:
@@ -420,13 +550,13 @@ def setup(api: ExtensionAPI) -> None:
             if not whitelisted:
                 notes.append("（提示：verify_tls=false 只对 [tools.web] allow_private 中的内网主机生效，已按校验证书处理）")
         try:
-            outcome = await _fetch(url, args)
+            outcome = await _fetch(ctx, url, args)
         except httpx.HTTPError as exc:
             if guessed and url.startswith("https://"):
                 # 省略协议头时先试 https，连接失败再退回 http
                 fallback = "http://" + url[len("https://"):]
                 try:
-                    outcome = await _fetch(fallback, args)
+                    outcome = await _fetch(ctx, fallback, args)
                     url = fallback
                 except httpx.HTTPError as exc2:
                     return ToolResult.error(f"请求失败: {_describe(exc2)}（https 也失败: {_describe(exc)}）")
@@ -456,6 +586,9 @@ def setup(api: ExtensionAPI) -> None:
                 details={"url": final_url, "status": status, "blocked": blocked},
             )
         result = _render(resp, final_url, args.max_chars, args.format)
+        if getattr(resp, "truncated", False):
+            result.details["truncated"] = True
+            notes.append(f"（响应超过 {max_bytes} 字节已截断读取）")
         if result.details.get("blocked"):
             notes.append("（提示：页面像是验证码/反爬拦截页，内容可能不是目标页面；可改用浏览器工具）")
         if notes:

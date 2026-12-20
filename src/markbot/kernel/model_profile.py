@@ -105,4 +105,4 @@ def resolve_model_profile(cfg: Config, provider: Any = None) -> ModelProfile:
     )
 
 
-__all__ = ["ModelProfile", "PROMPT_STYLES", "THINKING_MODES", "resolve_model_profile"]
+__all__ = ["PROMPT_STYLES", "THINKING_MODES", "ModelProfile", "resolve_model_profile"]

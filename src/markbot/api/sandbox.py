@@ -31,12 +31,21 @@ ENV_ALLOWLIST = frozenset(_BASE_ENV | _WINDOWS_ENV | PROXY_ENV)
 _WINDOWS = os.name == "nt"
 
 
+# 单流保留上限与总排水上限：communicate() 整段读入会让 `yes` 类命令把
+# 内存吃光。保留前 1MiB（combined 默认只展示 20k 字符，足够定位问题），
+# 超出部分继续排水丢弃以免管道堵死；排水总量超限则杀进程组止损。
+MAX_STREAM_BYTES = 1 << 20
+MAX_DRAIN_BYTES = 8 << 20
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     returncode: int
     stdout: str
     stderr: str
     timed_out: bool = False
+    # 输出曾超过保留上限被截断（stdout/stderr 不是完整输出）
+    truncated: bool = False
 
     @property
     def ok(self) -> bool:
@@ -46,6 +55,8 @@ class ProcessResult:
         text = self.stdout
         if self.stderr:
             text = f"{text}\n[stderr]\n{self.stderr}" if text else self.stderr
+        if self.truncated:
+            text += f"\n[输出超过 {MAX_STREAM_BYTES} 字节保留上限，已截断]"
         if self.timed_out:
             text += "\n[timeout]"
         total = len(text)
@@ -197,26 +208,67 @@ def kill_pid_tree(pid: int) -> None:
         pass
 
 
+async def _drain(stream: asyncio.StreamReader | None, proc: asyncio.subprocess.Process) -> tuple[bytes, bool]:
+    """流式读取：保留前 ``MAX_STREAM_BYTES``，其余排水丢弃；总量超限杀进程组。"""
+    if stream is None:
+        return b"", False
+    kept = bytearray()
+    total = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if len(kept) < MAX_STREAM_BYTES:
+            kept.extend(chunk[: MAX_STREAM_BYTES - len(kept)])
+        if total > MAX_STREAM_BYTES:
+            truncated = True
+        if total > MAX_DRAIN_BYTES:
+            _kill_tree(proc)
+            break
+    return bytes(kept), truncated
+
+
 async def _communicate(proc: asyncio.subprocess.Process, timeout_s: float) -> ProcessResult:
     timed_out = False
+    readers = [
+        asyncio.ensure_future(_drain(proc.stdout, proc)),
+        asyncio.ensure_future(_drain(proc.stderr, proc)),
+    ]
+
+    async def collect() -> tuple[tuple[bytes, bool], tuple[bytes, bool]]:
+        out, err = await asyncio.gather(*readers)
+        await proc.wait()
+        return out, err
+
+    # shield：超时时不能连带取消排水任务，否则杀进程后无从回收已读输出
+    task = asyncio.ensure_future(collect())
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except asyncio.TimeoutError:
+        (out, out_trunc), (err, err_trunc) = await asyncio.wait_for(
+            asyncio.shield(task), timeout=timeout_s
+        )
+    except TimeoutError:
         timed_out = True
         _kill_tree(proc)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=_REAP_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            out, err = b"", b""
+            (out, out_trunc), (err, err_trunc) = await asyncio.wait_for(
+                asyncio.shield(task), timeout=_REAP_TIMEOUT_S
+            )
+        except TimeoutError:
+            task.cancel()
+            out, err, out_trunc, err_trunc = b"", b"", False, False
     except BaseException:
         # 外层取消（工具超时、回合中断、Ctrl-C）：必须连同进程组一起杀掉，否则留下孤儿进程
         _kill_tree(proc)
+        task.cancel()
         raise
     return ProcessResult(
         returncode=proc.returncode if proc.returncode is not None else -1,
         stdout=_decode(out),
         stderr=_decode(err),
         timed_out=timed_out,
+        truncated=out_trunc or err_trunc,
     )
 
 
@@ -299,6 +351,8 @@ async def run_shell_sandboxed(
 
 __all__ = [
     "ENV_ALLOWLIST",
+    "MAX_DRAIN_BYTES",
+    "MAX_STREAM_BYTES",
     "PROXY_ENV",
     "SHELL_CHOICES",
     "ProcessResult",

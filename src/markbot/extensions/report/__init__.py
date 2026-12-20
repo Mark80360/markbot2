@@ -4,13 +4,13 @@
 加上模型写的背景、改动说明、风险与后续，生成 Markdown 报告，写到会话临时目录
 ``<home>/sessions/<id>/scratch/reports/``。回复里用 ``[报告](路径)`` 链接，飞书渠道会把文件一并发出。
 
-报告只写入会话临时目录（经执行环境的路径守卫），因此不声明 fs 能力、不需要逐次确认。
+报告只写入会话临时目录（经执行环境的路径守卫），声明 ``ui`` 能力、不需要逐次确认；strict 档位禁止写报告。
 """
 
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -56,7 +56,7 @@ def _verifications(session: Any) -> str:
         except (TypeError, ValueError):
             at = 0.0
         # 带 UTC 时区解析时间戳：Windows 上负偏移时区的 fromtimestamp(0) 会抛 OSError
-        stamp = datetime.fromtimestamp(at, timezone.utc).astimezone().strftime("%H:%M")
+        stamp = datetime.fromtimestamp(at, UTC).astimezone().strftime("%H:%M")
         state = "✅ 通过" if item.get("ok") else "❌ 未通过"
         lines.append(f"- {stamp} {item.get('kind')} {state}：{item.get('summary', '')}")
     return "\n".join(lines)
@@ -103,6 +103,8 @@ def render(args: ReportIn, session: Any) -> str:
 
 def setup(api: ExtensionAPI) -> None:
     async def write_report(ctx, args: ReportIn) -> ToolResult:
+        if str(getattr(getattr(ctx, "policy", None), "profile", "") or "") == "strict":
+            return ToolResult.error("strict 模式禁止写报告文件", denied=True)
         directory = _report_dir(ctx)
         if directory is None:
             return ToolResult.error("当前环境没有会话临时目录，无法生成报告")
@@ -132,6 +134,7 @@ def setup(api: ExtensionAPI) -> None:
             ),
             params=ReportIn,
             handler=write_report,
+            capabilities=frozenset({"ui"}),
         )
     )
 

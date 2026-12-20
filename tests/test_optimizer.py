@@ -79,7 +79,7 @@ def test_gate_rejects_regression(tmp_path):
     write_tree(candidate, {"strategy/system_prompt.md": "b"})
 
     async def scored(harness: Path) -> Score:
-        return Score(passed=1, total=1) if harness == current else Score(passed=0, total=1)
+        return Score(passed=1, total=1) if harness.name == "current" else Score(passed=0, total=1)
 
     result = asyncio.run(evaluate(candidate, current, scored))
     assert not result.passed
@@ -144,7 +144,8 @@ def test_optimize_promotes_and_is_rollbackable(tmp_path):
     learned = _prepare_home(home, project)
 
     async def run_case(harness_dir: Path, case: EvalCase) -> str:
-        return "hello-markbot"
+        # 候选必须严格高于基线才晋升（同分不晋升）
+        return "hello-markbot" if harness_dir.name in {"inv", "dom"} else ""
 
     report = asyncio.run(
         optimize(
@@ -180,7 +181,7 @@ def test_optimize_rejects_when_regression_drops(tmp_path):
     learned = _prepare_home(home, project)
 
     async def run_case(harness_dir: Path, case: EvalCase) -> str:
-        return "" if "candidates" in str(harness_dir) else "hello-markbot"
+        return "" if harness_dir.name in {"inv", "dom"} else "hello-markbot"
 
     report = asyncio.run(
         optimize(
@@ -194,7 +195,7 @@ def test_optimize_rejects_when_regression_drops(tmp_path):
         )
     )
     assert not report.promoted
-    assert any("低于基线" in reason for reason in report.reasons), report.reasons
+    assert any("严格高于基线" in reason for reason in report.reasons), report.reasons
     assert read_tree(learned)["strategy/system_prompt.md"] == "base\n"
 
 
@@ -205,7 +206,7 @@ def test_optimize_dry_run_does_not_promote(tmp_path):
     learned = _prepare_home(home, project)
 
     async def run_case(harness_dir: Path, case: EvalCase) -> str:
-        return "hello-markbot"
+        return "hello-markbot" if harness_dir.name in {"inv", "dom"} else ""
 
     report = asyncio.run(
         optimize(
@@ -285,7 +286,7 @@ def test_llm_judge_is_scored_when_judge_given():
         prompt="p",
         checks=(Check(type="contains", value="ok"), Check(type="llm_judge", rubric="礼貌")),
     )
-    assert asyncio.run(score_case("ok", case)).total == 1  # 无 judge 时跳过
+    assert asyncio.run(score_case("ok", case)).total == 2  # 无 judge 也计入分母
     passed = asyncio.run(score_case("ok", case, judge=lambda text, rubric: "ok" in text))
     assert (passed.passed, passed.total) == (2, 2)
 

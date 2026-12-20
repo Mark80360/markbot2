@@ -163,7 +163,7 @@ def test_inject_is_seen_after_tool_result(make_kernel):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="block_tool", description="阻塞", params=_Empty, handler=block, timeout_s=30)
+        Tool(name="block_tool", description="阻塞", params=_Empty, handler=block, timeout_s=30, safe_readonly=True)
     )
 
     thread, box = _run_in_thread(kernel, "先做任务", "sess_inject_1")
@@ -229,7 +229,7 @@ def test_cancel_discards_pending_injection(make_kernel):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="block_tool", description="阻塞", params=_Empty, handler=block, timeout_s=30)
+        Tool(name="block_tool", description="阻塞", params=_Empty, handler=block, timeout_s=30, safe_readonly=True)
     )
     thread, box = _run_in_thread(kernel, "先做任务", "sess_inject_3")
     assert _wait_for(

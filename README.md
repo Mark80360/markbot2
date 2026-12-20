@@ -46,6 +46,16 @@ pip install -e ".[browser]"      # 内置 Playwright 浏览器
 pip install -e ".[pdf]"          # fetch_url 解析 PDF
 pip install -e ".[desktop]"      # 桌面控制（mss / pillow / pyautogui）
 pip install -e ".[sysops]"       # 更完整的系统与进程信息（psutil）
+pip install -e ".[all]"          # 全部运行时可选依赖（不含 dev）
+```
+
+不做开发时也可以装构建产物（wheel/sdist 含 `channels/`、`capabilities/`、
+`evals/` 运行时资源，位于包内 `markbot/_bundled/` 下）：
+
+```bash
+pip install build && python -m build     # 生成 dist/*.whl 与 dist/*.tar.gz
+pip install dist/markbot-*.whl           # 或直接 pip install .（非 editable）
+pip install ".[all]"                     # 从源码装全部可选依赖（非 editable）
 ```
 
 安装后可用的入口：
@@ -115,7 +125,7 @@ provider = "echo"
 ## 快速开始
 
 ```bash
-markbot init                               # 初始化 ~/.markbot（最宽松档位 + 终端里向导填模型服务）
+markbot init                               # 初始化 ~/.markbot（默认 standard 档位 + 终端里向导填模型服务）
 markbot "把 hello.txt 的内容总结成一句话"   # 一次性执行
 markbot chat                               # 交互式多轮会话（/new、/session、/skills、/skill:<name>、/exit）
 markbot selftest                           # 自检：依赖方向、运行时视图、Agent Loop
@@ -127,11 +137,13 @@ markbot doctor                             # 运行时诊断
 
 ```bash
 markbot init --model sensenova-6.8-flash --base-url http://127.0.0.1:3000/v1 --api-key sk-...
-markbot init --force --profile standard     # 换回更保守的权限档位
+markbot init --force --profile unrestricted # 显式换到最宽松档位（不再逐次确认）
 ```
 
-生成的 `config.toml` 默认是**最宽松档位**（`profile = "unrestricted"`：执行命令、写文件都不再
-逐次确认；受保护目录与能力上限这类硬性拒绝仍然生效），并预置了常用命令的 `allow_exec`。
+生成的 `config.toml` 默认是 **`standard` 档位**（`profile = "standard"`：写文件、执行命令
+逐次确认），并预置了常用命令的 `allow_exec`。确认自己完全信任这台机器与模型时，
+再用 `--profile trusted` / `--profile unrestricted` 放宽；受保护目录与能力上限这类
+硬性拒绝在任何档位都生效。
 
 首次使用建议：
 
@@ -145,7 +157,7 @@ markbot packages               # 查看分发包与信任状态
 
 | 命令 | 作用 |
 |---|---|
-| `markbot init [--force] [--home DIR] [--provider P] [--model M] [--base-url URL] [--api-key KEY] [--profile 档位]` | 初始化 `~/.markbot`：生成配置（默认 `unrestricted` 档位）、密钥文件、信任表与目录；终端里向导填模型服务 |
+| `markbot init [--force] [--home DIR] [--provider P] [--model M] [--base-url URL] [--api-key KEY] [--profile 档位]` | 初始化 `~/.markbot`：生成配置（默认 `standard` 档位）、密钥文件、信任表与目录；终端里向导填模型服务 |
 | `markbot "<prompt>"` | 一次性执行请求 |
 | `markbot chat` | 交互式会话；同一 session 保留多轮上下文，`/new` 开新会话 |
 | `markbot selftest [--inject-failure <pkg>]` | 自检与故障注入隔离验证 |
@@ -189,7 +201,7 @@ max_concurrent_turns = 4       # serve/gateway 同时执行的回合数；同一
 context_budget_ratio = 0.8     # 用量达到 max_tokens 的 80% 时触发上下文压缩
 
 [permissions]
-# init 生成的配置默认是 unrestricted（最宽松，不再逐次确认）；示例这里给 standard。
+# init 生成的配置默认就是 standard（写/执行逐次确认）；完全可信任时再改 unrestricted。
 profile = "standard"           # strict | standard | trusted | unrestricted（完全不询问）
 confirm_on_write = true
 confirm_on_exec = true
@@ -519,6 +531,51 @@ moderation_markers = ["risk control"]   # 追加网关特有的审核拒绝文�
 moderation_new_session = true           # 审核拒绝且无法恢复时自动换到带摘要的新会话
 ```
 
+### 智能与效率（路由 / 验证 / 记忆检索 / 度量）
+
+模型分级路由按任务复杂度确定性选已配置的角色模型（不额外调模型）：简单问答走
+`fast`、编码/审查走 `coder`、长/复杂任务走主模型并提高推理档位；没配对应角色时
+行为不变。注意 fast 现在也会承接简单问答的完整工具循环，若 fast 是不支持工具
+调用的小模型，把 `fast_role` 设为 `""` 关闭该档。项目 `.markbot/settings.toml`
+不能改本节。
+
+```toml
+[agent.routing]
+enabled = true
+simple_max_score = 20
+complex_min_score = 60
+# fast_role = "fast"   # "" 禁用该档
+# coder_role = "coder"
+```
+
+验证闭环：本回合改了代码又声称完成时，系统先要求跑测试/检查，失败信息注入
+继续修复，最多 `verify_max_attempts` 次，用尽后答复标注未验证；文档/配置改动
+至多提醒回读。旧 `verify_reminder = false` 等价 `verify_mode = "off"`。
+
+```toml
+[dev]
+verify_mode = "enforce"   # off | remind | enforce
+verify_max_attempts = 2
+```
+
+停滞检测（同工具同参数重复、连续失败、无进展）、只读工具短 TTL 缓存、相同
+工具结果去重在 `[efficiency]` 配置（默认开，阈值 0 关闭对应检测，`enabled =
+false` 全关）。记忆检索为 FTS5 BM25 + 中文二元组 + 标题/时效/重要性加权的
+统一排序（常驻与 wiki 同池），索引内存现建、不落盘，`forget` 后立即可见。
+上下文压缩摘要为六段结构（目标/已做决定/改动文件/未完成/验收标准/风险与
+关键标识符），标识符确定性补回不丢失。
+
+`markbot stats` 另含任务成功率、平均步数、每任务 token、延迟 p50/p95、重试/
+停滞/缓存命中/路由分布；成本仅在配置单价时计算：
+
+```toml
+[stats]
+input_per_1k = 0.0
+output_per_1k = 0.0
+# cached_input_per_1k = 0.0
+# currency = "CNY"
+```
+
 ### 定时任务的权限提示
 
 创建定时任务时会检查无人值守执行可能被拒绝的操作（命令不在 `allow_exec`、写文件需要确认、用到的密钥没有在
@@ -535,7 +592,7 @@ moderation_new_session = true           # 审核拒绝且无法恢复时自动�
 ```toml
 [channels.weixin]
 markbot_url = "http://127.0.0.1:8787"
-allow_from = ["wxid_xxx"]     # 留空不限制；修改后自动生效，无需重启
+allow_from = ["wxid_xxx"]     # 必须填写：留空拒绝所有发送者；修改后自动生效，无需重启
 send_typing = true            # 处理期间显示「对方正在输入」
 # port = 8791                 # 授权确认/后台通知只监听 127.0.0.1
 # state_dir = "~/.markbot/channels/weixin"   # account.json 与 weixin.db
@@ -582,7 +639,7 @@ user_agent = ""           # 留空使用内置的浏览器 UA
 allow_plaintext_secrets = false   # config.toml 含明文密钥时拒绝启动 chat/serve/gateway
 
 [packages]
-trust_repo_from_git = true        # 仓库内置包已提交且无未提交改动时自动信任（开发模式）
+trust_repo_from_git = false       # 默认关；设 true 后仓库内置包已提交且无未提交改动时自动信任（开发模式）
 ```
 
 - 每轮请求的系统提示里会注入 `<env>` 块：当前时间与时区、操作系统、命令 shell、工作目录，
@@ -640,7 +697,7 @@ allow_commands = ["curl -s http://127.0.0.1:11235/*"]     # 或只放行某条�
 
 在飞书会话里也可以临时授权：发送 `/allow curl` 让该会话免确认执行 curl，`/deny curl` 撤销，`/allow` 查看当前授权。没有放行时，机器人会在会话里询问，回复 `1` 允许、`2` 拒绝、`3` 本轮不再重复确认（3 分钟内有效；`3` 仅在当前这次问答内生效，回合结束即失效）。
 
-飞书渠道除了文本，还会解析富文本、卡片和分享卡片；图片、文件、语音会下载到 `~/.markbot/media/feishu` 并把路径写进提示词。收到消息先加 `react_emoji` 表情，处理完成后移除并换成 `done_emoji`。回复按内容复杂度自动选择纯文本、富文本或 Markdown 卡片发送，卡片失败会回退纯文本。`group_policy` 控制群聊是否需要 @ 机器人，`topic_isolation` 让群内每个话题使用独立会话，`reply_to_message` 开启引用回复，`allow_from` 可限制发送者。
+飞书渠道除了文本，还会解析富文本、卡片和分享卡片；图片、文件、语音会下载到 `~/.markbot/media/feishu` 并把路径写进提示词。收到消息先加 `react_emoji` 表情，处理完成后移除并换成 `done_emoji`。回复按内容复杂度自动选择纯文本、富文本或 Markdown 卡片发送，卡片失败会回退纯文本。`group_policy` 控制群聊是否需要 @ 机器人，`topic_isolation` 让群内每个话题使用独立会话，`reply_to_message` 开启引用回复，`allow_from` 限制发送者（留空时普通消息兼容旧配置放行但会警告，确认操作一律拒绝；强烈建议显式填写，微信则留空拒绝所有发送者）。
 
 ### 信任表
 

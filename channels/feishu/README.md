@@ -20,7 +20,7 @@ mode = "longconn"                        # longconn（推荐，无需公网）| 
 app_id = "cli_xxxxxxxx"
 verification_token = "xxxxxxxx"          # 仅 webhook 模式需要，可留空
 port = 8790                              # 仅 webhook 模式使用
-host = "0.0.0.0"
+host = "127.0.0.1"                       # 默认回环；webhook 经反向代理转发
 path = "/feishu/event"
 markbot_url = "http://127.0.0.1:8787"    # markbot serve 地址
 markbot_timeout_s = 300
@@ -71,7 +71,7 @@ webhook 模式的两点限制：
 
 - 事件来源只靠请求体里的 `verification_token` 校验，**没有**实现飞书的 `encrypt_key`
   加密与 `X-Lark-Signature` 签名校验（收到加密事件会直接返回 400）。需要签名校验时用 `longconn`。
-- `host = "0.0.0.0"` 会让端口对局域网可见，但 `/confirm-request` 与 `/notify`
+- `host = "127.0.0.1"                       # 默认回环；webhook 经反向代理转发` 会让端口对局域网可见，但 `/confirm-request` 与 `/notify`
   只接受来自回环地址且带 `X-MarkBot-Token` 的请求，其余一律 401。
 
 ## 3. 启动
@@ -126,7 +126,7 @@ markbot gateway stop       # 停止
 ## 5. 已知限制
 
 - 流式展示只覆盖模型第一轮文本；工具调用后的最终答复会替换卡片内容
-- 出站媒体需要本地文件真实存在；相对路径按渠道进程工作目录与 `~/.markbot` 解析
+- 出站媒体只允许 `media_dir`、`~/.markbot/workspace` 与已登记项目目录内的文件（扩展名白名单 + 大小上限，符号链接逃逸拒绝）；可用 `media_roots` 追加目录
 - webhook 模式未实现事件加密（AES）；若后台开启了 Encrypt Key，请关闭或改用 `longconn`（加密由飞书 SDK 处理）
 - 单工作线程串行处理：MarkBot 的 `/chat` 本身是串行的，多群高并发时建议先限制入口速率
 - 渠道自身日志输出到 stdout；MarkBot 侧日志仍在 `~/.markbot/logs/`

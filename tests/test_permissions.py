@@ -233,7 +233,11 @@ def test_opaque_commands_always_need_confirmation(tmp_path, command):
         root=tmp_path,
     )
     decision = policy.check(tool, {"command": command})
-    assert decision.allowed and decision.requires_confirmation, decision.reason
+    if ".markbot" in command:
+        # 受保护路径直接拒绝，比强制确认更强
+        assert not decision.allowed, decision.reason
+    else:
+        assert decision.allowed and decision.requires_confirmation, decision.reason
 
 
 def test_unrestricted_profile_never_asks(tmp_path):

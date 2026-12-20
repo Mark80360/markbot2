@@ -21,6 +21,8 @@ def setup(api: ExtensionAPI) -> None:
             description="原样返回输入文本，用于连通性检查",
             params=EchoIn,
             handler=echo,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
 

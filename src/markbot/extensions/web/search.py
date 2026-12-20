@@ -33,6 +33,7 @@ BACKENDS = ("searxng", "tavily", "brave", "bing", "bing_html", "duckduckgo")
 KEY_DEFAULTS = {"tavily": "TAVILY_API_KEY", "brave": "BRAVE_API_KEY", "bing": "BING_API_KEY"}
 CACHE_TTL_S = 600.0
 SNIPPET_CHARS = 300
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -213,6 +214,47 @@ def backend_chain(settings: dict[str, Any], has_secret: Any) -> list[str]:
     return [*chain, "bing_html", "duckduckgo"]
 
 
+async def _request(client: Any, method: str, url: str, **kwargs: Any) -> Any:
+    """流式请求并把响应体限制在 MAX_RESPONSE_BYTES 内（超限截断）。
+
+    返回形状与 ``httpx.Response`` 兼容（status_code/headers/text/json/
+    raise_for_status）。旧测试替身没有 ``stream`` 时退回 get/post。
+    """
+    stream = getattr(client, "stream", None)
+    if not callable(stream):
+        return await getattr(client, method.lower())(url, **kwargs)
+    async with stream(method, url, **kwargs) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            if total + len(chunk) > MAX_RESPONSE_BYTES:
+                chunks.append(chunk[: MAX_RESPONSE_BYTES - total])
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        body = b"".join(chunks)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        headers = dict(getattr(resp, "headers", {}) or {})
+
+    import json as _json
+    from types import SimpleNamespace
+
+    def _raise() -> None:
+        if status >= 400:
+            raise httpx.HTTPStatusError(
+                f"HTTP {status}", request=None, response=None  # type: ignore[arg-type]
+            )
+
+    return SimpleNamespace(
+        status_code=status,
+        headers=headers,
+        content=body,
+        text=body.decode("utf-8", errors="replace"),
+        json=lambda: _json.loads(body.decode("utf-8", errors="replace") or "{}"),
+        raise_for_status=_raise,
+    )
+
+
 async def _search(
     client: httpx.AsyncClient, backend: str, query: str, limit: int, recency: str,
     settings: dict[str, Any], key: str,
@@ -223,15 +265,16 @@ async def _search(
         params = {"q": query, "format": "json", "language": str(settings.get("language") or "zh-CN")}
         if window:
             params["time_range"] = window
-        resp = await client.get(f"{base}/search", params=params)
+        resp = await _request(client, "GET", f"{base}/search", params=params)
         resp.raise_for_status()
         return parse_searxng(resp.json())
     if backend == "tavily":
         body: dict[str, Any] = {"query": query, "max_results": limit}
         if window:
             body["time_range"] = window
-        resp = await client.post(
-            "https://api.tavily.com/search", json=body, headers={"Authorization": f"Bearer {key}"}
+        resp = await _request(
+            client, "POST", "https://api.tavily.com/search",
+            json=body, headers={"Authorization": f"Bearer {key}"},
         )
         resp.raise_for_status()
         return parse_tavily(resp.json())
@@ -239,8 +282,8 @@ async def _search(
         params = {"q": query, "count": min(limit, 20)}
         if window:
             params["freshness"] = window
-        resp = await client.get(
-            "https://api.search.brave.com/res/v1/web/search",
+        resp = await _request(
+            client, "GET", "https://api.search.brave.com/res/v1/web/search",
             params=params,
             headers={"X-Subscription-Token": key, "Accept": "application/json"},
         )
@@ -250,8 +293,8 @@ async def _search(
         params = {"q": query, "count": min(limit, 50), "mkt": str(settings.get("market") or "zh-CN")}
         if window:
             params["freshness"] = window
-        resp = await client.get(
-            "https://api.bing.microsoft.com/v7.0/search",
+        resp = await _request(
+            client, "GET", "https://api.bing.microsoft.com/v7.0/search",
             params=params,
             headers={"Ocp-Apim-Subscription-Key": key},
         )
@@ -261,14 +304,14 @@ async def _search(
         params = {"q": query, "count": min(limit, 30)}
         if window:
             params["filters"] = window
-        resp = await client.get("https://cn.bing.com/search", params=params)
+        resp = await _request(client, "GET", "https://cn.bing.com/search", params=params)
         resp.raise_for_status()
         return parse_bing_html(resp.text)
     if backend == "duckduckgo":
         params = {"q": query, "kl": str(settings.get("region") or "cn-zh")}
         if window:
             params["df"] = window
-        resp = await client.get("https://html.duckduckgo.com/html/", params=params)
+        resp = await _request(client, "GET", "https://html.duckduckgo.com/html/", params=params)
         resp.raise_for_status()
         return parse_duckduckgo(resp.text)
     raise ValueError(f"未知搜索后端: {backend}")
@@ -298,7 +341,8 @@ def register_search(api: Any) -> None:
         if args.site.strip():
             query = f"site:{args.site.strip()} {query}"
         chain = backend_chain(settings, lambda name: bool(_secret(ctx, name)))
-        key = (query, str(args.max_results), args.recency, ",".join(chain))
+        profile = str(getattr(getattr(ctx, "policy", None), "profile", "") or "")
+        key = (profile, _proxy(config), query, str(args.max_results), args.recency, ",".join(chain))
         hit = cache.get(key)
         if hit and hit[0] > time.monotonic():
             return ToolResult(content=render(hit[1], hit[2], query), details={"backend": hit[2], "results": hit[1], "cached": True})
@@ -347,7 +391,7 @@ def register_search(api: Any) -> None:
             description="搜索网络，返回标题、链接、摘要与日期；新闻类问题可设置 recency。",
             params=SearchIn,
             handler=web_search,
-            capabilities=frozenset({"net:*"}),
+            capabilities=frozenset({"net:*", "secret:*"}),
             timeout_s=60.0,
         )
     )

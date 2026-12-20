@@ -374,11 +374,12 @@ def test_check_port(tmp_path):
     port = server.getsockname()[1]
     try:
         tool = _setup(sysops)["check_port"]
-        ok = _call(tool, _ctx(tmp_path), host="127.0.0.1", port=port)
+        # 内网/回环端口探测需确认
+        ok = _call(tool, _ctx(tmp_path, ui=_YesUI()), host="127.0.0.1", port=port)
         assert not ok.is_error and ok.details["open"] is True
     finally:
         server.close()
-    closed = _call(tool, _ctx(tmp_path), host="127.0.0.1", port=port, timeout_s=0.5)
+    closed = _call(tool, _ctx(tmp_path, ui=_YesUI()), host="127.0.0.1", port=port, timeout_s=0.5)
     assert closed.is_error and closed.details["open"] is False
 
 
@@ -425,7 +426,7 @@ def test_browser_eval_raw_and_server():
     assert raw["tools"]["browser"]["confirm"] == "none" and raw["tools"]["desktop"]["enabled"] is False
     server, base = eval_browser.serve(REPO / "evals" / "browser" / "js-table" / "site")
     try:
-        with urllib.request.urlopen(base + "/index.html", timeout=5) as resp:  # noqa: S310 - 本地测试服务器
+        with urllib.request.urlopen(base + "/index.html", timeout=5) as resp:
             assert "Gamma" in resp.read().decode("utf-8")
     finally:
         server.shutdown()

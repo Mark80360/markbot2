@@ -46,7 +46,7 @@ def _slow_kernel(make_kernel, seconds: float = 5.0):
     )
     kernel = make_kernel(provider=provider)
     kernel.runtime.tools.register(
-        Tool(name="slow_async", description="慢", params=_Empty, handler=slow, timeout_s=30)
+        Tool(name="slow_async", description="慢", params=_Empty, handler=slow, timeout_s=30, safe_readonly=True)
     )
     return kernel
 

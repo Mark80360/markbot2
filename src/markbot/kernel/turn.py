@@ -42,7 +42,7 @@ class TurnContext:
     @classmethod
     def create(
         cls, *, ui: Any = None, grants: Iterable[str] = (), workspace: Any = None
-    ) -> "TurnContext":
+    ) -> TurnContext:
         names = frozenset(
             str(item).strip().lower() for item in (grants or ()) if str(item).strip()
         )
@@ -153,7 +153,7 @@ class RunGate:
             self._cond.notify_all()
 
     # 兼容 ``with run_lock:``：等价于独占
-    def __enter__(self) -> "RunGate":
+    def __enter__(self) -> RunGate:
         self._enter_exclusive()
         return self
 
@@ -185,6 +185,42 @@ class RunGate:
             }
 
 
+class TokenBudgetLedger:
+    """每日 token 预算的并发预留账本。
+
+    只在回合开始时看「今日已用 < 预算」会让 N 个并发回合同时放行、
+    合计远超预算。回合准入时先按估算量预留（``used + reserved`` 不超
+    预算才放行），回合结束释放预留——实际用量届时已计入今日已用。
+    预留量取估算与剩余额度的较小者：单个回合总能开始（不因估算大于
+    剩余就饿死），但它占满剩余时后续并发回合被拒。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reserved = 0
+
+    @property
+    def reserved(self) -> int:
+        with self._lock:
+            return self._reserved
+
+    def reserve(self, *, budget: int, used: int, estimate: int) -> int | None:
+        """预留成功返回预留量（结束时原样 :meth:`release`）；额度不足返回 None。"""
+        with self._lock:
+            remaining = int(budget) - int(used) - self._reserved
+            if remaining <= 0:
+                return None
+            amount = max(1, min(int(estimate) or 1, remaining))
+            self._reserved += amount
+            return amount
+
+    def release(self, amount: int | None) -> None:
+        if not amount:
+            return
+        with self._lock:
+            self._reserved = max(0, self._reserved - int(amount))
+
+
 @contextmanager
 def session_scope(gate: Any, session_id: str | None) -> Iterator[None]:
     """``gate`` 是 :class:`RunGate` 时按会话加锁；普通锁（测试、旧调用方）退化为整体互斥。"""
@@ -199,6 +235,7 @@ def session_scope(gate: Any, session_id: str | None) -> Iterator[None]:
 
 __all__ = [
     "RunGate",
+    "TokenBudgetLedger",
     "TurnContext",
     "bind_turn",
     "session_scope",

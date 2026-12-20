@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import signal
@@ -33,6 +35,7 @@ from markbot.kernel.config import (
     load_config,
     markbot_home,
 )
+from markbot.schema.locking import learned_write_lock
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -74,7 +77,12 @@ def _read_state(home: Path) -> dict[str, Any]:
 def _write_state(home: Path, state: dict[str, Any]) -> None:
     path = state_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(state, ensure_ascii=False, indent=2))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 def _clear_state(home: Path) -> None:
@@ -108,6 +116,138 @@ def _is_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _process_cmdline(pid: int) -> list[str] | None:
+    """尽力读取进程命令行（Linux /proc、其它 POSIX ps、Windows 映像名）。"""
+    if pid <= 0:
+        return None
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw = proc_cmdline.read_bytes()
+    except OSError:
+        raw = b""
+    if raw:
+        return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                size = ctypes.c_ulong(1024)
+                buffer = ctypes.create_unicode_buffer(size.value)
+                if kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buffer, ctypes.byref(size)
+                ):
+                    return [buffer.value]
+                return None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - 身份核验失败按不可验证处理
+            return None
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = out.stdout.strip()
+    return text.split() if text else None
+
+
+def _process_started(pid: int) -> str | None:
+    """进程启动时刻标识（与 pid 一起才能防 PID 复用）。"""
+    if pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        # comm 可能含空格/括号：从最后一个 ) 之后数，starttime 是第 22 字段
+        fields = stat.rsplit(")", 1)[1].split()
+        return f"proc:{fields[19]}"
+    except (OSError, IndexError):
+        pass
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                creation = ctypes.c_ulonglong()
+                exit_t = ctypes.c_ulonglong()
+                kernel_t = ctypes.c_ulonglong()
+                user_t = ctypes.c_ulonglong()
+                if kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation), ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t), ctypes.byref(user_t),
+                ):
+                    return f"win:{creation.value}"
+                return None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = out.stdout.strip()
+    return f"ps:{text}" if text else None
+
+
+def _cmdline_hash(cmdline: list[str]) -> str:
+    return hashlib.sha256("\0".join(cmdline).encode("utf-8")).hexdigest()
+
+
+def _process_identity(pid: int) -> dict[str, str]:
+    """state 里与 pid 一起保存的身份指纹：启动时刻 + 命令行哈希。"""
+    identity: dict[str, str] = {}
+    started = _process_started(pid)
+    if started:
+        identity["proc_started"] = started
+    cmdline = _process_cmdline(pid)
+    if cmdline:
+        identity["cmdline_hash"] = _cmdline_hash(cmdline)
+    return identity
+
+
+def _entry_alive(entry: dict[str, Any]) -> bool:
+    """pid 存活且身份指纹吻合才算 gateway 进程（防 PID 复用误杀/误报）。
+
+    旧版 state 没有指纹：退化为命令行特征核验（markbot serve/gateway 或
+    登记的渠道脚本）；命令行也读不到时不认，避免 stop 误杀无辜进程。
+    """
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not _is_alive(pid):
+        return False
+    expected_started = str(entry.get("proc_started") or "")
+    expected_hash = str(entry.get("cmdline_hash") or "")
+    if expected_started or expected_hash:
+        if expected_started and _process_started(pid) != expected_started:
+            return False
+        if expected_hash:
+            cmdline = _process_cmdline(pid)
+            if not cmdline or _cmdline_hash(cmdline) != expected_hash:
+                return False
+        return True
+    cmdline = _process_cmdline(pid)
+    if not cmdline:
+        return False
+    joined = " ".join(cmdline)
+    script = str(entry.get("script") or "")
+    if script and script in joined:
+        return True
+    return "markbot" in joined and ("serve" in cmdline or "gateway" in cmdline)
 
 
 def _kill_tree(pid: int) -> None:
@@ -237,12 +377,13 @@ def _enabled_channels(home: Path) -> list[str]:
 
 
 def _channel_script(name: str) -> Path | None:
-    repo = Path(__file__).resolve().parents[3]
-    relative = Path("channels") / name / "channel.py"
-    for candidate in (repo / relative, Path.cwd() / relative):
-        if candidate.is_file():
-            return candidate
-    return None
+    # 只认仓库内脚本：回退 cwd 会执行当前目录里被植入的 channels/*/channel.py
+    if name not in CHANNEL_LABELS:
+        return None
+    from markbot._resources import bundled_path
+
+    candidate = bundled_path("channels", name, "channel.py")
+    return candidate if candidate.is_file() else None
 
 
 def _alive_pids(state: dict[str, Any]) -> list[int]:
@@ -252,12 +393,7 @@ def _alive_pids(state: dict[str, Any]) -> list[int]:
         entries.extend(entry for entry in channels.values() if isinstance(entry, dict))
     if state.get("channel"):
         entries.append(state["channel"])
-    pids = []
-    for entry in entries:
-        pid = int(entry.get("pid") or 0)
-        if _is_alive(pid):
-            pids.append(pid)
-    return pids
+    return [int(entry["pid"]) for entry in entries if _entry_alive(entry)]
 
 
 def _wait_health(proc: subprocess.Popen) -> dict[str, Any] | None:
@@ -296,8 +432,28 @@ def _secret_policy_error() -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def _start_lock(home: Path):
+    """start/run 互斥文件锁（非阻塞）：并发 start 不能各起一套进程。
+
+    借用 schema 跨进程锁，锁文件为 gateway/.start.lock；拿不到抛 TimeoutError。
+    """
+    gateway_dir(home).mkdir(parents=True, exist_ok=True)
+    with learned_write_lock(gateway_dir(home) / "start", timeout_s=0.2):
+        yield
+
+
 def start(argv: list[str]) -> int:
     home = markbot_home()
+    try:
+        with _start_lock(home):
+            return _start_locked(argv, home)
+    except TimeoutError:
+        print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
+        return 1
+
+
+def _start_locked(argv: list[str], home: Path) -> int:
     blocked = _secret_policy_error()
     if blocked:
         print(f"error: {blocked}", file=sys.stderr)
@@ -347,9 +503,15 @@ def start(argv: list[str]) -> int:
     state = {
         "started_at": _now(),
         "log": str(log_file),
-        "server": {"pid": server.pid, "host": DEFAULT_HOST, "port": DEFAULT_PORT},
+        "server": {
+            "pid": server.pid, "host": DEFAULT_HOST, "port": DEFAULT_PORT,
+            **_process_identity(server.pid),
+        },
         "channels": {
-            name: {"pid": channel.pid, "script": str(scripts[name])}
+            name: {
+                "pid": channel.pid, "script": str(scripts[name]),
+                **_process_identity(channel.pid),
+            }
             for name, channel in channels.items()
         },
     }
@@ -401,6 +563,7 @@ class _Child:
         self.name = name
         self.target = target
         self.proc: subprocess.Popen | None = None
+        self.identity: dict[str, str] = {}
         self.started_at = 0.0
         self.backoff = RESTART_BACKOFF_S
         self.next_start = 0.0
@@ -412,14 +575,24 @@ def run(argv: list[str]) -> int:
 
     给 systemd（Restart=always）或 Windows 计划任务托管用：本进程是唯一的长期进程，
     收到 SIGTERM / Ctrl-C 时先停渠道再停 serve（serve 会优雅停机）。
+    全程持有 start 文件锁，与并发的 gateway start 互斥。
     """
     home = markbot_home()
+    try:
+        with _start_lock(home):
+            return _run_locked(argv, home)
+    except TimeoutError:
+        print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
+        return 1
+
+
+def _run_locked(argv: list[str], home: Path) -> int:
     blocked = _secret_policy_error()
     if blocked:
         print(f"error: {blocked}", file=sys.stderr)
         return 2
     state = _read_state(home)
-    if _alive_pids(state) or _is_alive(int((state.get("supervisor") or {}).get("pid") or 0)):
+    if _alive_pids(state) or _entry_alive(state.get("supervisor") or {}):
         print("gateway 已在运行（可能由 `gateway start` 或其它守护进程启动）。", file=sys.stderr)
         return 1
     gateway_dir(home).mkdir(parents=True, exist_ok=True)
@@ -458,11 +631,13 @@ def run(argv: list[str]) -> int:
             "log": str(log_file),
             "mode": "foreground",
             "managed_by": "systemd" if os.environ.get("INVOCATION_ID") else "",
-            "supervisor": {"pid": os.getpid()},
+            "supervisor": {"pid": os.getpid(), **_process_identity(os.getpid())},
         }
         for child in children:
             if child.proc is not None:
-                entry: dict[str, Any] = {"pid": child.proc.pid, "restarts": child.restarts}
+                entry: dict[str, Any] = {
+                    "pid": child.proc.pid, "restarts": child.restarts, **child.identity,
+                }
                 if child.name == "server":
                     entry.update(host=DEFAULT_HOST, port=DEFAULT_PORT)
                     current["server"] = entry
@@ -497,6 +672,7 @@ def run(argv: list[str]) -> int:
                 if child.name != "server" and _health() is None:
                     continue  # 渠道依赖 serve：等 serve 就绪
                 child.proc = _spawn_child(child.target, log_file)
+                child.identity = _process_identity(child.proc.pid)
                 child.started_at = now
                 log_line(home, f"启动 {child.name} pid={child.proc.pid}")
                 changed = True
@@ -542,7 +718,7 @@ def stop(argv: list[str]) -> int:
         print("gateway 由 systemd 管理，请运行：systemctl --user stop markbot", file=sys.stderr)
         return 1
     supervisor = int((state.get("supervisor") or {}).get("pid") or 0)
-    if supervisor and _is_alive(supervisor):
+    if supervisor and _entry_alive(state.get("supervisor") or {}):
         # 前台守护模式：通知守护进程退出，由它按顺序停止子进程
         log_line(home, "=== gateway stop (supervisor) ===")
         if os.name == "nt":
@@ -573,7 +749,7 @@ def stop(argv: list[str]) -> int:
     targets.append((state.get("server") or {}, "markbot serve"))
     for entry, label in targets:
         pid = int(entry.get("pid") or 0)
-        if _is_alive(pid):
+        if _entry_alive(entry):
             _kill_tree(pid)
             print(f"已停止 {label} (pid {pid})")
     _clear_state(home)
@@ -602,7 +778,7 @@ def status(argv: list[str]) -> int:
 
     server = state.get("server") or {}
     server_pid = int(server.get("pid") or 0)
-    server_alive = _is_alive(server_pid)
+    server_alive = _entry_alive(server)
     print(
         f"markbot serve: {'运行中' if server_alive else '已停止'}  pid={server_pid}  "
         f"http://{server.get('host')}:{server.get('port')}"
@@ -622,7 +798,7 @@ def status(argv: list[str]) -> int:
     all_alive = True
     for label, entry in entries:
         channel_pid = int(entry.get("pid") or 0)
-        channel_alive = _is_alive(channel_pid)
+        channel_alive = _entry_alive(entry)
         all_alive = all_alive and channel_alive
         print(f"{label}: {'运行中' if channel_alive else '已停止'}  pid={channel_pid}")
     if not entries:

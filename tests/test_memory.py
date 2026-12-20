@@ -419,7 +419,7 @@ def test_compose_sections_drops_low_priority_with_marker():
 
 
 def test_spill_tool_result_keeps_preview_and_index(tmp_path):
-    payload = "x" * 500
+    payload = "x" * 5000
     files_dir = tmp_path / "files"
     preview, path = spill_tool_result(
         payload, files_dir, cap=100, tool="web_search"
@@ -428,7 +428,7 @@ def test_spill_tool_result_keeps_preview_and_index(tmp_path):
     assert path is not None and path.read_text(encoding="utf-8") == payload
     assert "已落盘" in preview and len(preview) < len(payload)
     index = (files_dir / "index.txt").read_text(encoding="utf-8")
-    assert path.name in index and "web_search" in index and "500 字符" in index
+    assert path.name in index and "web_search" in index and "5000 字符" in index
 
     # 相同内容重复落盘不重复记索引
     again, same_path = spill_tool_result(

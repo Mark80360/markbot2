@@ -93,6 +93,7 @@ def setup(api: ExtensionAPI) -> None:
             description="写入/更新本次任务的步骤清单（整体替换）。",
             params=WriteIn,
             handler=todo_write,
+            capabilities=frozenset({"ui"}),
         )
     )
     api.register_tool(
@@ -101,6 +102,8 @@ def setup(api: ExtensionAPI) -> None:
             description="查看当前任务清单与进度",
             params=EmptyIn,
             handler=todo_read,
+            capabilities=frozenset({"ui"}),
+            safe_readonly=True,
         )
     )
 

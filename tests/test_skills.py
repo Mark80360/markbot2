@@ -55,7 +55,7 @@ def test_skill_script_requires_declared_permission(make_kernel, tmp_path):
     params = tool.params(skill="demo", script="run.py")
     result = asyncio.run(_call(tool.handler, ctx, params))
     assert result.is_error
-    assert "run_script" in result.content
+    assert "run_skill_script" in result.content
 
 
 async def _call(handler, ctx, params):

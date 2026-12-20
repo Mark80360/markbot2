@@ -114,9 +114,16 @@ def git_branch(root: Path) -> str:
     return ""
 
 
+def _safe_session_id(session: Any) -> str | None:
+    session_id = str(getattr(session, "id", "") or "")
+    if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id:
+        return None
+    return session_id
+
+
 def scratch_dir(env: Any, session: Any) -> Path | None:
     home = getattr(getattr(env, "guard", None), "home", None)
-    session_id = getattr(session, "id", None)
+    session_id = _safe_session_id(session)
     if home is None or not session_id:
         return None
     path = Path(home) / "sessions" / str(session_id) / "scratch"
@@ -134,10 +141,10 @@ def scratch_dir(env: Any, session: Any) -> Path | None:
 def artifacts_dir(env: Any, session: Any) -> Path | None:
     """``<home>/sessions/<id>/files``：超限工具结果的落盘目录（只读，内含 index.txt）。"""
     home = getattr(getattr(env, "guard", None), "home", None)
-    session_id = getattr(session, "id", None)
+    session_id = _safe_session_id(session)
     if home is None or not session_id:
         return None
-    return Path(home) / "sessions" / str(session_id) / "files"
+    return Path(home) / "sessions" / session_id / "files"
 
 
 # 对话渠道能力说明：模型不知道自己在哪个渠道时，会臆测「不能发图片」（2026-11-23 日志）
@@ -220,19 +227,25 @@ _STACK_MARKERS = (
 )
 AGENT_FILE_CHARS = 3000
 README_CHARS = 1200
-_BRIEF_CACHE: dict[str, tuple[tuple[int, ...], str]] = {}
+_BRIEF_CACHE: dict[str, tuple[tuple[tuple[int, str], ...], str]] = {}
 
 
 def project_brief(root: Path) -> str:
-    """绑定项目时注入的说明：技术栈 + 协作约定文件（AGENTS.md 等）+ README 开头。按 mtime 缓存。"""
+    """绑定项目时注入的说明：技术栈 + 协作约定文件（AGENTS.md 等）+ README 开头。按 mtime 缓存。
+
+    约定文件只读头部（见 ``_read_head``），且解析后的真实路径必须仍在
+    项目根内：仓库里的 ``AGENTS.md`` 若是指向项目外（如 ``~/.ssh``）的
+    symlink，拒绝读取，避免借项目简报把外部文件注入上下文。
+    """
     root = Path(root)
     candidates = [root / name for name in (*_AGENT_FILES, "README.md")]
-    stamps: list[int] = []
+    stamps: list[tuple[int, str]] = []
     for path in candidates:
         try:
-            stamps.append(path.stat().st_mtime_ns)
+            # lstat + 解析目标：文件被换成 symlink 时即使 mtime 相同也不命中旧缓存
+            stamps.append((path.lstat().st_mtime_ns, str(path.resolve())))
         except OSError:
-            stamps.append(0)
+            stamps.append((0, ""))
     key = str(root)
     cached = _BRIEF_CACHE.get(key)
     if cached and cached[0] == tuple(stamps):
@@ -242,11 +255,11 @@ def project_brief(root: Path) -> str:
     if stack:
         lines.append("技术栈：" + "、".join(stack))
     for path in candidates[:-1]:
-        text = _read_head(path, AGENT_FILE_CHARS)
+        text = _read_head(path, AGENT_FILE_CHARS, root=root)
         if text:
             lines.append(f"项目约定（{path.name}，修改代码时必须遵守）：\n{text}")
             break
-    readme = _read_head(candidates[-1], README_CHARS)
+    readme = _read_head(candidates[-1], README_CHARS, root=root)
     if readme:
         lines.append(f"README 开头：\n{readme}")
     brief = "\n\n".join(lines)
@@ -254,13 +267,20 @@ def project_brief(root: Path) -> str:
     return brief
 
 
-def _read_head(path: Path, limit: int) -> str:
+def _read_head(path: Path, limit: int, *, root: Path | None = None) -> str:
+    """只读文件头部 ``limit`` 字符；``root`` 给出时拒绝 symlink 逃逸到根外。"""
     try:
-        if not path.is_file():
+        resolved = path.resolve()
+        if root is not None:
+            resolved.relative_to(Path(root).resolve())
+        if not resolved.is_file():
             return ""
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
+        # UTF-8 每字符至多 4 字节：读够判定截断的头部即可，绝不整文件读入
+        with resolved.open("rb") as fh:
+            raw = fh.read((limit + 1) * 4)
+    except (OSError, ValueError):
         return ""
+    text = raw.decode("utf-8", errors="replace").strip()
     if len(text) > limit:
         text = text[:limit] + f"\n[… 已截断，完整内容见 {path.name}]"
     return text

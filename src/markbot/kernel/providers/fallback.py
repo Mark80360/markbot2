@@ -84,7 +84,7 @@ class FallbackProvider:
         if opened and callable(self.on_circuit_open):
             try:
                 self.on_circuit_open(label, count)
-            except Exception:  # noqa: BLE001 - 告警失败不影响模型调用
+            except Exception:
                 logger.exception("熔断告警失败")
 
     def status(self) -> list[dict[str, Any]]:
@@ -118,7 +118,11 @@ class FallbackProvider:
                     reply = await provider.complete(payload)
                 else:
                     reply = await provider.complete(payload, on_delta=tracking)
-            except ProviderError as exc:
+            except Exception as exc:
+                if not isinstance(exc, ProviderError):
+                    exc = ProviderError(
+                        f"provider 调用异常: {describe_error(exc)}"
+                    )
                 self._record(label, False)
                 errors.append((label, exc))
                 if emitted:

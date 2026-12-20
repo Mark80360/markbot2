@@ -21,10 +21,16 @@
   - 每一次页面导航（包括点击链接、重定向、iframe）都经过地址检查：只允许 http(s)，
     ``blocked_domains`` / ``allowed_domains``，以及与 ``fetch_url`` 相同的内网地址限制（``[tools.web] allow_private``）；
   - ``confirm = "risky"``（默认）：看起来会产生后果的点击（提交、发送、购买、支付、删除、发布……）、
-    输入后回车提交、上传文件要用户确认；执行脚本默认不确认，需要时设 ``confirm_script = true``；
+    输入后回车提交、上传文件要用户确认；执行脚本（``browser_eval``）默认也要确认
+    （``confirm_script = true`` 为默认，显式设 ``false`` 才免确认）；
     ``"all"`` 所有点击/输入/脚本都确认；``"none"`` 不确认；
     无人值守的定时任务没有确认对象，这些动作会被拒绝；
-  - 输入密码等敏感值用 ``secret``：只能取 ``[tools.browser] secrets`` 里登记的密钥名，值不会出现在模型上下文与日志；
+  - 输入密码等敏感值用 ``secret``：只能取 ``[tools.browser] secrets`` 里登记且
+    **绑定了 origin** 的密钥（``"NAME@https://example.com"`` 或
+    ``{NAME = ["https://example.com"]}``），且只能填入该 origin 页面的
+    password 字段；未绑 origin 的登记一律拒绝使用。值不会出现在模型上下文与日志；
+  - 子资源请求（脚本/图片/XHR/fetch/iframe/WebSocket 等）同样拦截内网与
+    ``blocked_domains``，不只是页面导航；
   - 能力声明 ``browser:*``：strict 档位下整体禁用。
 """
 
@@ -46,6 +52,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from markbot.api import EventName, ExtensionAPI, Tool, ToolResult
+from markbot.extensions._redact import redact_text
 from markbot.extensions.web import check_target, html_to_markdown
 
 logger = logging.getLogger("markbot.browser")
@@ -75,9 +82,16 @@ SNAPSHOT_JS = r"""
       el.title || el.alt || el.getAttribute('name') || (tag === 'input' ? el.value : '') || '').trim().replace(/\s+/g, ' ');
     const editable = tag === 'input' || tag === 'textarea' || tag === 'select';
     let value = editable ? String(el.value || '') : '';
-    if (el.type === 'password' && value) value = '***';
+    const sensitive = el.type === 'password' ||
+      /password|passwd|secret|token|api[-_]?key|otp|cvc|cvv|card/i.test(
+        (el.getAttribute('name') || '') + ' ' + (el.id || '') + ' ' +
+        (el.getAttribute('autocomplete') || ''));
+    if (sensitive && value && name === value) name = '';
+    if (sensitive && value) value = '***';
     items.push({ref, role, tag, name: name.slice(0, 80), value: value.slice(0, 60),
-      href: tag === 'a' ? (el.getAttribute('href') || '').slice(0, 120) : '',
+      href: tag === 'a' ? (el.getAttribute('href') || '')
+        .replace(/([?&](?:password|passwd|secret|token|api[-_]?key|auth)=)[^&]*/gi, '$1***')
+        .slice(0, 120) : '',
       checked: el.checked === true, disabled: el.disabled === true,
       inView: r.bottom > 0 && r.top < innerHeight});
     if (items.length >= maxItems) break;
@@ -89,9 +103,11 @@ SNAPSHOT_JS = r"""
 """
 ELEMENT_INFO_JS = r"""
 (el) => ({tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
-  text: (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '').trim().slice(0, 80),
+  text: (el.innerText || el.getAttribute('aria-label') || el.title || '').trim().slice(0, 80),
   inForm: !!(el.form || el.closest('form')), href: el.getAttribute('href') || '',
-  role: el.getAttribute('role') || ''})
+  role: el.getAttribute('role') || '',
+  autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
+  url: location.href})
 """
 
 
@@ -106,9 +122,12 @@ class BrowserSettings:
     allowed_domains: list[str] = field(default_factory=list)
     blocked_domains: list[str] = field(default_factory=list)
     confirm: str = "risky"
-    # risky 档位下是否单独确认「在网页里执行脚本」；默认不确认，避免每次 eval 都打断
-    confirm_script: bool = False
+    # risky 档位下是否单独确认「在网页里执行脚本」；默认确认（eval 等价于
+    # 在登录态页面里执行任意代码），显式 confirm_script=false 才免确认
+    confirm_script: bool = True
     secrets: list[str] = field(default_factory=list)
+    # 密钥名 -> 允许填入的 origin 列表（scheme://host[:port]）；未绑定拒绝使用
+    secret_origins: dict[str, list[str]] = field(default_factory=dict)
     idle_timeout_s: float = 900.0
     navigation_timeout_s: float = 30.0
     proxy: str = ""
@@ -132,6 +151,89 @@ def _bool(value: Any, *, default: bool) -> bool:
     return bool(value)
 
 
+def _origin_of(url: str) -> str:
+    parts = urlsplit(str(url or "").strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    default = 443 if scheme == "https" else 80
+    suffix = f":{port}" if port and port != default else ""
+    bracketed = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{bracketed}{suffix}"
+
+
+def _parse_secrets(raw: Any) -> tuple[list[str], dict[str, list[str]]]:
+    """解析 ``[tools.browser] secrets``。
+
+    支持 ``"NAME@https://example.com"`` 列表项与 ``{NAME = [origin...]}``
+    表两种写法；只写名字（未绑 origin）的登记保留在名单里但没有 origin，
+    使用时会被拒绝（fail-closed），避免密钥被填到任意站点。
+    """
+    names: list[str] = []
+    origins: dict[str, list[str]] = {}
+
+    def add(name: str, origin: str = "") -> None:
+        name = name.strip()
+        if not name:
+            return
+        if name not in names:
+            names.append(name)
+        normalized = _origin_of(origin) if origin else ""
+        if normalized:
+            origins.setdefault(name, [])
+            if normalized not in origins[name]:
+                origins[name].append(normalized)
+
+    if isinstance(raw, dict):
+        for name, value in raw.items():
+            values = value if isinstance(value, (list, tuple)) else [value]
+            if not values:
+                add(str(name))
+            for item in values:
+                add(str(name), str(item or ""))
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            text = str(item or "").strip()
+            if "@" in text:
+                name, _, origin = text.partition("@")
+                add(name, origin)
+            else:
+                add(text)
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if "@" in text:
+            name, _, origin = text.partition("@")
+            add(name, origin)
+        else:
+            add(text)
+    return names, origins
+
+
+def secret_denial(settings: BrowserSettings, name: str, page_url: str, info: dict[str, Any]) -> str | None:
+    """密钥能否填入当前页面元素；允许时返回 None。"""
+    if name not in settings.secrets:
+        return f"密钥 {name} 没有在 [tools.browser] secrets 中登记，不能输入到网页"
+    origins = settings.secret_origins.get(name) or []
+    if not origins:
+        return (
+            f"密钥 {name} 未绑定 origin，已拒绝使用；请在 [tools.browser] secrets 中"
+            f'写成 "{name}@https://example.com" 绑定允许的站点'
+        )
+    origin = _origin_of(page_url)
+    if not origin or origin not in origins:
+        return f"密钥 {name} 只允许填入 {', '.join(origins)}，当前页面 origin 是 {origin or page_url}"
+    kind = str(info.get("type") or "").lower()
+    autocomplete = str(info.get("autocomplete") or "").lower()
+    if kind != "password" and autocomplete not in {"current-password", "new-password"}:
+        return f"密钥 {name} 只能填入 password 字段，当前元素类型是 {kind or info.get('tag') or '未知'}"
+    return None
+
+
 def parse_settings(config: Any) -> BrowserSettings:
     tools = (config or {}).get("tools") if isinstance(config, dict) else None
     raw = (tools or {}).get("browser") if isinstance(tools, dict) else None
@@ -149,10 +251,10 @@ def parse_settings(config: Any) -> BrowserSettings:
             setattr(settings, key, int(raw[key]))
     settings.allowed_domains = _list(raw.get("allowed_domains"))
     settings.blocked_domains = _list(raw.get("blocked_domains"))
-    settings.secrets = [str(item).strip() for item in raw.get("secrets") or [] if str(item).strip()]
+    settings.secrets, settings.secret_origins = _parse_secrets(raw.get("secrets"))
     confirm = str(raw.get("confirm") or "risky").strip().lower()
     settings.confirm = confirm if confirm in {"risky", "all", "none"} else "risky"
-    settings.confirm_script = _bool(raw.get("confirm_script"), default=False)
+    settings.confirm_script = _bool(raw.get("confirm_script"), default=True)
     if not settings.proxy and isinstance(web, dict):
         settings.proxy = str(web.get("proxy") or "")
     return settings
@@ -176,18 +278,32 @@ def _domain_match(host: str, pattern: str) -> bool:
     return bool(pattern) and (host == pattern or host.endswith("." + pattern))
 
 
-async def navigation_denial(url: str, settings: BrowserSettings, config: Any) -> str | None:
-    """页面导航的地址检查；允许时返回 None。"""
+async def navigation_denial(
+    url: str, settings: BrowserSettings, config: Any, *, navigation: bool = True
+) -> str | None:
+    """地址检查；允许时返回 None。
+
+    导航请求查 blocked/allowed_domains + 内网；子资源请求（脚本/图片/
+    XHR/fetch/iframe/WebSocket）查 blocked_domains + 内网（allowed_domains
+    只约束导航，否则 CDN 等子资源会被误杀）。
+    """
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme in {"about", "data", "blob"}:
         return None
+    if scheme in {"ws", "wss"}:
+        # WebSocket 同样能探测内网：按 https 等价地址做同一套检查
+        url = ("https" if scheme == "wss" else "http") + url[len(scheme):]
+        scheme = "https" if scheme == "wss" else "http"
+        parts = urlsplit(url)
     if scheme not in {"http", "https"}:
         return f"浏览器不允许访问 {scheme}: 地址"
     host = (parts.hostname or "").lower()
     if any(_domain_match(host, pattern) for pattern in settings.blocked_domains):
         return f"{host} 在 [tools.browser] blocked_domains 中，禁止访问"
-    if settings.allowed_domains and not any(_domain_match(host, p) for p in settings.allowed_domains):
+    if navigation and settings.allowed_domains and not any(
+        _domain_match(host, p) for p in settings.allowed_domains
+    ):
         return f"{host} 不在 [tools.browser] allowed_domains 中，禁止访问"
     reason, _ = await check_target(url, config)
     return reason
@@ -211,7 +327,7 @@ def risky_reason(info: dict[str, Any]) -> str | None:
 
 
 def render_snapshot(data: dict[str, Any], *, max_items: int = 150, max_chars: int = 4000, only_in_view: bool = False) -> str:
-    lines = [f"页面: {data.get('title') or '(无标题)'}", f"URL: {data.get('url')}"]
+    lines = [f"页面: {data.get('title') or '(无标题)'}", f"URL: {redact_text(str(data.get('url') or ''))}"]
     height = int(data.get("height") or 0)
     viewport = int(data.get("viewport") or 0)
     if height and viewport and height > viewport:
@@ -221,21 +337,29 @@ def render_snapshot(data: dict[str, Any], *, max_items: int = 150, max_chars: in
         lines.append("可交互元素（用 ref 点击/输入；* 表示在当前视口内）:")
         for item in items[:max_items]:
             parts = [f"[{item['ref']}]{'*' if item.get('inView') else ' '} {item.get('role')}"]
+            sensitive = str(item.get("role") or "").lower() == "password" or bool(
+                re.search(
+                    r"password|passwd|secret|token|api[-_]?key|otp|cvc|cvv",
+                    str(item.get("name") or ""),
+                    re.I,
+                )
+            )
             if item.get("name"):
-                parts.append(json.dumps(item["name"], ensure_ascii=False))
+                parts.append(json.dumps(redact_text(str(item["name"])), ensure_ascii=False))
             if item.get("value"):
-                parts.append(f"值={json.dumps(item['value'], ensure_ascii=False)}")
+                shown = "***" if sensitive else redact_text(str(item["value"]))
+                parts.append(f"值={json.dumps(shown, ensure_ascii=False)}")
             if item.get("checked"):
                 parts.append("已选中")
             if item.get("disabled"):
                 parts.append("不可用")
             if item.get("href"):
-                parts.append(f"-> {item['href']}")
+                parts.append(f"-> {redact_text(str(item['href']))}")
             lines.append(" ".join(parts))
         total = int(data.get("total") or len(items))
         if total > len(items[:max_items]):
             lines.append(f"…共 {total} 个元素，只列出前 {len(items[:max_items])} 个")
-    text = str(data.get("text") or "").strip()
+    text = redact_text(str(data.get("text") or "").strip())
     if text and max_chars > 0:
         clipped = text[:max_chars] + ("…" if len(text) > max_chars else "")
         lines.append(f"页面文本（前 {min(len(text), max_chars)} 字）:\n{clipped}")
@@ -375,7 +499,7 @@ class _Runtime:
         future = asyncio.run_coroutine_threadsafe(coro, loop)
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             future.cancel()
             self.wedged = True
             logger.warning("浏览器操作超时（%ss），运行时标记为失效，下次调用会重启浏览器", int(timeout))
@@ -466,12 +590,15 @@ class _Runtime:
             navigation = request.is_navigation_request()
         except Exception:  # noqa: BLE001
             navigation = request.resource_type == "document"
-        if navigation:
-            reason = await navigation_denial(request.url, self.settings, self.config)
-            if reason:
-                self._record_block(request, reason)
-                await route.abort("blockedbyclient")
-                return
+        # 子资源同样拦截内网/blocked：页面脚本 fetch 内网、img 探测等
+        # 不能因为「不是导航」就绕过 SSRF 检查
+        reason = await navigation_denial(
+            request.url, self.settings, self.config, navigation=navigation
+        )
+        if reason:
+            self._record_block(request, reason)
+            await route.abort("blockedbyclient")
+            return
         await route.continue_()
 
     def _record_block(self, request: Any, reason: str) -> None:
@@ -816,24 +943,48 @@ def setup(api: ExtensionAPI) -> None:
                 return ToolResult.error(
                     f"密钥 {args.secret} 没有在 [tools.browser] secrets 中登记，不能输入到网页", denied=True
                 )
+            # 先看清当前页面与目标字段，再决定是否取密钥值：
+            # origin 绑定 + password 字段双重校验，不满足时连值都不取
+            async def inspect(page: Any) -> dict[str, Any]:
+                locator = await _locate(page, args.ref)
+                info = await locator.evaluate(ELEMENT_INFO_JS)
+                info["url"] = page.url
+                return info
+
+            info = await _run(ctx, inspect)
+            denial = secret_denial(settings, args.secret, str(info.get("url") or ""), info)
+            if denial:
+                return ToolResult.error(denial, denied=True)
             try:
                 value = ctx.secret(args.secret)
             except KeyError:
                 return ToolResult.error(f"未配置密钥: {args.secret}")
             masked = True
-        if settings.confirm == "all" or (settings.confirm == "risky" and args.submit):
+        if settings.confirm == "all" or (
+            settings.confirm == "risky" and (args.submit or masked)
+        ):
             shown = f"密钥 {args.secret}" if masked else json.dumps(value[:200], ensure_ascii=False)
             if not await _confirm(ctx, "确认浏览器输入", f"在 {args.ref} 输入 {shown}" + ("，然后回车提交" if args.submit else "")):
                 return _denied("输入并提交" if args.submit else "输入")
 
         async def type_(page: Any) -> str:
             locator = await _locate(page, args.ref)
+            if masked:
+                # 填入前在同一页面上下文里复检，防确认期间页面已跳转/字段已变
+                info = await locator.evaluate(ELEMENT_INFO_JS)
+                info["url"] = page.url
+                denial = secret_denial(settings, args.secret, page.url, info)
+                if denial:
+                    raise BrowserError(denial)
             if args.clear:
                 await locator.fill(value)
             else:
                 await locator.press_sequentially(value)
             if args.submit:
                 await locator.press("Enter")
+            if masked and not args.submit:
+                # 密钥填入后不回传快照，避免字段值以任何形式回到模型上下文
+                return "（密钥已填入，未回传页面快照）"
             return await _snapshot_text(page, sid)
 
         result = await _run(ctx, type_)
@@ -1072,7 +1223,12 @@ def setup(api: ExtensionAPI) -> None:
                 description=description,
                 params=params,
                 handler=_wrap(fn),
-                capabilities=caps | {"fs.read:./**"} if name == "browser_upload" else caps,
+                capabilities=(
+                    caps | {"fs.read:./**"} if name == "browser_upload"
+                    else caps | {"secret:*"} if name == "browser_type"
+                    else caps
+                ),
+                safe_readonly=name in {"browser_snapshot", "browser_extract"},
                 timeout_s=op_timeout + 600 if name in {"browser_handoff", "browser_wait"} else op_timeout + 10,
                 concurrency_safe=False,
                 expose="deferred",
@@ -1087,5 +1243,6 @@ __all__ = [
     "parse_settings",
     "render_snapshot",
     "risky_reason",
+    "secret_denial",
     "setup",
 ]

@@ -6,7 +6,7 @@ license = "MIT"
 priority = 90
 
 [permissions]
-capabilities = []
+capabilities = ["ui"]
 
 [resources]
 extensions = ["./extensions"]

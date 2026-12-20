@@ -3,15 +3,12 @@
 从 channel.py 拆出（ADR 0005）；入口仍是 channel.py。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import os
-import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-
 
 # 日志直接复用主 agent 的 gateway_log，不另起一套
 try:
@@ -20,6 +17,20 @@ except ImportError:  # 未 `pip install -e .` 时回退到仓库源码
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
     from markbot.kernel import gateway_log
 
+# 共享逻辑在 channels/_shared.py（两渠道共用，避免各写一份）
+_CHANNELS_DIR = str(Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in sys.path:
+    sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import content_preview as _preview
+from _shared import deep_merge as _deep_merge
+from _shared import failure_text
+from _shared import secret_ref as _secret_ref
+from _shared import string_list as _string_list
+
+__all__ = ["_preview", "_deep_merge", "failure_text", "_secret_ref", "_string_list"]
+
+# 配置/预览小工具实现在 _shared（去重），这里 re-export 供同渠道模块按旧名导入
 
 
 def _register_channel_secrets(*values: str) -> None:
@@ -83,13 +94,6 @@ def log(message: str) -> None:
     print(line, flush=True)
 
 
-def _preview(text: str, limit: int = 60) -> str:
-    flat = re.sub(r"\s+", " ", text or "").strip()
-    if len(flat) <= limit:
-        return flat
-    return f"{flat[:limit]}…(共{len(flat)}字)"
-
-
 def markbot_home() -> Path:
     return Path(os.environ.get("MARKBOT_HOME") or Path.home() / ".markbot")
 
@@ -106,32 +110,3 @@ def _auth_token() -> str:
     from markbot.kernel import local_auth
 
     return local_auth.load_or_create_token(markbot_home())
-
-
-def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
-    for key, value in overlay.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _deep_merge(out[key], value)
-        else:
-            out[key] = value
-    return out
-
-
-def _secret_ref(value: Any) -> str:
-    """``env:NAME`` 从环境变量读取，其余原样返回。"""
-    text = "" if value is None else str(value)
-    if text.startswith("env:"):
-        return os.environ.get(text[4:].strip(), "")
-    return text
-
-
-def _string_list(value: Any) -> tuple[str, ...]:
-    """allow_from 既支持 TOML 数组，也支持逗号分隔字符串。"""
-    if isinstance(value, str):
-        items = value.split(",")
-    elif isinstance(value, list):
-        items = [str(item) for item in value]
-    else:
-        return ()
-    return tuple(item.strip() for item in items if item.strip())

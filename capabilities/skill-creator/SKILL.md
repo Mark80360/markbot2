@@ -1,7 +1,7 @@
 ---
 name: skill-creator
 description: Create, update, or package agent skills.
-allowed-tools: [run_command, run_script, read_file, write_file, list_dir, glob_files]
+allowed-tools: [run_command, run_skill_script, read_file, write_file, list_dir, glob_files]
 ---
 
 # Skill Creator

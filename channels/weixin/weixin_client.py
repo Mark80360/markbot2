@@ -9,7 +9,7 @@
 - 媒体：``ilink/bot/getuploadurl`` + CDN（AES-128-ECB），下载同样先解密。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import base64
 import hashlib
@@ -25,6 +25,28 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+# channels/_shared.py 在父目录：独立进程启动时 sys.path 未必含它，先补齐再导入
+import sys as _sys
+from pathlib import Path as _Path
+
+_CHANNELS_DIR = str(_Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in _sys.path:
+    _sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import (
+    MAX_API_BYTES,
+    MAX_DOWNLOAD_BYTES,
+    PayloadTooLarge,
+    download_url_allowed,
+    media_roots_for,
+    multipart_body,
+    outbound_limit,
+    prune_media_dir,
+    read_file_limited,
+    read_limited,
+    urlopen_limited,
+    validate_outbound_media,
+)
 from weixin_common import (
     APP_CLIENT_VERSION,
     ERRCODE_STALE_TOKEN,
@@ -47,10 +69,14 @@ from weixin_common import (
     _register_channel_secrets,
     base_info,
     log,
+    markbot_home,
     split_weixin_message,
     strip_local_media_markdown,
 )
 from weixin_settings import Settings
+
+# 媒体下载/上传只允许微信域名与配置的 base/cdn 域名（防 SSRF）
+_MEDIA_HOST_SUFFIXES = (".cdn.weixin.qq.com", ".weixin.qq.com")
 
 # 上传媒体类型：1 图片、2 视频、3 文件、4 语音
 UPLOAD_MEDIA_IMAGE = 1
@@ -145,7 +171,9 @@ class WeixinClient:
         if stored_token and not self._settings.token:
             self._adopt_token(stored_token)
         base_url = str(data.get("base_url") or "").strip().rstrip("/")
-        if base_url:
+        if base_url and download_url_allowed(
+            base_url, (*_MEDIA_HOST_SUFFIXES, urllib.parse.urlparse(self._settings.base_url).hostname or "")
+        ):
             self._base_url = base_url
         self._get_updates_buf = str(data.get("get_updates_buf") or "")
         tokens = data.get("context_tokens")
@@ -227,9 +255,9 @@ class WeixinClient:
             timeout = self._timeout_for(endpoint)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_limited(response, MAX_API_BYTES).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
+            detail = exc.read(65536).decode("utf-8", "replace")
             retryable = exc.code in _RETRYABLE_HTTP_STATUS or exc.code >= 500
             raise WeixinAPIError(
                 endpoint, errmsg=f"HTTP {exc.code}: {_preview(detail, 200)}", retryable=retryable
@@ -362,15 +390,16 @@ class WeixinClient:
                     return False
                 self._adopt_token(token)
                 base_url = str(data.get("baseurl") or "").strip().rstrip("/")
-                if base_url:
+                if base_url and download_url_allowed(base_url, _MEDIA_HOST_SUFFIXES):
                     self._base_url = base_url
                 self._save_state()
                 log(f"微信登录成功 bot={data.get('ilink_bot_id') or '-'}")
                 return True
             if status == "scaned_but_redirect":
                 host = str(data.get("redirect_host") or "").strip()
-                if host:
-                    current_base = host if host.startswith("http") else f"https://{host}"
+                candidate = host if host.startswith("http") else f"https://{host}"
+                if host and download_url_allowed(candidate, _MEDIA_HOST_SUFFIXES):
+                    current_base = candidate
             elif status == "need_verifycode":
                 prompt = "输入微信上显示的数字验证码: "
                 try:
@@ -407,6 +436,12 @@ class WeixinClient:
 
     # ---------------------------------------------------------------- 收消息
     def get_updates(self) -> dict[str, Any]:
+        """长轮询一批消息。注意：这里不推进/持久化游标。
+
+        调用方必须在整批消息都落入收件箱（或被确认/控制命令处理）后调用
+        :meth:`commit_get_updates_buf`，否则进程在落库前崩溃会丢消息；
+        未提交时下次轮询仍用旧游标，服务端会重投，靠收件箱去重。
+        """
         data = self._post(
             "ilink/bot/getupdates",
             {"get_updates_buf": self._get_updates_buf, "base_info": base_info()},
@@ -414,11 +449,18 @@ class WeixinClient:
         server_timeout_ms = self._response_int(data, "longpolling_timeout_ms")
         if server_timeout_ms > 0:
             self._poll_timeout_s = max(server_timeout_ms // 1000, 5)
-        new_buf = str(data.get("get_updates_buf") or "")
-        if new_buf:
+        return data
+
+    def commit_get_updates_buf(self, new_buf: str) -> None:
+        """整批消息落库后才推进并持久化游标。"""
+        new_buf = str(new_buf or "")
+        if new_buf and new_buf != self._get_updates_buf:
             self._get_updates_buf = new_buf
             self._save_state()
-        return data
+
+    @property
+    def get_updates_buf(self) -> str:
+        return self._get_updates_buf
 
     def notify_lifecycle(self, action: str) -> None:
         """告诉服务端机器人上线/下线；失败只记录。"""
@@ -465,22 +507,33 @@ class WeixinClient:
             return new_token
         return context_token
 
-    def send_text(self, user_id: str, text: str) -> bool:
-        """按 1800 字分片发送纯文本；没有 context_token 时失败退出。"""
+    def send_text(
+        self, user_id: str, text: str, *, progress: int = 0, on_progress=None
+    ) -> bool:
+        """按 1800 字分片发送纯文本；没有 context_token 时失败退出。
+
+        progress 语义与 send_answer 一致：1=媒体阶段完成，>1 已送达
+        progress-1 个文本分片；重试跳过已送达分片。
+        """
         chunks = split_weixin_message(text, self._settings.max_message_len or TEXT_LIMIT)
         if not chunks:
+            return True
+        start = max(0, progress - 1)
+        if start >= len(chunks):
             return True
         context_token = self._refresh_context_token(user_id, self.context_token(user_id))
         if not context_token:
             raise WeixinQuotaError(
                 "sendmessage", errmsg=f"缺少 context_token，无法给 {user_id} 发消息"
             )
-        for index, chunk in enumerate(chunks):
+        for index in range(start, len(chunks)):
             self._send_message_item(
                 user_id,
-                {"type": ITEM_TEXT, "text_item": {"text": chunk}},
+                {"type": ITEM_TEXT, "text_item": {"text": chunks[index]}},
                 context_token,
             )
+            if on_progress is not None:
+                on_progress(index + 2)
             if index + 1 < len(chunks):
                 time.sleep(0.2)
         log(f"微信消息已发送 user={user_id} 分片={len(chunks)} 长度={len(text)}")
@@ -542,6 +595,14 @@ class WeixinClient:
             log(f"发送输入状态失败 user={user_id}: {exc}")
 
     # ---------------------------------------------------------------- 媒体下载
+    def _allowed_media_hosts(self) -> tuple[str, ...]:
+        hosts = list(_MEDIA_HOST_SUFFIXES)
+        for url in (self._settings.cdn_base_url, self._settings.base_url, self._base_url):
+            host = urllib.parse.urlparse(url).hostname
+            if host:
+                hosts.append(host)
+        return tuple(hosts)
+
     def download_media(
         self, typed_item: dict[str, Any], media_type: str, filename: str | None = None
     ) -> Path | None:
@@ -566,22 +627,34 @@ class WeixinClient:
                 candidates.append(cdn_url)
         data: bytes | None = None
         for url in candidates:
+            # full_url 来自消息内容：只允许微信域名，防 SSRF；重定向同样校验
+            if not download_url_allowed(url, self._allowed_media_hosts()):
+                log(f"拒绝下载未允许域名的微信媒体: {urllib.parse.urlparse(url).hostname}")
+                continue
             try:
-                with urllib.request.urlopen(url, timeout=60) as response:
-                    data = response.read()
+                data, _headers, _final = urlopen_limited(
+                    url,
+                    timeout=60,
+                    limit=MAX_DOWNLOAD_BYTES,
+                    allowed_hosts=self._allowed_media_hosts(),
+                )
                 break
-            except (OSError, urllib.error.URLError) as exc:
+            except (OSError, urllib.error.URLError, PayloadTooLarge) as exc:
                 log(f"下载微信媒体失败（尝试下一个地址）: {exc}")
         if not data:
             return None
         if aes_key:
             data = _decrypt_aes_ecb(data, aes_key)
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            log(f"微信 {media_type} 解密后超过上限，放弃保存")
+            return None
         target = self._media_path(media_type, filename)
         try:
             target.write_bytes(data)
         except OSError as exc:
             log(f"写入微信媒体失败 {target}: {exc}")
             return None
+        prune_media_dir(self._settings.media_dir)
         log(f"已下载微信 {media_type} -> {target} ({len(data)} 字节)")
         return target
 
@@ -628,10 +701,14 @@ class WeixinClient:
     # ---------------------------------------------------------------- 媒体上传
     def send_media(self, user_id: str, path: Path, context_token: str) -> bool:
         """把本地文件加密上传到微信 CDN，再以图片/视频/语音/文件消息发出。"""
-        if not path.is_file():
-            log(f"媒体文件不存在，跳过: {path}")
+        validated = validate_outbound_media(
+            path, media_roots_for(self._settings, markbot_home())
+        )
+        if validated is None:
+            log(f"媒体不在出站白名单内或超限，跳过: {path}")
             return False
-        raw = path.read_bytes()
+        path = validated
+        raw = read_file_limited(path, outbound_limit(path))
         ext = path.suffix.lower()
         if ext in IMAGE_EXTS:
             upload_type, item_type, item_key = UPLOAD_MEDIA_IMAGE, ITEM_IMAGE, "image_item"
@@ -661,7 +738,9 @@ class WeixinClient:
         )
         upload_full_url = str(upload.get("upload_full_url") or "").strip()
         upload_param = str(upload.get("upload_param") or "")
-        if upload_full_url:
+        if upload_full_url and download_url_allowed(
+            upload_full_url, self._allowed_media_hosts()
+        ):
             cdn_url = upload_full_url
         elif upload_param:
             cdn_url = (
@@ -680,6 +759,7 @@ class WeixinClient:
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=120) as response:
+            read_limited(response, MAX_API_BYTES)
             download_param = response.headers.get("x-encrypted-param") or ""
         if not download_param:
             raise RuntimeError("CDN 上传响应缺少 x-encrypted-param")
@@ -706,17 +786,42 @@ class WeixinClient:
         log(f"微信媒体已发送 user={user_id} type={item_type} path={path}")
         return True
 
-    def send_answer(self, user_id: str, text: str, media: list[str] | None = None) -> bool:
-        """先逐条发媒体（失败不拖累文本），再发去掉本地路径 Markdown 的文本。"""
+    def send_answer(
+        self,
+        user_id: str,
+        text: str,
+        media: list[str] | None = None,
+        *,
+        progress: int = 0,
+        on_progress=None,
+    ) -> bool:
+        """先逐条发媒体（失败不拖累文本），再发去掉本地路径 Markdown 的文本。
+
+        progress：0=未发送，1=媒体阶段完成，>1 已送达 progress-1 个文本
+        分片；发件箱重试时从进度续发，不重发已送达分片。
+        """
+        roots = media_roots_for(self._settings, markbot_home())
+        valid_media = [
+            str(path)
+            for raw in (media or [])
+            if (path := validate_outbound_media(raw, roots)) is not None
+        ]
         sent: list[str] = []
-        context_token = self._refresh_context_token(user_id, self.context_token(user_id))
-        for raw in media or []:
-            path = Path(str(raw)).expanduser()
-            try:
-                if context_token and self.send_media(user_id, path, context_token):
-                    sent.append(str(path.resolve()))
-            except Exception as exc:  # noqa: BLE001 - 单个媒体失败不影响文本
-                log(f"发送微信媒体失败 path={path}: {exc}")
+        if progress >= 1:
+            sent = valid_media
+        else:
+            context_token = self._refresh_context_token(
+                user_id, self.context_token(user_id)
+            )
+            for raw in valid_media:
+                path = Path(raw)
+                try:
+                    if context_token and self.send_media(user_id, path, context_token):
+                        sent.append(str(path.resolve()))
+                except Exception as exc:  # noqa: BLE001 - 单个媒体失败不影响文本
+                    log(f"发送微信媒体失败 path={path}: {exc}")
+            if on_progress is not None:
+                on_progress(1)
         text = (text or "").strip()
         if sent:
             stripped = strip_local_media_markdown(text, only=sent)
@@ -725,7 +830,9 @@ class WeixinClient:
             text = stripped
         if not text:
             return True
-        return self.send_text(user_id, text)
+        return self.send_text(
+            user_id, text, progress=max(progress, 1), on_progress=on_progress
+        )
 
     # ---------------------------------------------------------------- 语音转写
     def transcribe(self, path: Path) -> str:
@@ -757,7 +864,7 @@ class WeixinClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_limited(response, MAX_API_BYTES).decode("utf-8", "replace")
         except (OSError, urllib.error.URLError) as exc:
             log(f"微信语音转写失败: {exc}")
             return ""
@@ -838,26 +945,7 @@ def _decrypt_aes_ecb(data: bytes, key: bytes) -> bytes:
 def _multipart_body(
     fields: dict[str, str], file_field: str, path: Path
 ) -> tuple[bytes, str]:
-    boundary = f"----markbot{uuid.uuid4().hex}"
-    chunks: list[bytes] = []
-    for name, value in fields.items():
-        if not value:
-            continue
-        chunks.append(
-            (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{value}\r\n"
-            ).encode()
-        )
-    filename = path.name
-    chunks.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
+    """multipart/form-data（实现见 _shared，文件限长读入）。"""
+    return multipart_body(
+        fields, file_field, path, max_bytes=outbound_limit(path), guess_mime=False
     )
-    chunks.append(path.read_bytes())
-    chunks.append(f"\r\n--{boundary}--\r\n".encode())
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"

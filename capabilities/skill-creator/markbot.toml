@@ -6,7 +6,7 @@ license = "MIT"
 priority = 80
 
 [permissions]
-capabilities = []
+capabilities = ["fs.read:./**", "fs.write:./**", "exec:python"]
 
 [resources]
 extensions = []

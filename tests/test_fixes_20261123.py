@@ -209,7 +209,7 @@ def feishu(monkeypatch, tmp_path):
         app_id="a", **{secret_field: "s" + "x"}, verification_token="", host="127.0.0.1", port=8790,
         path="/e", markbot_url="http://127.0.0.1:8787", markbot_timeout_s=600.0, group_policy="open",
         reply_to_message=False, topic_isolation=True, react_emoji="", done_emoji="", allow_from=(),
-        media_dir=tmp_path / "media", session_db=tmp_path / "f.db", workers=1,
+        media_dir=tmp_path / "media", media_roots=(tmp_path,), session_db=tmp_path / "f.db", workers=1,
     )
     store = store_module.Store(settings.session_db)
     return gateway_module, settings, gateway_module.Gateway(settings, store)

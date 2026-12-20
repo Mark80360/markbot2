@@ -122,9 +122,8 @@ def test_prune_logs_by_total_size_prefers_interaction_and_keeps_today(tmp_path):
 
 def test_learned_lock_is_reentrant_in_same_thread(tmp_path):
     learned = tmp_path / "learned"
-    with learned_write_lock(learned):
-        with learned_write_lock(learned):
-            pass
+    with learned_write_lock(learned), learned_write_lock(learned):
+        pass
     assert lock_path(learned).parent == tmp_path.resolve()
 
 

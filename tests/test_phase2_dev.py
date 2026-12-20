@@ -423,13 +423,15 @@ def test_verify_reminder_once(make_kernel, home, project):
         tool_calls=[ToolCall(id="c1", name="edit_file", args={
             "path": "calc.py", "old_string": "return a - b", "new_string": "return a + b"})]
     )
-    kernel = _trusted_kernel(make_kernel, home, project, [edit_call, "改好了", "无法运行测试：项目没有测试"])
+    kernel = _trusted_kernel(make_kernel, home, project, [edit_call, "改好了", "无法运行测试：项目没有测试", "无法运行测试：项目没有测试"])
     result = asyncio.run(kernel.run("修复 add"))
     assert "return a + b" in (project / "calc.py").read_text(encoding="utf-8")
-    assert result.text == "无法运行测试：项目没有测试"
+    # enforce：催验证至多 2 次，用尽后答复标注未验证
+    assert result.text.startswith("无法运行测试：项目没有测试")
+    assert "未经验证" in result.text
     users = [m.content for m in kernel.session.messages if m.role == "user"]
-    assert any(text.startswith("[系统提醒]") and "calc.py" in text for text in users)
-    assert len(kernel.provider.calls) == 3
+    assert any("calc.py" in text for text in users)
+    assert len(kernel.provider.calls) == 4
 
 
 def test_no_reminder_when_disabled_or_docs_only(make_kernel, home, project):
@@ -438,9 +440,10 @@ def test_no_reminder_when_disabled_or_docs_only(make_kernel, home, project):
         tool_calls=[ToolCall(id="c1", name="edit_file", args={
             "path": "README.md", "old_string": "# t", "new_string": "# title"})]
     )
-    kernel = _trusted_kernel(make_kernel, home, project, [edit_call, "文档改好了"])
+    kernel = _trusted_kernel(make_kernel, home, project, [edit_call, "文档改好了", "已回读确认"])
     result = asyncio.run(kernel.run("改文档"))
-    assert result.text == "文档改好了" and len(kernel.provider.calls) == 2
+    # 文档改动至多提醒回读一次，不强制跑测试
+    assert result.text == "已回读确认" and len(kernel.provider.calls) == 3
 
 
 # ===================================================================== 其它

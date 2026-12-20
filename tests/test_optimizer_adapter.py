@@ -60,7 +60,7 @@ def test_session_store_completed_filters_and_sorts(tmp_path):
     (root / "no-meta").mkdir()
 
     assert [meta.id for meta in store.completed()] == ["sess_b", "sess_a"]
-    assert [meta.id for meta in store.completed(limit=1)] == ["sess_b"]
+    assert [meta.id for meta in store.completed(limit=1)] == ["sess_a"]  # 取最近的
     assert [
         meta.id
         for meta in store.completed(before="2026-01-03T00:00:00+08:00")
@@ -151,7 +151,7 @@ def test_assistant_adapter_validate_tree(tmp_path):
         adapter.validate_tree({"packages/demo.py": "x"})
 
 
-def test_load_cases_skips_invalid_files(tmp_path):
+def test_load_cases_fails_fast_on_invalid_files(tmp_path):
     (tmp_path / "ok.yaml").write_text(
         "id: c1\n"
         "prompt: 你好\n"
@@ -159,22 +159,29 @@ def test_load_cases_skips_invalid_files(tmp_path):
         "files: [a.txt]\n"
         "checks:\n"
         "  - type: contains\n"
-        "    value: ok\n"
-        "  - bad\n",
+        "    value: ok\n",
         encoding="utf-8",
     )
-    (tmp_path / "broken.yaml").write_text("id: [", encoding="utf-8")
-    (tmp_path / "no-id.yaml").write_text("prompt: x\n", encoding="utf-8")
-    (tmp_path / "no-prompt.yaml").write_text("id: y\n", encoding="utf-8")
-    (tmp_path / "list.yaml").write_text("- a\n- b\n", encoding="utf-8")
-
     cases = load_cases(tmp_path)
     assert [case.id for case in cases] == ["c1"]
-    case = cases[0]
-    assert case.domain == "code"
-    assert case.files == ("a.txt",)
-    assert len(case.checks) == 1
-    assert case_files(case, tmp_path) == [tmp_path / "a.txt"]
+    assert cases[0].domain == "code"
+    assert cases[0].files == ("a.txt",)
+    assert case_files(cases[0], tmp_path) == [tmp_path / "a.txt"]
+
+    # 坏 case 不能静默跳过（分母会悄悄变小）：逐个加入都应报错
+    for name, body in [
+        ("broken.yaml", "id: ["),
+        ("no-id.yaml", "prompt: x\n"),
+        ("no-prompt.yaml", "id: y\n"),
+        ("list.yaml", "- a\n- b\n"),
+        ("bad-check.yaml", "id: z\nprompt: x\nchecks: [bad]\n"),
+        ("dup.yaml", "id: c1\nprompt: x\nchecks:\n  - type: contains\n    value: ok\n"),
+    ]:
+        bad = tmp_path / name
+        bad.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_cases(tmp_path)
+        bad.unlink()
 
 
 def test_score_text_checks_and_ratio():
@@ -191,10 +198,10 @@ def test_score_text_checks_and_ratio():
     )
     score = score_text("hi hello world", case)
     assert score.passed == 3
-    assert score.total == 4
-    assert score.ratio == 0.75
-    assert str(score) == "3/4"
-    assert score.details[-1] == "c1:regex=False"
+    assert score.total == 5  # llm_judge 无 judge 也计入分母
+    assert score.ratio == 0.6
+    assert str(score) == "3/5"
+    assert score.details[-1] == "c1:llm_judge=unscored"
     assert Score().ratio == 0.0
 
 

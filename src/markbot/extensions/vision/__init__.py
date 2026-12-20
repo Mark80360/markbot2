@@ -62,6 +62,7 @@ def setup(api: ExtensionAPI) -> None:
             params=ViewImageIn,
             handler=view_image,
             capabilities=frozenset({"fs.read:./**"}),
+            safe_readonly=True,
             timeout_s=120.0,
         )
     )

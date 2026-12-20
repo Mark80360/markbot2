@@ -1,5 +1,6 @@
 ---
 name: github
+allowed-tools: [run_command]
 description: "Manage GitHub issues and pull requests, inspect CI runs, and query repository data."
 metadata: {"markbot":{"emoji":"🐙","requires":{"bins":["gh"]},"install":[{"id":"brew","kind":"brew","formula":"gh","bins":["gh"],"label":"Install GitHub CLI (brew)"},{"id":"apt","kind":"apt","package":"gh","bins":["gh"],"label":"Install GitHub CLI (apt)"}]}}
 ---

@@ -9,6 +9,9 @@
 # 以及 pyright basic 类型检查。
 #
 # RUF001/002/003 在中文全角标点上误报数千条，关掉后统计才有信噪比。
+#
+# 工具缺失必须 fail（exit 2）：以前 ruff/pyright 不在 .venv/bin 时计数落成 0，
+# 脚本报「未回退」甚至能 --update 把基线写成 0，等于门禁静默失效。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 BASELINE=scripts/.lint_baseline
@@ -16,17 +19,34 @@ RULES="B,UP,SIM,RUF,BLE001"
 IGNORE="RUF001,RUF002,RUF003"
 TARGETS="src tests channels capabilities"
 
-ruff_count=$(.venv/bin/ruff check $TARGETS --select "$RULES" --ignore "$IGNORE" --exit-zero --output-format concise 2>/dev/null | grep -cE '^[^ ].*:[0-9]+:[0-9]+: ' || true)
+missing=0
+for tool in ruff pyright; do
+  if [ ! -x ".venv/bin/$tool" ]; then
+    echo "error: .venv/bin/$tool 不存在或不可执行，先装开发依赖：pip install -e '.[dev]'" >&2
+    missing=1
+  fi
+done
+if [ "$missing" -ne 0 ]; then
+  exit 2
+fi
+
+ruff_out=$(.venv/bin/ruff check $TARGETS --select "$RULES" --ignore "$IGNORE" --exit-zero --output-format concise 2>/dev/null)
+ruff_status=$?
+if [ "$ruff_status" -ne 0 ]; then
+  echo "error: ruff 运行失败（exit $ruff_status），严格检查没有真正运行" >&2
+  exit 2
+fi
+ruff_count=$(printf '%s\n' "$ruff_out" | grep -cE '^[^ ].*:[0-9]+:[0-9]+: ' || true)
 echo "ruff [$RULES]（忽略 $IGNORE）: $ruff_count 处"
 .venv/bin/ruff check $TARGETS --select "$RULES" --ignore "$IGNORE" --exit-zero --statistics 2>/dev/null | head -20
 
-pyright_count=0
-if [ -x .venv/bin/pyright ]; then
-  pyright_count=$(.venv/bin/pyright --outputjson 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["summary"]["errorCount"])' 2>/dev/null || echo 0)
-  echo "pyright basic: $pyright_count 个错误"
-else
-  echo "pyright 未安装：pip install -e '.[dev]'"
-fi
+# pyright 输出解析失败同样 fail，不能把「没跑成」记成 0 个错误
+pyright_json=$(.venv/bin/pyright --outputjson 2>/dev/null)
+pyright_count=$(printf '%s' "$pyright_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["summary"]["errorCount"])' 2>/dev/null) || {
+  echo "error: pyright 未能产出可解析的 JSON 输出，严格检查没有真正运行" >&2
+  exit 2
+}
+echo "pyright basic: $pyright_count 个错误"
 
 if [ "${1:-}" = "--update" ]; then
   printf '%s %s\n' "$ruff_count" "$pyright_count" > "$BASELINE"

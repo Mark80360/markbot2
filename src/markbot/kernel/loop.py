@@ -23,6 +23,16 @@ from markbot.api.ui import UI, NullUI
 from markbot.kernel.compaction import Compactor, estimate_chars, spill_tool_result
 from markbot.kernel.context import ContextBuilder
 from markbot.kernel.daily_log import DailyLog
+from markbot.kernel.efficiency import (
+    ReadonlyCache,
+    StagnationTracker,
+    decide_verification,
+    dedupe_results,
+    is_cacheable,
+    path_hints,
+    tool_may_mutate,
+    workspace_fingerprint,
+)
 from markbot.kernel.events import EventBus
 from markbot.kernel.execution import LocalExecution
 from markbot.kernel.metrics import (
@@ -39,6 +49,7 @@ from markbot.kernel.providers.base import (
     Provider,
     describe_error,
 )
+from markbot.kernel.routing import apply_decision, route
 from markbot.kernel.session import redact_known
 from markbot.kernel.tools import KernelToolContext, SessionToolCatalog, ToolRegistry
 from markbot.kernel.turn import turn_ui
@@ -53,13 +64,30 @@ _TURN_USAGE_KEYS = (
 )
 
 
-def add_turn_usage(usage: dict[str, int] | None) -> None:
-    """把子代理等额外调用的 usage（归一化字段）计入当前回合（ADR 0013）。"""
+_TURN_PROVIDER: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "markbot_turn_provider", default=None
+)
+
+
+def add_turn_usage(usage: dict[str, Any] | None) -> None:
+    """把一次模型调用的 usage 计入当前回合（统一计量入口）。
+
+    同时接受 provider 原始字段（``input_tokens`` / ``prompt_tokens`` 等，
+    经 ``add_usage`` 归一化）与已归一化字段（子代理 ``total_usage``）：
+    此前视觉/压缩等路径传原始字段进来会被静默丢弃，预算计量因此漏算。
+    """
     total = _TURN_USAGE.get()
     if total is None or not usage:
         return
-    for key in _TURN_USAGE_KEYS:
-        total[key] = total.get(key, 0) + int(usage.get(key) or 0)
+    if any(key in usage for key in _TURN_USAGE_KEYS) and not any(
+        key in usage for key in ("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens")
+    ):
+        for key in _TURN_USAGE_KEYS:
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                total[key] = total.get(key, 0) + value
+        return
+    add_usage(total, usage)
 
 _logger = logging.getLogger("markbot.loop")
 # 本回合累计 usage：AgentLoop 被并发回合共享，不能放实例属性
@@ -129,6 +157,23 @@ async def run_sync_handler(handler: Any, ctx: Any, args: Any, *, name: str = "to
     return outcome
 
 
+def normalized_args(args: Any) -> dict[str, Any]:
+    """校验后的参数 -> 权限检查/确认预览用的普通 dict。
+
+    权限必须看「将要执行的规范化参数」（默认值补齐、类型强制转换、
+    validator 改写之后），而不是模型原始 JSON：原始参数里缺省的路径
+    默认值、被 validator 展开的别名，旧顺序下权限检查都看不见。
+    接口与 ``PermissionPolicy.check(tool, dict)`` 保持兼容。
+    """
+    dump = getattr(args, "model_dump", None)
+    if callable(dump):
+        try:
+            return dump(mode="json")
+        except Exception:  # noqa: BLE001 - 个别字段不可 JSON 化时退回普通 dump
+            return dump()
+    return dict(args or {})
+
+
 CONFIRM_PREVIEW_CHARS = 800
 _COMMAND_ARGS = ("command", "cmd", "script", "code")
 
@@ -176,6 +221,12 @@ class LoopConfig:
     explore_streak_limit: int = 8
     # 改了代码却没验证就要结束时，提醒模型验证一次（ADR 0012）
     verify_reminder: bool = True
+    verify_mode: str | None = None  # None=按 verify_reminder 推导（兼容旧构造）
+    verify_max_attempts: int = 2
+    dev_test_command: str = ""
+    dev_checks: tuple[str, ...] = ()
+    efficiency: Any = None
+    routing: Any = None
     # guided = 保留面向弱模型的教学规则与反复提醒；minimal = 只靠系统契约与硬预算
     prompt_style: str = "guided"
     # 是否向模型暴露 echo 等测试/诊断工具（离线/测试环境保留）
@@ -339,8 +390,10 @@ class AgentLoop:
         subagent: Any = None,
         token_budget: int = 0,
         vision: Any = None,
+        role_providers: dict[str, Any] | None = None,
     ) -> None:
         self._provider = provider
+        self._role_providers = dict(role_providers or {})
         # 视觉描述器：Kernel 注入，经 ToolContext.describe_image 暴露给 view_image（ADR 0015）
         self._vision = vision
         # 回合级的 (policy, env)：绑定项目时工作区不同（ADR 0013）；None = 固定用构造参数
@@ -375,6 +428,16 @@ class AgentLoop:
             else None
         )
 
+        eff = getattr(self._cfg, "efficiency", None)
+        self._cache = (
+            ReadonlyCache.from_config(eff)
+            if getattr(eff, "enabled", True) and getattr(eff, "cache_enabled", True)
+            else None
+        )
+
+    def _turn_provider(self) -> Any:
+        return _TURN_PROVIDER.get() or self._provider
+
     def _scope_root(self) -> Path | None:
         """本回合工作区（绑定项目时是项目目录）。"""
         try:
@@ -401,11 +464,30 @@ class AgentLoop:
         if callable(begin_turn):
             try:
                 begin_turn(session)
-            except Exception:  # noqa: BLE001 - 冻结失败不影响回合
+            except Exception:
                 _logger.warning("冻结回合环境失败", exc_info=True)
         if self._logs:
             request = session.messages[-1].content if session.messages else session.request
             self._logs.begin_turn(session.id, request)
+        # 模型分级路由：每回合决策一次（中途换模型破坏 thinking 连续性）
+        provider_token = None
+        routing_cfg = getattr(self._cfg, "routing", None)
+        if routing_cfg is not None and getattr(routing_cfg, "enabled", True):
+            last_msg = session.messages[-1] if session.messages else None
+            prompt_text = str(getattr(last_msg, "content", "") or session.request or "")
+            images = getattr(last_msg, "images", None) or []
+            failures = int((getattr(session, "metadata", None) or {}).get(
+                "consecutive_failures", 0) or 0)
+            decision = route(
+                prompt_text, routing=routing_cfg,
+                available_roles=list(self._role_providers),
+                has_attachments=bool(images), attachment_count=len(images),
+                history_failures=failures,
+            )
+            target = self._role_providers.get(decision.role) or self._provider
+            provider_token = _TURN_PROVIDER.set(apply_decision(target, decision))
+            if self._logs:
+                self._logs.event("routing", session=session.id, **decision.event_fields())
         steps = 0
         tool_calls_made = 0
         notes: list[str] = []
@@ -414,6 +496,12 @@ class AgentLoop:
         call_signatures: dict[tuple[str, str], int] = {}
         denial_streak = 0
         reminded = False
+        verify_attempts = 0
+        eff_cfg = getattr(self._cfg, "efficiency", None)
+        eff_enabled = bool(getattr(eff_cfg, "enabled", True))
+        tracker = StagnationTracker.from_config(eff_cfg) if eff_enabled else None
+        dedupe_seen: dict[str, str] = {}
+        stagnation_warned: set[str] = set()
         turn_reminded = False
         explore_reminded = False
         last_tool_name: str | None = None
@@ -563,23 +651,44 @@ class AgentLoop:
                         "WARN", "工具调用处输出达到 max_tokens 上限", session=session.id
                     )
 
-                if (
-                    not reply.tool_calls
-                    and self._cfg.verify_reminder
-                    and self._cfg.prompt_style == "guided"
-                    and not reminded
-                    and steps < self._cfg.max_steps - 1
-                    and _needs_verification(
-                        session, since=turn_started_at, root=self._scope_root()
+                if not reply.tool_calls and steps < self._cfg.max_steps - 1:
+                    # 强制验证闭环：改了代码声称完成时先验证，失败注入继续修
+                    mode = getattr(self._cfg, "verify_mode", None) or (
+                        "enforce" if self._cfg.verify_reminder else "off"
                     )
-                ):
-                    # 不结束回合：把提醒作为一条用户消息写回会话，让模型先验证（只提醒一次）
-                    reminded = True
-                    session.append_assistant(reply.text, native_blocks=reply.native_blocks)
-                    session.append_user(VERIFY_REMINDER.format(files=_changed_files(session)))
-                    self._log("INFO", "验证提醒", session=session.id)
-                    self._status("提醒：改动尚未验证，继续运行测试/检查")
-                    continue
+                    root = self._scope_root()
+                    changes = getattr(session, "file_changes", None) or {}
+                    changed = [
+                        path for path, entry in changes.items()
+                        if float(entry.get("at") or 0) >= turn_started_at
+                        and (root is None or _within(path, root))
+                    ]
+                    verified_at = getattr(session, "verified_at", None) or 0
+                    already = bool(changed) and verified_at >= max(
+                        float(changes[path].get("at") or 0) for path in changed
+                    )
+                    vdecision = decide_verification(
+                        changed, claimed_done=True, mode=mode,
+                        already_verified=already, attempts_used=verify_attempts,
+                        max_attempts=int(getattr(self._cfg, "verify_max_attempts", 2)),
+                        root=root,
+                        test_command=str(getattr(self._cfg, "dev_test_command", "") or ""),
+                        check_commands=tuple(getattr(self._cfg, "dev_checks", ()) or ()),
+                    )
+                    if vdecision.action in ("remind", "require"):
+                        if vdecision.action == "remind" and reminded:
+                            pass
+                        else:
+                            reminded = True
+                            verify_attempts += 1
+                            session.append_assistant(reply.text, native_blocks=reply.native_blocks)
+                            session.append_user(vdecision.message)
+                            self._log("INFO", "验证闭环", session=session.id,
+                                      action=vdecision.action, method=vdecision.method)
+                            self._status("验证未完成，继续运行测试/检查")
+                            continue
+                    elif vdecision.action == "exhausted" and vdecision.message not in notes:
+                        notes.append(vdecision.message)
                 if not reply.tool_calls:
                     # 模型准备结束：先看有没有在流式输出期间到达的插话。
                     # 有的话把这次答复写回会话，再追加用户要求继续一步，而不是直接结束。
@@ -655,7 +764,43 @@ class AgentLoop:
                     raise
                 results = self._finalize_tool_slots(slots)
                 results = self._spill_large_results(session, reply.tool_calls, results)
+                if eff_enabled and getattr(eff_cfg, "dedupe_enabled", True):
+                    outcome = dedupe_results(
+                        results, ids=[c.id for c in reply.tool_calls], seen=dedupe_seen,
+                        min_chars=int(getattr(eff_cfg, "dedupe_min_chars", 500)),
+                        max_seen=int(getattr(eff_cfg, "dedupe_max_seen", 256)),
+                    )
+                    results, dedupe_seen = outcome.results, outcome.seen
                 session.append_tool_results(reply.tool_calls, results)
+                if tracker is not None:
+                    stop_signal = None
+                    for call, res in zip(reply.tool_calls, results):
+                        tool_obj = self._tools.get(call.name)
+                        progressed = bool(
+                            not res.is_error and tool_obj is not None
+                            and tool_may_mutate(tool_obj)
+                        ) or (not res.is_error and call.name in ("run_tests", "run_checks"))
+                        signal = tracker.observe(
+                            call.name, call.args or {}, res, progressed=progressed or None
+                        )
+                        if signal.level == "warn" and signal.message not in stagnation_warned:
+                            stagnation_warned.add(signal.message)
+                            session.append_user(signal.message)
+                            if self._logs:
+                                self._logs.event("stagnation", session=session.id,
+                                                 reasons=list(signal.reasons), level="warn")
+                        elif signal.level == "stop":
+                            stop_signal = signal
+                    if stop_signal is not None:
+                        if self._logs:
+                            self._logs.event("stagnation", session=session.id,
+                                             reasons=list(stop_signal.reasons), level="stop")
+                        result = TurnResult(
+                            text=stop_signal.report, tool_calls=tool_calls_made,
+                            stopped_reason="stagnation", error=stop_signal.report,
+                            session_id=session.id, usage=last_usage,
+                        )
+                        break
                 denial_streak = self._update_denials(denial_streak, results)
                 names = {str(call.name) for call in reply.tool_calls}
                 if len(names) == 1:
@@ -729,7 +874,7 @@ class AgentLoop:
                 usage=last_usage,
             )
             self._log("WARN", "回合被取消", session=session.id, steps=steps)
-        except Exception as exc:  # noqa: BLE001 - 顶层必须兜住
+        except Exception as exc:
             result = TurnResult(
                 # 流式阶段已经交付给用户的文本不能因为随后报错而丢掉。
                 text=self._stream_text(delivered),
@@ -751,10 +896,21 @@ class AgentLoop:
             if callable(end_turn):
                 try:
                     end_turn(session)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     _logger.warning("清理回合环境失败", exc_info=True)
             _TURN_PROGRESS.reset(progress_token)
             _TURN_USAGE.reset(usage_token)
+            if provider_token is not None:
+                _TURN_PROVIDER.reset(provider_token)
+            try:
+                meta = getattr(session, "metadata", None)
+                if isinstance(meta, dict):
+                    meta["consecutive_failures"] = (
+                        0 if result.stopped_reason == "completed"
+                        else int(meta.get("consecutive_failures", 0) or 0) + 1
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             result.total_usage = dict(session_usage)
             await self._events.emit(EventName.TURN_END, session=session, result=result)
             if self._logs:
@@ -817,6 +973,15 @@ class AgentLoop:
         ]
 
     @staticmethod
+    def _mark_tool_abandoned(session: Any, tool_name: str, reason: str) -> None:
+        """在会话上标记被放弃的工具调用（超时/取消，副作用未知）。"""
+        metadata = getattr(session, "metadata", None)
+        if isinstance(metadata, dict):
+            abandoned = metadata.setdefault("_abandoned_tools", [])
+            if isinstance(abandoned, list):
+                abandoned.append({"tool": tool_name, "reason": reason, "at": time.time()})
+
+    @staticmethod
     def _update_denials(streak: int, results: list[ToolResult]) -> int:
         for result in results:
             streak = streak + 1 if result.details.get("denied") else 0
@@ -845,7 +1010,7 @@ class AgentLoop:
         }
         try:
             callback(payload)
-        except Exception:  # noqa: BLE001 - 进度回调失败不能让回合失败
+        except Exception:
             _logger.debug("进度回调失败", exc_info=True)
 
     def _tool_schemas(self, session: Any) -> list[dict[str, Any]]:
@@ -886,7 +1051,7 @@ class AgentLoop:
         )
         if outcome.blocked:
             return payload
-        compacted = await self._compactor.compact(session)
+        compacted = await self._compactor.compact(session, on_usage=self._record_aux_usage)
         if compacted is None:
             return payload
         self._log(
@@ -922,26 +1087,63 @@ class AgentLoop:
                 "WARN", "上下文接近预算", session=session.id, chars=chars, budget=budget
             )
 
+    @staticmethod
+    def _truncate_result(result: ToolResult, cap: int) -> ToolResult:
+        """落盘不可用时的截断兜底：超限内容绝不整段进上下文。"""
+        content = result.content
+        if len(content) <= cap:
+            return result
+        head = max(100, cap * 2 // 3)
+        tail = max(50, cap - head)
+        details = dict(result.details)
+        details["truncated"] = True
+        return ToolResult(
+            content=(
+                f"{content[:head]}\n[... 结果过长已截断：总长 {len(content)} 字符 ...]\n"
+                f"{content[-tail:]}"
+            ),
+            is_error=result.is_error,
+            details=details,
+        )
+
     def _spill_large_results(self, session, calls, results: list[ToolResult]) -> list[ToolResult]:
-        """超限工具结果落盘；``read_file`` 已是分页读取，保持原样。"""
-        if self._files_root is None:
-            return results
-        files_dir = self._files_root / session.id / "files"
+        """超限工具结果落盘（错误结果同样处理）；落盘失败则截断。
+
+        ``read_file`` 已是分页读取，保持原样。落盘目录绑死本会话：
+        session_id 含 ``..`` 等或解析后逃出 files_root 时不落盘、只截断。
+        """
+        cap = self._cfg.tool_result_max_chars
+        files_dir: Path | None = None
+        if self._files_root is not None:
+            session_id = str(getattr(session, "id", "") or "")
+            if session_id and ".." not in session_id and "/" not in session_id and "\\" not in session_id:
+                candidate = self._files_root / session_id / "files"
+                try:
+                    candidate.resolve().relative_to(self._files_root.resolve())
+                    files_dir = candidate
+                except (ValueError, OSError):
+                    files_dir = None
         out: list[ToolResult] = []
         for call, result in zip(calls, results):
-            cap = self._cfg.tool_result_max_chars
-            if call.name == "read_file" or result.is_error or len(result.content) <= cap:
+            if call.name == "read_file" or len(result.content) <= cap:
                 out.append(result)
+                continue
+            if files_dir is None:
+                out.append(self._truncate_result(result, cap))
                 continue
             try:
                 preview, path = spill_tool_result(
-                    result.content, files_dir, cap=cap, tool=call.name
+                    result.content,
+                    files_dir,
+                    cap=cap,
+                    tool=call.name,
+                    session_id=str(session.id),
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 self._log(
                     "WARN", "工具结果落盘失败", session=session.id, tool=call.name, error=str(exc)
                 )
-                out.append(result)
+                out.append(self._truncate_result(result, cap))
                 continue
             self._log(
                 "INFO",
@@ -953,7 +1155,9 @@ class AgentLoop:
             )
             details = dict(result.details)
             details["spilled"] = str(path)
-            out.append(ToolResult(content=preview, details=details))
+            out.append(
+                ToolResult(content=preview, is_error=result.is_error, details=details)
+            )
         return out
 
     async def _complete_with_recovery(
@@ -1020,7 +1224,10 @@ class AgentLoop:
             return []
         # 经事件落盘：直接改 messages 的话，重启后从 events.jsonl 恢复，触发内容会回来，
         # 该会话会再次被拒绝。工具调用参数一并清空，调用结构保留以维持配对。
-        return session.redact_messages(flagged, _MODERATION_PLACEHOLDER, reason="moderation")
+        # 真删除而非遮蔽：触发审核的内容不应继续留在事件日志原文里
+        return session.redact_messages(
+            flagged, _MODERATION_PLACEHOLDER, reason="moderation", delete=True
+        )
 
     async def _find_flagged(self, session: Any, candidates: list[int]) -> list[int]:
         """按整批探测 + 二分拆分定位被拒消息；探测调用有上限，避免拖垮回合。"""
@@ -1063,11 +1270,13 @@ class AgentLoop:
     async def _probe(self, text: str) -> bool:
         """返回 True 表示该内容能被上游接受；探测本身出错时不误删。"""
         # 主备切换时只用主模型探测：备用模型接受不代表主模型接受
-        provider = getattr(self._provider, "primary", None) or self._provider
+        turn_provider = self._turn_provider()
+        provider = getattr(turn_provider, "primary", None) or turn_provider
         try:
-            await provider.complete(
+            reply = await provider.complete(
                 {"messages": [{"role": "user", "content": text}], "max_tokens": 8}
             )
+            self._record_aux_usage(dict(getattr(reply, "usage", None) or {}))
             return True
         except ContentRejectedError:
             return False
@@ -1081,17 +1290,18 @@ class AgentLoop:
         """单次调用；重试由 provider 按 [agent].max_retries 控制，避免层层翻倍。"""
         started = time.monotonic()
         try:
+            provider = self._turn_provider()
             if on_delta is None:
-                reply = await self._provider.complete(payload)
+                reply = await provider.complete(payload)
             else:
-                reply = await self._provider.complete(payload, on_delta=on_delta)
-        except Exception as exc:  # noqa: BLE001 - 交给顶层统一记录并结束本回合
+                reply = await provider.complete(payload, on_delta=on_delta)
+        except Exception as exc:
             self._provider_event(started, None, exc)
             error = describe_error(exc)
             self._log(
                 "ERROR",
                 "provider 调用失败（重试已耗尽）",
-                provider=getattr(self._provider, "name", "-"),
+                provider=getattr(self._turn_provider(), "name", "-"),
                 error=error,
                 elapsed_s=round(time.monotonic() - started, 1),
             )
@@ -1099,9 +1309,7 @@ class AgentLoop:
                 # 失败的请求也要留档，否则交互日志里只剩一个空回合
                 self._logs.exchange(session_id, payload, None, error=error)
             raise
-        turn_usage = _TURN_USAGE.get()
-        if turn_usage is not None:
-            add_usage(turn_usage, reply.usage)
+        add_turn_usage(reply.usage)
         self._calibrate(payload, reply)
         self._provider_event(started, reply, None)
         return reply
@@ -1131,9 +1339,29 @@ class AgentLoop:
         if self._scope is not None:
             try:
                 return self._scope()
-            except Exception:  # noqa: BLE001 - 解析失败退回默认工作区
+            except Exception:
                 _logger.exception("回合工作区解析失败，使用默认工作区")
         return self._policy, self._env
+
+    def _record_aux_usage(self, usage: dict[str, Any] | None) -> None:
+        """压缩摘要、审核探测等辅助模型调用的统一计量：回合累计 + provider 事件。
+
+        每日 token 预算按 provider 事件聚合，只记主调用会让辅助调用
+        成为预算盲区。
+        """
+        if not usage:
+            return
+        add_turn_usage(usage)
+        if self._logs:
+            merged = {**normalize_usage(usage), **usage_extras(usage)}
+            self._logs.event(
+                "provider",
+                model=str(getattr(self._turn_provider(), "last_used", "") or getattr(self._turn_provider(), "name", "-")),
+                ok=True,
+                latency_ms=0,
+                error_class=None,
+                **merged,
+            )
 
     def _provider_event(self, started: float, reply: Any, exc: BaseException | None) -> None:
         if not self._logs:
@@ -1142,7 +1370,7 @@ class AgentLoop:
         usage = {**normalize_usage(raw_usage), **usage_extras(raw_usage)}
         self._logs.event(
             "provider",
-            model=str(getattr(self._provider, "last_used", "") or getattr(self._provider, "name", "-")),
+            model=str(getattr(self._turn_provider(), "last_used", "") or getattr(self._turn_provider(), "name", "-")),
             ok=exc is None,
             latency_ms=int((time.monotonic() - started) * 1000),
             error_class=classify_provider_error(exc) or None,
@@ -1165,23 +1393,25 @@ class AgentLoop:
         async def one(index: int, call) -> None:
             slots[index] = await self._execute_one(session, call, signatures)
 
-        if self._cfg.parallel_tools:
-            # 只读/无副作用的调用并发执行；写文件、执行命令等串行（ADR 0012）
-            serial = [
-                index for index, call in enumerate(calls) if not self._concurrency_safe(call)
-            ]
-            tasks = [
-                asyncio.create_task(one(index, call))
-                for index, call in enumerate(calls)
-                if index not in serial
-            ]
-
-            async def run_serial() -> None:
-                for index in serial:
-                    await one(index, calls[index])
-
-            if serial:
-                tasks.append(asyncio.create_task(run_serial()))
+        if not self._cfg.parallel_tools:
+            for index, call in enumerate(calls):
+                slots[index] = await self._execute_one(session, call, signatures)
+            return
+        # 按序分段：连续的并发安全调用成段并发，串行调用（写文件、执行
+        # 命令）是屏障——它之前的段先完成、之后的段等它完成。旧实现把
+        # 全部安全调用与串行链同时跑，模型排的先后顺序（如先写后读）
+        # 会被打乱，读到写之前的状态。
+        index = 0
+        while index < len(calls):
+            if not self._concurrency_safe(calls[index]):
+                await one(index, calls[index])
+                index += 1
+                continue
+            segment: list[int] = []
+            while index < len(calls) and self._concurrency_safe(calls[index]):
+                segment.append(index)
+                index += 1
+            tasks = [asyncio.create_task(one(i, calls[i])) for i in segment]
             try:
                 await asyncio.gather(*tasks)
             except BaseException:
@@ -1189,9 +1419,6 @@ class AgentLoop:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-        else:
-            for index, call in enumerate(calls):
-                slots[index] = await self._execute_one(session, call, signatures)
 
     def _concurrency_safe(self, call: Any) -> bool:
         tool = self._tools.get(call.name)
@@ -1226,7 +1453,13 @@ class AgentLoop:
         signature = (call.name, json.dumps(call.args or {}, ensure_ascii=False, sort_keys=True))
         seen = signatures.get(signature, 0) + 1
         signatures[signature] = seen
-        if seen > self._cfg.repeat_tool_limit:
+        eff_cfg = getattr(self._cfg, "efficiency", None)
+        repeat_limit = self._cfg.repeat_tool_limit
+        if getattr(eff_cfg, "enabled", True):
+            repeat_limit = max(
+                repeat_limit, int(getattr(eff_cfg, "stagnation_repeat_stop", 5) or 0)
+            )
+        if seen > repeat_limit:
             self._log(
                 "WARN", "重复工具调用被拦截", session=session.id, tool=call.name, count=seen
             )
@@ -1263,8 +1496,15 @@ class AgentLoop:
             self._status(f"工具被拦截 {call.name}")
             return ToolResult.error(event.block_reason or "blocked by extension", denied=True)
 
+        # 先校验参数，再用规范化参数做权限检查与确认预览（见 normalized_args）
+        try:
+            args = tool.parse_args(call.args)
+        except ValidationError as exc:
+            return ToolResult.error(f"invalid arguments for {tool.name}: {exc}")
+        checked_args = normalized_args(args)
+
         policy, env = self._scoped()
-        decision = policy.check(tool, call.args)
+        decision = policy.check(tool, checked_args)
         if not decision.allowed:
             self._log(
                 "WARN",
@@ -1291,7 +1531,7 @@ class AgentLoop:
         if decision.requires_confirmation:
             approved = await ctx.confirm(
                 f"确认执行工具 {tool.name}",
-                confirm_preview(call.args),
+                confirm_preview(checked_args),
             )
             if not approved:
                 return ToolResult.error(
@@ -1305,11 +1545,23 @@ class AgentLoop:
                     denied=True,
                 )
 
-        try:
-            args = tool.parse_args(call.args)
-        except ValidationError as exc:
-            return ToolResult.error(f"invalid arguments for {tool.name}: {exc}")
-
+        cache_key_args = checked_args
+        fingerprint = ""
+        if self._cache is not None and is_cacheable(tool):
+            fingerprint = workspace_fingerprint(
+                self._scope_root() or policy.root, path_hints(tool, checked_args)
+            )
+            cached = self._cache.get(tool, cache_key_args, fingerprint=fingerprint)
+            if self._logs:
+                self._logs.event("cache_hit", session=session.id, cache=tool.name,
+                                 hit=cached is not None)
+            if cached is not None:
+                result = _mask_known_secrets(cached)
+                await self._events.emit(
+                    EventName.TOOL_RESULT, session=session, call=call, result=result
+                )
+                self._status(f"工具完成 {call.name}（缓存）")
+                return result
         try:
             if inspect.iscoroutinefunction(tool.handler):
                 result = await asyncio.wait_for(tool.handler(ctx, args), timeout=tool.timeout_s)
@@ -1321,15 +1573,32 @@ class AgentLoop:
                 )
             if not isinstance(result, ToolResult):
                 result = ToolResult(content=str(result))
-        except asyncio.TimeoutError:
+        except TimeoutError:
+            # 同步 handler 在守护线程里无法强杀：标记取消让它在副作用前
+            # 自行停手，并在会话上留痕——它的副作用可能仍在发生或已发生，
+            # 结果按「未知」处置，绝不能假设没执行就原样重试。
+            ctx.cancel()
+            self._mark_tool_abandoned(session, tool.name, "timeout")
             result = ToolResult.error(
                 f"tool timeout: {tool.name} 超过 {tool.timeout_s:g}s 未返回。"
-                "不要原样重试同一调用：缩小样本或范围、补上超时/非交互参数，"
-                "或改成后台运行后再查结果；反复超时说明这条路径当前不可用，换一条路径先验证一步。"
+                "该调用已被标记取消，但同步工具的后台线程可能仍在运行、"
+                "副作用状态未知：不要原样重试同一调用，先核查它可能改动的状态；"
+                "缩小样本或范围、补上超时/非交互参数，或改成后台运行后再查结果。",
+                timed_out=True,
+                side_effects_unknown=True,
             )
+        except asyncio.CancelledError:
+            ctx.cancel()
+            self._mark_tool_abandoned(session, tool.name, "cancelled")
+            raise
         except Exception as exc:  # noqa: BLE001 - 单个工具失败不影响循环
             result = ToolResult.error(f"tool failed: {exc}")
         result = _mask_known_secrets(result)
+        if self._cache is not None:
+            if is_cacheable(tool) and not result.is_error:
+                self._cache.put(tool, cache_key_args, result, fingerprint=fingerprint)
+            elif tool_may_mutate(tool) and not result.is_error:
+                self._cache.invalidate(path_hints(tool, checked_args) or None)
 
         await self._events.emit(
             EventName.TOOL_RESULT, session=session, call=call, result=result
@@ -1349,14 +1618,15 @@ class AgentLoop:
 
 
 __all__ = [
-    "AgentLoop",
     "INJECTION_HINT",
     "INJECTION_PREFIX",
+    "AgentLoop",
     "LoopConfig",
     "TurnResult",
     "add_turn_usage",
     "confirm_preview",
     "drain_injections",
     "format_injection",
+    "normalized_args",
     "run_sync_handler",
 ]

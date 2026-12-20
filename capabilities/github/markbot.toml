@@ -6,7 +6,7 @@ license = "MIT"
 priority = 80
 
 [permissions]
-capabilities = []
+capabilities = ["exec:gh", "net:*"]
 
 [resources]
 extensions = []

@@ -32,16 +32,17 @@ def test_init_creates_layout(tmp_path, monkeypatch):
     assert "context_budget_ratio" in text
 
 
-def test_init_defaults_to_loosest_permissions(tmp_path, monkeypatch):
+def test_init_defaults_to_standard_permissions(tmp_path, monkeypatch):
     home = tmp_path / "home"
     monkeypatch.setenv("MARKBOT_HOME", str(home))
 
     assert main(["init"]) == 0
 
     cfg = load_config(home=home, project_root=tmp_path)
-    assert cfg.permissions.profile == "unrestricted"
-    assert cfg.permissions.trusted_exec == "all"
-    assert "git" in cfg.permissions.allow_exec
+    assert cfg.permissions.profile == "standard"
+    assert cfg.permissions.trusted_exec == "listed"
+    assert "ls" in cfg.permissions.allow_exec
+    assert "git" not in cfg.permissions.allow_exec
     assert cfg.agent.max_steps == 100
     assert cfg.agent.context_window == 131072
 

@@ -167,14 +167,14 @@ def test_runner_reuses_kernel_and_delivers_to_channel(service: CronService) -> N
     received: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             received.append(json.loads(self.rfile.read(length)))
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"{}")
 
-        def log_message(self, *args) -> None:  # noqa: D102
+        def log_message(self, *args) -> None:
             return
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -227,13 +227,13 @@ def test_runner_always_delivers_result(service: CronService) -> None:
     received: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             received.append(json.loads(self.rfile.read(length)))
             self.send_response(200)
             self.end_headers()
 
-        def log_message(self, *args) -> None:  # noqa: D102
+        def log_message(self, *args) -> None:
             return
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -409,7 +409,7 @@ def test_service_add_and_update_validation(tmp_path: Path) -> None:
 
     with pytest.raises(CronError, match="不能为空"):
         service.add_job(
-            name="x", message="  ", schedule=CronSchedule(kind="every", every_ms=1_000)
+            name="x", message="  ", schedule=CronSchedule(kind="every", every_ms=60_000)
         )
     with pytest.raises(CronError, match="every_seconds"):
         service.add_job(
@@ -419,12 +419,12 @@ def test_service_add_and_update_validation(tmp_path: Path) -> None:
         service.add_job(
             name="x",
             message="m",
-            schedule=CronSchedule(kind="every", every_ms=1_000),
+            schedule=CronSchedule(kind="every", every_ms=60_000),
             delivery="webhook",
         )
 
     job = service.add_job(
-        name="x", message="m", schedule=CronSchedule(kind="every", every_ms=1_000)
+        name="x", message="m", schedule=CronSchedule(kind="every", every_ms=60_000)
     )
     assert job.delete_after_run is False
 
@@ -459,17 +459,17 @@ def test_service_list_filters_and_sorts(tmp_path: Path) -> None:
     later = service.add_job(
         name="later",
         message="m",
-        schedule=CronSchedule(kind="at", at_ms=now_ms() + 120_000),
+        schedule=CronSchedule(kind="at", at_ms=now_ms() + 180_000),
     )
     sooner = service.add_job(
         name="sooner",
         message="m",
-        schedule=CronSchedule(kind="at", at_ms=now_ms() + 60_000),
+        schedule=CronSchedule(kind="at", at_ms=now_ms() + 120_000),
     )
     disabled = service.add_job(
         name="disabled",
         message="m",
-        schedule=CronSchedule(kind="every", every_ms=30_000),
+        schedule=CronSchedule(kind="every", every_ms=60_000),
     )
     service.set_enabled(disabled.id, False)
 

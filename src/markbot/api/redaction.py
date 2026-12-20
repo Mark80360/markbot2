@@ -68,25 +68,49 @@ def clear_registered_secrets() -> None:
     _KNOWN_SECRETS = ()
 
 
+def _replace_secrets(text: str, replacement: str) -> str:
+    out = text
+    for secret in _KNOWN_SECRETS:
+        if secret in out:
+            out = out.replace(secret, replacement)
+    return out
+
+
 def redact_known(text: str) -> str:
-    """只按已登记的密钥值替换，不做形状猜测。
+    """只按已登记的密钥值遮蔽，不做形状猜测。
 
     用于送回模型的工具结果：形状正则会误伤正常代码/配置，而已登记的值一定是密钥。
     """
     if not text or not _KNOWN_SECRETS:
         return text
-    out = text
-    for secret in _KNOWN_SECRETS:
-        if secret in out:
-            out = out.replace(secret, REDACTED)
-    return out
+    return _replace_secrets(text, REDACTED)
 
 
 def redact_secrets(text: str) -> str:
-    out = redact_known(text)
+    """遮蔽（masking）：密钥值换成 ``[REDACTED]``，保留「这里曾有密钥」的痕迹与文本结构。
+
+    与 :func:`strip_secrets` 的真删除不同：遮蔽后的文本仍可读出键名与位置，
+    适合日志与归档；需要连痕迹一起去掉时用真删除。
+    """
+    return _apply_patterns(redact_known(text), REDACTED)
+
+
+def strip_secrets(text: str) -> str:
+    """真删除（deletion）：密钥值整段移除，不留 ``[REDACTED]`` 占位。
+
+    键名等周围文本保留（如 ``token=`` 后为空），因此删除后仍能看出结构；
+    连键名一起删属于调用方对整条记录的处置（如 ``Session.redact_messages(delete=True)``）。
+    """
+    if not text:
+        return text
+    return _apply_patterns(_replace_secrets(text, ""), "")
+
+
+def _apply_patterns(text: str, replacement: str) -> str:
+    out = text
     for pattern in _SECRET_PATTERNS:
         out = pattern.sub(
-            lambda match: match.group(0).replace(match.group(1), REDACTED), out
+            lambda match: match.group(0).replace(match.group(1), replacement), out
         )
     return out
 
@@ -98,4 +122,5 @@ __all__ = [
     "redact_known",
     "redact_secrets",
     "register_secrets",
+    "strip_secrets",
 ]

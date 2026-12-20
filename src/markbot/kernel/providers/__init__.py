@@ -52,26 +52,48 @@ def build_provider(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
 ROLES = ("fast", "vision", "coder")
 
 
+def _provider_alias(kind: str) -> str:
+    kind = str(kind or "").strip().lower()
+    return "openai_compat" if kind in {"openai", "openai_compat"} else kind
+
+
 def build_role_providers(cfg: Config, secrets: dict[str, str] | None = None) -> dict[str, Provider]:
     """``[agent.roles.<role>]`` -> provider（ADR 0011）。配置无效的角色记警告并跳过（回退主模型）。
 
-    只写 ``model`` 时沿用主模型的 provider / base_url / api_key。
+    只写 ``model`` 时沿用主模型的 provider / base_url / api_key。一旦角色
+    改了 provider 或 base_url（指向另一个端点），就不再继承主密钥——主
+    密钥发给别的端点等于泄漏；此时必须显式写 ``api_key`` /
+    ``api_key_secret``，否则该角色跳过并回退主模型。改 provider 时
+    base_url 也不沿用主模型的（那是另一个协议的端点）。
     """
     secrets = secrets or cfg.secrets
     out: dict[str, Provider] = {}
     roles = getattr(cfg.agent, "roles", None) or {}
     if resolve_provider_kind(cfg) in {"echo", "scripted"}:
         return out
+    main_kind = _provider_alias(resolve_provider_kind(cfg))
+    _defaults = {
+        "anthropic": "https://api.anthropic.com",
+        "openai_compat": "https://api.openai.com/v1",
+    }
+    main_base = str(cfg.agent.base_url or "").strip().rstrip("/") or _defaults.get(main_kind, "")
     for role, raw in roles.items():
         if not isinstance(raw, dict) or not raw.get("model"):
             continue
+        role_kind = _provider_alias(str(raw.get("provider") or "")) or main_kind
+        role_base = str(raw.get("base_url") or "").strip().rstrip("/")
+        endpoint_changed = role_kind != main_kind or bool(role_base and role_base != main_base)
         merged = {
             "provider": cfg.agent.provider,
             "base_url": cfg.agent.base_url,
-            "api_key": cfg.agent.api_key,
+            "api_key": "" if endpoint_changed else cfg.agent.api_key,
         }
+        if role_kind != main_kind and not role_base:
+            merged["base_url"] = ""  # 用新 provider 的默认端点
         merged.update({key: value for key, value in raw.items() if value not in (None, "")})
-        if not merged.get("api_key") and not merged.get("api_key_secret"):
+        if endpoint_changed and not raw.get("api_key") and not raw.get("api_key_secret"):
+            merged["api_key"] = ""
+        if not endpoint_changed and not merged.get("api_key") and not merged.get("api_key_secret"):
             # 主模型的 key 可能来自 [secrets]（与 _build_primary 的查找顺序一致）
             for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MARKBOT_API_KEY"):
                 if secrets.get(name):

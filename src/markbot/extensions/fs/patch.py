@@ -205,4 +205,4 @@ def new_file_text(patch: FilePatch) -> str:
     return "\n".join(lines) + ("" if no_eol else "\n")
 
 
-__all__ = ["FilePatch", "Hunk", "NULL", "PatchError", "apply_hunks", "new_file_text", "parse_patch"]
+__all__ = ["NULL", "FilePatch", "Hunk", "PatchError", "apply_hunks", "new_file_text", "parse_patch"]

@@ -1,7 +1,7 @@
 ---
 name: tmux
 description: Use when a CLI task needs an interactive terminal or control of a tmux session.
-allowed-tools: [run_command, run_script, read_file, write_file]
+allowed-tools: [run_command, run_skill_script, read_file, write_file]
 metadata: {"markbot":{"emoji":"🧵","os":["darwin","linux"],"requires":{"bins":["tmux"]}}}
 ---
 

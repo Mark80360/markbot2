@@ -50,7 +50,7 @@
     feishu_gateway.py  消息处理、聊天内确认与 MarkBot 调用
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import argparse
 import importlib.util
@@ -65,10 +65,13 @@ from typing import Any
 
 # 由 `markbot gateway` 以 runpy.run_path 启动：sys.path 不含本目录，先补上再导入同级模块
 _HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_CHANNELS_DIR = str(Path(__file__).resolve().parents[1])
+for _dir in (_CHANNELS_DIR, _HERE):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
 
-from feishu_client import (
+from _shared import MAX_WEBHOOK_BYTES, prune_media_dir, verify_feishu_signature
+from feishu_client import (  # _shared 须在 *_common 之后导入
     _transcription_endpoint,
 )
 from feishu_common import (
@@ -134,7 +137,7 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) 
 
 def make_handler(gateway: Gateway, settings: Settings):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/health":
                 _json_response(
                     self,
@@ -163,10 +166,23 @@ def make_handler(gateway: Gateway, settings: Settings):
             except ValueError:
                 return False
 
-        def _confirm_request(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+        def _read_body(self) -> bytes | None:
             try:
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                _json_response(self, 400, {"error": "invalid content-length"})
+                return None
+            if length < 0 or length > MAX_WEBHOOK_BYTES:
+                _json_response(self, 413, {"error": "payload too large"})
+                return None
+            return self.rfile.read(length) if length else b""
+
+        def _confirm_request(self) -> None:
+            raw = self._read_body()
+            if raw is None:
+                return
+            try:
+                payload = json.loads(raw or b"{}")
             except ValueError:
                 _json_response(self, 400, {"error": "invalid json"})
                 return
@@ -174,21 +190,25 @@ def make_handler(gateway: Gateway, settings: Settings):
             _json_response(self, 200 if ok else 400, {"ok": ok})
 
         def _notify(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw = self._read_body()
+            if raw is None:
+                return
             try:
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                payload = json.loads(raw or b"{}")
             except ValueError:
                 _json_response(self, 400, {"error": "invalid json"})
                 return
-            ok = gateway.notify(
+            result = gateway.notify_result(
                 str(payload.get("chat_id") or ""),
                 str(payload.get("text") or ""),
                 reply_to=str(payload.get("reply_to") or "") or None,
                 reply_in_thread=_truthy(payload.get("reply_in_thread")),
             )
-            _json_response(self, 200 if ok else 400, {"ok": ok})
+            # ok=已落库（将重试送达）；delivered 区分本次是否已送达
+            ok = bool(result["stored"] or result["delivered"])
+            _json_response(self, 200 if ok else 400, {"ok": ok, **result})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if self.path in ("/confirm-request", "/notify"):
                 # 内部回调只接受本机发来的、带本机令牌的请求：webhook 模式下面向公网的端口
                 # 与它们共用，局域网里的其他机器不该能冒充 MarkBot 发消息或伪造确认
@@ -205,10 +225,25 @@ def make_handler(gateway: Gateway, settings: Settings):
                 log(f"[http] POST {self.path} -> 404（期望 {settings.path}）")
                 _json_response(self, 404, {"error": "not found"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            log(f"[http] 收到回调请求 {length} 字节")
+            raw = self._read_body()
+            if raw is None:
+                return
+            log(f"[http] 收到回调请求 {len(raw)} 字节")
+            encrypt_key = getattr(settings, "encrypt_key", "")
+            if encrypt_key:
+                # 配置了 encrypt_key 就强制校验 X-Lark-Signature（含时间戳新鲜度）
+                if not verify_feishu_signature(
+                    encrypt_key,
+                    str(self.headers.get("X-Lark-Request-Timestamp") or ""),
+                    str(self.headers.get("X-Lark-Request-Nonce") or ""),
+                    raw,
+                    str(self.headers.get("X-Lark-Signature") or ""),
+                ):
+                    log("[http] webhook 签名校验失败")
+                    _json_response(self, 403, {"error": "invalid signature"})
+                    return
             try:
-                data = json.loads(self.rfile.read(length) or b"{}")
+                data = json.loads(raw or b"{}")
             except ValueError:
                 log("[http] 回调内容不是合法 JSON")
                 _json_response(self, 400, {"error": "invalid json"})
@@ -286,7 +321,7 @@ def run_long_connection(settings: Settings, gateway: Gateway) -> None:
     log("正在建立长连接…")
     try:
         client.start()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"长连接异常退出: {exc}")
         raise
     log("长连接已断开")
@@ -318,7 +353,11 @@ def check(settings: Settings) -> int:
         )
     else:
         print("transcription: off（[transcription] 未启用或缺少 API Key）")
-    print(f"allow_from: {len(settings.allow_from) or '不限制'}")
+    print(f"allow_from: {len(settings.allow_from) or '未配置（警告：普通消息不限制，确认将被拒绝）'}")
+    if settings.mode == "webhook":
+        print(f"webhook signature: {'on (encrypt_key)' if settings.encrypt_key else 'off（仅 verification_token，建议配置 encrypt_key）'}")
+        if settings.host not in ("127.0.0.1", "localhost", "::1"):
+            print(f"WARN webhook 监听非回环地址 {settings.host}，建议绑回环并由反向代理转发")
     try:
         with urllib.request.urlopen(
             settings.markbot_url.rstrip("/") + "/health", timeout=5
@@ -360,6 +399,10 @@ def main(argv: list[str] | None = None) -> int:
         store.prune_seen(7)
     except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
         log(f"清理过期记录失败: {exc}")
+    try:
+        prune_media_dir(settings.media_dir)
+    except Exception as exc:  # noqa: BLE001
+        log(f"媒体目录清理失败: {exc}")
     threading.Thread(target=gateway.outbox_worker, daemon=True, name="feishu-outbox").start()
     gateway.recover_inbox()
 

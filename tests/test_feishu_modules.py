@@ -105,8 +105,9 @@ def test_feishu_confirmation_stays_in_same_topic(channel_path, tmp_path, monkeyp
         topic_isolation=True,
         react_emoji="",
         done_emoji="",
-        allow_from=(),
+        allow_from=("ou_1",),
         media_dir=tmp_path / "media",
+        media_roots=(tmp_path,),
         session_db=tmp_path / "feishu.db",
     )
     gateway = gateway_module.Gateway(settings, store_module.Store(settings.session_db))
@@ -127,7 +128,7 @@ def test_feishu_confirmation_stays_in_same_topic(channel_path, tmp_path, monkeyp
 
     gateway._remember_turn_target("oc_group", "om_1", True)
     assert gateway.request_confirmation(
-        {"chat_id": "oc_group", "token": "t" * 8, "title": "执行命令"}
+        {"chat_id": "oc_group", "user_id": "ou_1", "token": "t" * 8, "title": "执行命令"}
     )
     assert sent[-1]["reply_to"] == "om_1"
     assert sent[-1]["reply_in_thread"] is True
@@ -149,8 +150,9 @@ def _settings(tmp_path, **overrides):
         topic_isolation=True,
         react_emoji="",
         done_emoji="",
-        allow_from=(),
+        allow_from=("ou_1",),
         media_dir=tmp_path / "media",
+        media_roots=(tmp_path,),
         session_db=tmp_path / "feishu.db",
     )
     values.update(overrides)
@@ -246,14 +248,16 @@ def test_send_answer_keeps_thread_after_media(channel_path, tmp_path, monkeypatc
         )[1],
     )
 
+    picture = tmp_path / "a.png"
+    picture.write_bytes(b"png")
     client.send_answer(
-        "oc_1", "hello", media=["/tmp/a.png"], reply_to="om_1", reply_in_thread=True
+        "oc_1", "hello", media=[str(picture)], reply_to="om_1", reply_in_thread=True
     )
     assert calls == [("media", "om_1", True), ("text", "om_1", True)]
 
     calls.clear()
     client.send_answer(
-        "oc_1", "hello", media=["/tmp/a.png"], reply_to="om_1", reply_in_thread=False
+        "oc_1", "hello", media=[str(picture)], reply_to="om_1", reply_in_thread=False
     )
     assert calls == [("media", "om_1", False), ("text", None, False)]
 
@@ -307,7 +311,7 @@ def test_extract_local_media_skips_code_fences(channel_path, tmp_path):
     picture = tmp_path / "shot.png"
     picture.write_bytes(b"png")
     assert client_module._extract_local_media(f"```\n![图]({picture})\n```") == []
-    assert client_module._extract_local_media(f"![图]({picture})") == [
+    assert client_module._extract_local_media(f"![图]({picture})", (tmp_path,)) == [
         str(picture.resolve())
     ]
 

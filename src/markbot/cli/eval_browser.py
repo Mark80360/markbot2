@@ -85,7 +85,7 @@ def judge(answer: str, case: BrowserCase) -> str | None:
 
 
 class _Quiet(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *args: Any) -> None:  # noqa: D401 - 静默访问日志
+    def log_message(self, *args: Any) -> None:
         return
 
 
@@ -140,7 +140,7 @@ async def run_browser_case(
                     if message.role == "tool" and message.name
                 }
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return CaseResult(case.name, False, "Agent 超时", seconds=time.monotonic() - started)
         finally:
             await kernel.shutdown(archive=False)

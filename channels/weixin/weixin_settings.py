@@ -5,13 +5,22 @@
 里指定，便于把凭据与状态目录分开管理。
 """
 
-from __future__ import annotations
+from __future__ import annotations  # _shared 须在 *_common 之后导入（sys.path 引导）
 
 import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+# channels/_shared.py 在父目录：独立进程启动时 sys.path 未必含它，先补齐再导入
+import sys as _sys
+from pathlib import Path as _Path
+
+_CHANNELS_DIR = str(_Path(__file__).resolve().parents[1])
+if _CHANNELS_DIR not in _sys.path:
+    _sys.path.insert(0, _CHANNELS_DIR)
+
+from _shared import default_media_roots
 from weixin_common import (
     BASE_URL,
     CDN_BASE_URL,
@@ -56,6 +65,8 @@ class Settings:
     transcribe_max_upload_mb: int = 25
     # 实际加载的 config.toml：allow_from 热更新与 --check 诊断都要用它
     config_path: Path | None = None
+    # 出站媒体允许目录（media_dir + workspace + 已登记项目，见 _shared）
+    media_roots: tuple[Path, ...] = ()
 
 
 def _transcription_settings(
@@ -163,5 +174,11 @@ def load_settings(config_path: Path | None = None) -> Settings:
         send_typing=bool(section.get("send_typing", True)),
         max_message_len=max(200, min(TEXT_LIMIT, int(section.get("max_message_len") or TEXT_LIMIT))),
         config_path=path,
+        media_roots=default_media_roots(
+            markbot_home(),
+            media_dir,
+            config_projects=data.get("projects"),
+            extra=_string_list(section.get("media_roots")),
+        ),
         **transcription,
     )

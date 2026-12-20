@@ -21,10 +21,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from markbot.api.redaction import redact_secrets
 from markbot.memory.journal import Journal, SessionBatch, load_cursor, save_cursor
 from markbot.memory.lifespan import LIFESPANS, split_meta, status
-from markbot.memory.store import INDEX_REL, RESIDENT_REL, MemoryStore, _atomic_write
+from markbot.memory.store import INDEX_REL, RESIDENT_REL, MemoryStore
 from markbot.schema.locking import learned_write_lock
+from markbot.schema.trees import (
+    atomic_write_text,
+    capture_files,
+    read_tree_text,
+    restore_files,
+    write_tree_atomic,
+)
 
 _logger = logging.getLogger("markbot.memory")
 
@@ -58,6 +66,7 @@ class ConsolidateReport:
     written: int = 0
     skipped: int = 0
     failed: int = 0
+    pending: int = 0
     no_input: bool = False
     incomplete: str = ""
     cursor_advanced: bool = False
@@ -69,6 +78,7 @@ class ConsolidateReport:
             "written": self.written,
             "skipped": self.skipped,
             "failed": self.failed,
+            "pending": self.pending,
             "no_input": self.no_input,
             "incomplete": self.incomplete,
             "cursor_advanced": self.cursor_advanced,
@@ -92,7 +102,7 @@ class Consolidator:
         self.journal = Journal(self.home)
         self.provider = provider
         self.max_sessions = max(1, int(max_sessions))
-        self.excerpt_chars = max(1000, int(excerpt_chars))
+        self.excerpt_chars = max(200, int(excerpt_chars))
         self.apply_lock = apply_lock
         self.staging = self.home / "memory" / "staging"
 
@@ -108,11 +118,7 @@ class Consolidator:
             return ConsolidateReport(no_input=True)
 
         try:
-            prompt = self._prompt(batches)
-            reply = await self.provider.complete(
-                {"system": CONSOLIDATOR_SYSTEM, "messages": [{"role": "user", "content": prompt}]}
-            )
-            candidates = _parse_candidates(getattr(reply, "text", "") or "")
+            candidates = await self._collect_candidates(batches)
         except Exception as exc:  # noqa: BLE001 - 模型失败按"未完成"处理
             _logger.warning(
                 "记忆整理失败 error=%s sessions=%d", exc, len(batches)
@@ -125,7 +131,8 @@ class Consolidator:
                 "记忆整理输出不可解析，游标未推进 sessions=%d", len(batches)
             )
             return ConsolidateReport(
-                sessions=len(batches), incomplete="模型输出不是合法 JSON，游标未推进"
+                sessions=len(batches),
+                incomplete="模型输出不可解析/候选超限/全部无效，游标未推进",
             )
 
         if not candidates:
@@ -139,7 +146,7 @@ class Consolidator:
         with self._apply_guard(), learned_write_lock(self.store.root):
             try:
                 snapshot = self._snapshot()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 # 快照不完整就没法保证回滚能还原：宁可不写，也不制造删不掉的半成品
                 _logger.warning("记忆快照失败，本轮不写入 sessions=%d error=%s", len(batches), exc)
                 return ConsolidateReport(
@@ -150,6 +157,14 @@ class Consolidator:
             sources = tuple(batch.session_id for batch in batches)
             for candidate in candidates:
                 if candidate["target"] == "skill":
+                    pending_path = self._pending_skill(candidate)
+                    if pending_path is not None:
+                        report.pending += 1
+                        report.skipped += 1
+                        _logger.warning(
+                            "整理器提议覆盖已有技能，已转待审批 path=%s", pending_path
+                        )
+                        continue
                     receipt = self.store.remember_skill(
                         candidate["topic"],
                         candidate["text"],
@@ -182,14 +197,9 @@ class Consolidator:
                             candidate["text"], replaces="", strict_replace=False, **kwargs
                         )
                 if not receipt.ok:
-                    if "超出容量" in receipt.message:
-                        # 容量不足是这条候选本身的问题，不是整批失败：回滚会让游标永远不推进，
-                        # 一条塞不进去的候选就永久卡住记忆整理
-                        report.skipped += 1
-                        _logger.warning(
-                            "记忆整理条目超出容量，已跳过 path=%s", receipt.path or "-"
-                        )
-                        continue
+                    # 含容量不足：候选没有被完整处理就不能推进游标（旧实现跳过后
+                    # 照样推进，这条事实被永久丢弃）。整批回滚、下一轮重试，
+                    # 由人工先清理容量或修正候选。
                     report.failed += 1
                     _logger.warning(
                         "记忆整理条目被拒绝 path=%s reason=%s", receipt.path or "-", receipt.message
@@ -221,21 +231,95 @@ class Consolidator:
             )
             return report
 
+    def _prompt_groups(self, batches: list[SessionBatch]) -> list[list[str]]:
+        """把会话摘录切成若干组，每组正文不超过 ``excerpt_chars``，不截断丢弃。
+
+        旧实现把所有会话拼起来后硬截断到上限，却照样推进全部游标——被截掉的
+        会话内容永远不会再被整理。现在逐片分组、逐组调用模型。
+        """
+        units: list[str] = []
+        for batch in batches:
+            chunks = self.journal.excerpt_chunks(batch, chars=max(100, self.excerpt_chars - 64))
+            if not chunks:
+                units.append(f"### 会话 {batch.session_id}\n（无可摘录文本）")
+            for index, chunk in enumerate(chunks, 1):
+                suffix = f"（分片 {index}/{len(chunks)}）" if len(chunks) > 1 else ""
+                units.append(f"### 会话 {batch.session_id}{suffix}\n{chunk}")
+        groups: list[list[str]] = []
+        current: list[str] = []
+        used = 0
+        for unit in units:
+            extra = len(unit) + (2 if current else 0)
+            if current and used + extra > self.excerpt_chars:
+                groups.append(current)
+                current, used = [], 0
+                extra = len(unit)
+            current.append(unit)
+            used += extra
+        if current:
+            groups.append(current)
+        return groups or [[]]
+
+    async def _collect_candidates(
+        self, batches: list[SessionBatch]
+    ) -> list[dict] | None:
+        """逐组调用模型并汇总候选；任一组失败/不可解析返回 ``None``（不推进游标）。"""
+        candidates: list[dict] = []
+        for blocks in self._prompt_groups(batches):
+            prompt = self._prompt(batches, blocks=blocks)
+            reply = await self.provider.complete(
+                {"system": CONSOLIDATOR_SYSTEM, "messages": [{"role": "user", "content": prompt}]}
+            )
+            parsed = _parse_candidates(getattr(reply, "text", "") or "")
+            if parsed is None:
+                return None
+            candidates.extend(parsed)
+        return candidates
+
+    def _pending_skill(self, candidate: dict) -> str | None:
+        """覆盖已有技能时不直接写：提案落 staging 待人工审批，返回提案路径。
+
+        新技能（不存在）或与现有内容相同返回 ``None``，走正常写入。
+        """
+        path = self.store.skill_path(candidate["topic"])
+        if not path.exists():
+            return None
+        proposed = MemoryStore.skill_text(
+            candidate["topic"], candidate["text"], candidate["steps"]
+        )
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            current = ""
+        if current == proposed:
+            return None
+        joined = "\n".join([candidate["topic"], candidate["text"], *candidate["steps"]])
+        if redact_secrets(joined) != joined:
+            return None  # 交给 remember_skill 拒绝（密钥不进待审批文件）
+        pending_dir = self.staging / "pending-skills"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        dest = pending_dir / f"{path.parent.name}-{_stamp()}.md"
+        counter = 2
+        while dest.exists():
+            dest = pending_dir / f"{path.parent.name}-{_stamp()}-{counter}.md"
+            counter += 1
+        atomic_write_text(
+            dest,
+            "<!-- 待审批：整理器提议覆盖已有技能，确认后把下方内容写入 "
+            f"skills/{path.parent.name}/SKILL.md -->\n" + proposed,
+        )
+        return str(dest)
+
     def _apply_guard(self):
         return self.apply_lock if self.apply_lock is not None else nullcontext()
 
     # ------------------------------------------------------------------ input
-    def _prompt(self, batches: list[SessionBatch]) -> str:
-        blocks: list[str] = []
-        budget = self.excerpt_chars
-        for batch in batches:
-            excerpt = self.journal.excerpt(
-                batch, chars=max(500, budget // max(1, len(batches)))
-            )
-            if not excerpt:
-                continue
-            blocks.append(f"### 会话 {batch.session_id}\n{excerpt}")
-        body = "\n\n".join(blocks)[: self.excerpt_chars]
+    def _prompt(
+        self, batches: list[SessionBatch], *, blocks: list[str] | None = None
+    ) -> str:
+        if blocks is None:
+            blocks = [unit for group in self._prompt_groups(batches) for unit in group]
+        body = "\n\n".join(blocks)
         resident = self._resident_items()
         resident_block = ""
         if resident:
@@ -356,7 +440,8 @@ class Consolidator:
                 "candidates": candidates,
             }
             (self.staging / f"plan-{_stamp()}.json").write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2)) + "\n",
+                encoding="utf-8",
             )
             plans = sorted(self.staging.glob("plan-*.json"))
             for stale in plans[:-SNAPSHOT_KEEP]:
@@ -369,71 +454,65 @@ class Consolidator:
         return _learned_rels(self.store.root)
 
     def _snapshot(self) -> dict[str, str | None]:
-        files: dict[str, str | None] = {}
-        for rel in self._memory_rels():
-            path = self.store.root / rel
-            try:
-                files[rel] = path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                files[rel] = None
-            except OSError as exc:
-                # 跳过会让 _restore 把「快照里没有」当成「本轮新建」而删掉原文件
-                raise OSError(f"记忆快照读取失败 path={rel}: {exc}") from exc
+        # 读失败/非 UTF-8 向上抛：跳过会让 _restore 把原文件当「本轮新建」删掉
+        try:
+            files = capture_files(self.store.root, self._memory_rels())
+        except OSError as exc:
+            raise OSError(f"记忆快照读取失败: {exc}") from exc
         present = {rel: text for rel, text in files.items() if text is not None}
         root = self.home / "memory" / "snapshots"
         # 内容与最近一份快照完全相同就不再落盘：旧实现每轮整理都复制一整份 learned/
         if present and present != _latest_snapshot_files(root):
-            base = root / _stamp() / "learned"
-            for rel, text in present.items():
-                dest = base / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(text, encoding="utf-8")
+            name = _stamp()
+            counter = 2
+            while (root / name).exists():
+                name = f"{_stamp()}-{counter}"
+                counter += 1
+            write_tree_atomic(root / name / "learned", present)
             _prune(root, SNAPSHOT_KEEP)
         return files
 
     def _restore(self, files: dict[str, str | None]) -> None:
-        for rel, text in files.items():
-            path = self.store.root / rel
-            try:
-                if text is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    _atomic_write(path, text)
-            except OSError as exc:
-                _logger.error("记忆回滚失败 path=%s error=%s", rel, exc)
         # 本轮新建的 wiki 页、技能与归档不在快照里，回滚时要一并删除
-        for rel in _learned_rels(self.store.root):
-            if rel in files:
-                continue
-            try:
-                (self.store.root / rel).unlink(missing_ok=True)
-            except OSError as exc:
-                _logger.error("记忆回滚失败 path=%s error=%s", rel, exc)
+        restore_files(
+            self.store.root,
+            files,
+            extra_rels=_learned_rels(self.store.root),
+            on_error=lambda rel, exc: _logger.error(
+                "记忆回滚失败 path=%s error=%s", rel, exc
+            ),
+        )
 
 
 # ------------------------------------------------------------------ public cli
-def list_snapshots(home: Path) -> list[str]:
+# 命名与优化器对齐：memory 快照只恢复记忆文件，optimizer 快照恢复整棵 learned/。
+# 旧名 list_snapshots/restore_snapshot 保留为别名，避免打断现有调用方。
+def list_memory_snapshots(home: Path) -> list[str]:
     root = Path(home) / "memory" / "snapshots"
     if not root.exists():
         return []
     return sorted(path.name for path in root.iterdir() if path.is_dir())
 
 
-def restore_snapshot(
+def restore_memory_snapshot(
     home: Path, learned_dir: Path, name: str | None = None, *, dry_run: bool = False
 ) -> list[str]:
-    """用快照覆盖记忆文件；``dry_run`` 只返回将被改动的相对路径。"""
+    """用记忆快照覆盖记忆文件；``dry_run`` 只返回将被改动的相对路径。"""
     if dry_run:
-        return _restore_snapshot(home, learned_dir, name, dry_run=True)
+        return _restore_memory_snapshot(home, learned_dir, name, dry_run=True)
     with learned_write_lock(Path(learned_dir)):
-        return _restore_snapshot(home, learned_dir, name, dry_run=False)
+        return _restore_memory_snapshot(home, learned_dir, name, dry_run=False)
 
 
-def _restore_snapshot(
+list_snapshots = list_memory_snapshots
+restore_snapshot = restore_memory_snapshot
+
+
+def _restore_memory_snapshot(
     home: Path, learned_dir: Path, name: str | None, *, dry_run: bool
 ) -> list[str]:
     root = Path(home) / "memory" / "snapshots"
-    names = list_snapshots(home)
+    names = list_memory_snapshots(home)
     if not names:
         raise FileNotFoundError("没有可用的记忆快照")
     chosen = name or names[-1]
@@ -444,42 +523,22 @@ def _restore_snapshot(
         raise FileNotFoundError(f"快照不完整: {chosen}")
 
     learned = Path(learned_dir)
-    changed: list[str] = []
-    keep: set[str] = set()
-    for src in sorted(base.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(base).as_posix()
-        keep.add(rel)
-        dest = learned / rel
-        text = src.read_text(encoding="utf-8")
-        try:
-            current = dest.read_text(encoding="utf-8")
-        except OSError:
-            current = None
-        if current == text:
-            continue
-        if not dry_run:
-            _atomic_write(dest, text)
-        changed.append(rel)
-
-    wiki = learned / "memory" / "wiki"
-    if wiki.exists():
-        for page in sorted(wiki.glob("*.md")):
-            rel = page.relative_to(learned).as_posix()
-            if rel not in keep:
-                if not dry_run:
-                    page.unlink(missing_ok=True)
-                changed.append(rel)
-    # 快照之外新建的技能与归档也一并清理，保证"恢复"语义完整
-    for rel in _learned_rels(learned):
-        if rel in keep or rel in {RESIDENT_REL, INDEX_REL}:
-            continue
-        if not dry_run:
-            (learned / rel).unlink(missing_ok=True)
-        changed.append(rel)
-    if not dry_run:
-        _logger.info("记忆快照已恢复 name=%s changed=%d", chosen, len(changed))
+    snapshot = read_tree_text(base)
+    # 快照之外新建的 wiki 页/技能/归档一并清理；resident/index 不在快照里时保留现状
+    extra = [
+        rel
+        for rel in _learned_rels(learned)
+        if rel not in snapshot and rel not in {RESIDENT_REL, INDEX_REL}
+    ]
+    if dry_run:
+        current = capture_files(learned, [*snapshot, *extra])
+        return sorted(
+            rel
+            for rel in [*snapshot, *extra]
+            if current.get(rel) != snapshot.get(rel)
+        )
+    changed = restore_files(learned, snapshot, extra_rels=extra)
+    _logger.info("记忆快照已恢复 name=%s changed=%d", chosen, len(changed))
     return changed
 
 
@@ -500,7 +559,11 @@ def _learned_rels(learned: Path) -> list[str]:
 
 
 def _parse_candidates(text: str) -> list[dict] | None:
-    """解析模型输出；无法解析时返回 ``None``，与"确实没有候选"的 ``[]`` 区分开。"""
+    """解析模型输出；无法解析/超限/全部无效时返回 ``None``，与"确实没有候选"的 ``[]`` 区分。
+
+    旧实现把超过 ``MAX_CANDIDATES`` 的候选静默截断、把全部无效的输出当成
+    ``[]``，两者都会让游标推进、事实永久丢失。
+    """
     raw = text.strip()
     if raw.startswith("```"):
         lines = [line for line in raw.splitlines() if not line.strip().startswith("```")]
@@ -515,9 +578,14 @@ def _parse_candidates(text: str) -> list[dict] | None:
         return None
     if not isinstance(data, list):
         return None
+    if len(data) > MAX_CANDIDATES:
+        _logger.warning(
+            "记忆整理候选超限 count=%d limit=%d，游标未推进", len(data), MAX_CANDIDATES
+        )
+        return None
 
     out: list[dict] = []
-    for item in data[:MAX_CANDIDATES]:
+    for item in data:
         if not isinstance(item, dict):
             continue
         text_value = " ".join(str(item.get("text") or "").split())
@@ -549,6 +617,9 @@ def _parse_candidates(text: str) -> list[dict] | None:
                 "steps": steps,
             }
         )
+    if data and not out:
+        _logger.warning("记忆整理候选全部无效 count=%d，游标未推进", len(data))
+        return None
     return out
 
 
@@ -569,14 +640,10 @@ def _latest_snapshot_files(root: Path) -> dict[str, str] | None:
     base = root / names[-1] / "learned"
     if not base.exists():
         return None
-    out: dict[str, str] = {}
-    for path in sorted(base.rglob("*")):
-        if path.is_file():
-            try:
-                out[path.relative_to(base).as_posix()] = path.read_text(encoding="utf-8")
-            except OSError:
-                return None
-    return out
+    try:
+        return read_tree_text(base)
+    except (OSError, ValueError):
+        return None
 
 
 def _prune(root: Path, keep: int) -> None:
@@ -592,6 +659,8 @@ def _prune(root: Path, keep: int) -> None:
 __all__ = [
     "ConsolidateReport",
     "Consolidator",
+    "list_memory_snapshots",
     "list_snapshots",
+    "restore_memory_snapshot",
     "restore_snapshot",
 ]

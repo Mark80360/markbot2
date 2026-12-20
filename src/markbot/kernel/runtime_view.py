@@ -219,6 +219,11 @@ class _SkillRoot:
     path: Path
     origin: str
     priority: int
+    # 包技能守卫：(包目录, 批准时 hash)。刷新时复核，hash 变了就跳过该根
+    # 的全部技能（内容已不是用户批准的那份，需重新 trust）。learned/内置
+    # 不设守卫，运行期写入自动刷新。
+    guard_dir: Path | None = None
+    guard_hash: str = ""
 
 
 def _skill_files(root: Path) -> list[Path]:
@@ -279,17 +284,41 @@ class SkillIndex:
         self._lock = threading.RLock()
         self.warnings: list[str] = []
 
-    def add_root(self, root: Path, *, origin: str, priority: int = 0) -> None:
+    def add_root(
+        self,
+        root: Path,
+        *,
+        origin: str,
+        priority: int = 0,
+        guard_dir: Path | None = None,
+        guard_hash: str = "",
+    ) -> None:
         # 目录可以暂不存在：学习层与项目技能会在运行期创建。
         with self._lock:
-            self._roots.append(_SkillRoot(Path(root), origin, priority))
+            self._roots.append(
+                _SkillRoot(Path(root), origin, priority, guard_dir, guard_hash)
+            )
             self._rebuild()
             self._fingerprint = self._scan_fingerprint()
+
+    def _guard_ok(self, root: _SkillRoot) -> bool:
+        if root.guard_dir is None or not root.guard_hash:
+            return True
+        try:
+            return tree_hash(root.guard_dir) == root.guard_hash
+        except OSError:
+            return False
 
     def _rebuild(self) -> None:
         skills: dict[str, SkillMeta] = {}
         warnings: list[str] = []
         for root in self._roots:
+            if not self._guard_ok(root):
+                warnings.append(
+                    f"包内容已变更（hash 与批准时不一致），技能已跳过: {root.path}"
+                    "（确认内容后重新运行 markbot trust）"
+                )
+                continue
             for skill_file in _skill_files(root.path):
                 meta, error = parse_skill(
                     skill_file, origin=root.origin, priority=root.priority
@@ -310,6 +339,17 @@ class SkillIndex:
     def _scan_fingerprint(self) -> tuple[tuple[str, int | None, int], ...]:
         parts: list[tuple[str, int | None, int]] = []
         for root in self._roots:
+            if root.guard_dir is not None and root.guard_hash:
+                # 守卫根：指纹直接用包 hash，包内任何变化（含保留 mtime 的
+                # 同尺寸改写、链接改指向）都触发刷新复核。包通常不大；
+                # learned/内置无守卫，仍走便宜的 mtime 指纹。
+                try:
+                    digest = tree_hash(root.guard_dir)
+                except OSError:
+                    digest = ""
+                marker = int(digest.split(":", 1)[-1][:15] or "0", 16) if digest else None
+                parts.append((root.guard_dir.as_posix(), marker, 0))
+                continue
             if not root.path.exists():
                 parts.append((root.path.as_posix(), None, 0))
                 continue
@@ -438,6 +478,8 @@ class SkillIndex:
         ):
             return None
         for root in self._roots:
+            if not self._guard_ok(root):
+                continue
             base = root.path.resolve()
             candidates = [base / target / "SKILL.md"]
             if base.name == target:
@@ -518,6 +560,8 @@ class SourceSet:
     priority: int = 0
     tools: list[Tool] = field(default_factory=list)
     skill_roots: list[Path] = field(default_factory=list)
+    # skill_root 路径 -> (包目录, 批准 hash)；见 SkillIndex 守卫
+    skill_guards: dict[str, tuple[Path, str]] = field(default_factory=dict)
     strategy: Strategy | None = None
     sub_agents: dict[str, str] = field(default_factory=dict)
     commands: list[Command] = field(default_factory=list)
@@ -589,7 +633,14 @@ def compose(sources: list[SourceSet]) -> RuntimeView:
         for tool in source.tools:
             tools.register(tool, origin=source.origin, priority=source.priority)
         for root in source.skill_roots:
-            skills.add_root(root, origin=source.origin, priority=source.priority)
+            guard = source.skill_guards.get(str(root))
+            skills.add_root(
+                root,
+                origin=source.origin,
+                priority=source.priority,
+                guard_dir=guard[0] if guard else None,
+                guard_hash=guard[1] if guard else "",
+            )
         for command in source.commands:
             commands.register(command, origin=source.origin, priority=source.priority)
         providers.extend(source.providers)

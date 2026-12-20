@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,36 @@ from typing import Any
 def markbot_home() -> Path:
     override = os.environ.get("MARKBOT_HOME")
     return Path(override).expanduser() if override else Path.home() / ".markbot"
+
+
+@dataclass
+class RoutingConfig:
+    """模型分级路由（[agent.routing]，kernel.routing）：按任务复杂度选已配置的角色模型。
+
+    路由只在 [agent.roles] 已配置的角色名里选（fast / coder），不构造新的
+    endpoint / 密钥，角色的密钥继承规则仍由 providers.build_role_providers 决定。
+    没有配置对应角色时回退主模型，行为与未启用路由一致（复杂任务只提高推理档位）。
+    项目 .markbot/settings.toml 不能改本节（见 _PROJECT_ALLOWED）：阈值与角色名
+    能把请求降级到便宜模型或关掉路由，属于用户侧的成本/质量决定。
+    """
+
+    enabled: bool = True
+    # 复杂度评分（0-100，kernel.routing.assess_complexity）阈值：
+    # 简单问答且评分 <= simple_max_score 才走 fast；评分 >= complex_min_score 走高档。
+    simple_max_score: int = 20
+    complex_min_score: int = 60
+    # prompt 达到该字符数按长任务计（额外加分并归类 long_task）；0 = 不按长度归类
+    long_prompt_chars: int = 4000
+    # 简单问答 / 编码审查分别选哪个已配置角色；写空字符串表示该档不路由、始终用主模型
+    fast_role: str = "fast"
+    coder_role: str = "coder"
+    # 各档的推理强度覆盖（None 语义由 routing 决定：不覆盖用户已配置的值）。
+    # reasoning_effort 给 OpenAI 兼容网关，thinking 给 Anthropic；接线时按 provider
+    # 实际支持的属性二选一应用，另一个忽略。
+    simple_reasoning_effort: str = "low"
+    simple_thinking: str = "off"
+    complex_reasoning_effort: str = "high"
+    complex_thinking: str = "adaptive"
 
 
 @dataclass
@@ -50,6 +81,9 @@ class AgentConfig:
     # 按用途路由模型（ADR 0011）：[agent.roles.fast] 用于上下文压缩与记忆整理。
     # 只写 model 时沿用主模型的 provider/base_url/api_key（同一网关的另一个模型）。
     roles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 模型分级路由（[agent.routing]）：简单问答走 fast、编码/审查走 coder、
+    # 长/复杂任务用主模型 + 高推理档位；见 RoutingConfig 与 kernel.routing
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
     # 每日 token 上限（输入+输出，所有回合合计）；超过后拒绝新回合直到次日。0 表示不限
     daily_token_budget: int = 0
     # 额外的内容审核拒绝特征（追加到内置列表，按子串匹配，不区分大小写）
@@ -109,8 +143,9 @@ class PermissionConfig:
 class PackagesConfig:
     allow_project_packages: bool = False
     # 仓库内置包（scope=repo）的内容已被 git 跟踪且没有未提交改动时自动信任（开发模式）。
-    # 这样改动并提交仓库里的能力包后不会被静默跳过；未提交的改动仍需 `markbot trust`。
-    trust_repo_from_git: bool = True
+    # 默认关闭（行为变化）：git 提交状态不等于用户批准，克隆下来的仓库不能靠
+    # 「已提交」自动获得代码执行信任；确需开发模式时在用户配置里显式打开。
+    trust_repo_from_git: bool = False
 
 
 @dataclass
@@ -131,11 +166,78 @@ class SubagentConfig:
 
 @dataclass
 class DevConfig:
-    # 本回合改了代码但没有运行测试/检查时，在给出最终答复前提醒模型验证一次（ADR 0012）
+    # 本回合改了代码但没有运行测试/检查时，在给出最终答复前提醒模型验证一次（ADR 0012）。
+    # 旧开关：verify_reminder=false 且未显式设置 verify_mode 时等价 verify_mode="off"。
     verify_reminder: bool = True
+    # 验证闭环模式：off = 不验证；remind = 声称完成时提醒一次；
+    # enforce = 代码改动声称完成前必须验证（最多 verify_max_attempts 次）。
+    # 默认 enforce（仅代码改动；文档/配置至多提醒回读）。只能由用户配置设置，
+    # 项目 .markbot/settings.toml 不能改（见 _PROJECT_ALLOWED）。
+    verify_mode: str = "enforce"
+    verify_max_attempts: int = 2
     # run_tests 默认命令（留空自动识别）与 run_checks 命令列表（留空自动识别）
     test_command: str = ""
     checks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EfficiencyConfig:
+    """[efficiency] 停滞检测 / 只读缓存 / 结果去重（kernel.efficiency）。
+
+    默认值与 kernel.efficiency 的 DEFAULT_* 常量一致（测试守漂移）。
+    阈值 0 = 关闭对应检测；本段只能由用户配置设置，项目配置不可改。
+    """
+
+    enabled: bool = True
+    # 同工具同参数同结果重复：提示 / 停止阈值
+    stagnation_repeat_warn: int = 3
+    stagnation_repeat_stop: int = 5
+    # 连续失败：提示 / 停止阈值
+    stagnation_failure_warn: int = 4
+    stagnation_failure_stop: int = 8
+    # 无进展步数：提示 / 停止阈值
+    stagnation_no_progress_warn: int = 6
+    stagnation_no_progress_stop: int = 12
+    # safe_readonly 工具结果缓存（写操作后失效）
+    cache_enabled: bool = True
+    cache_ttl_s: float = 30.0
+    cache_max_entries: int = 128
+    cache_max_chars: int = 2_000_000
+    cache_max_entry_chars: int = 200_000
+    # 相同工具结果去重（保留第一份，后续引用标记）
+    dedupe_enabled: bool = True
+    dedupe_min_chars: int = 500
+    dedupe_max_seen: int = 256
+
+
+def _validate_dev_efficiency(cfg: Config, merged: dict[str, Any]) -> None:
+    """[dev] verify_mode / [efficiency] 阈值校验；旧 verify_reminder 兼容映射。"""
+    dev_section = merged.get("dev") if isinstance(merged.get("dev"), dict) else {}
+    if "verify_mode" not in dev_section and not cfg.dev.verify_reminder:
+        cfg.dev.verify_mode = "off"
+    cfg.dev.verify_mode = str(cfg.dev.verify_mode).strip().lower()
+    if cfg.dev.verify_mode not in ("off", "remind", "enforce"):
+        raise ValueError(
+            f"配置项 [dev].verify_mode 必须是 off|remind|enforce，收到 {cfg.dev.verify_mode!r}"
+        )
+    if cfg.dev.verify_max_attempts < 0:
+        raise ValueError("配置项 [dev].verify_max_attempts 不能为负")
+    eff = cfg.efficiency
+    for warn_name, stop_name in (
+        ("stagnation_repeat_warn", "stagnation_repeat_stop"),
+        ("stagnation_failure_warn", "stagnation_failure_stop"),
+        ("stagnation_no_progress_warn", "stagnation_no_progress_stop"),
+    ):
+        warn, stop = getattr(eff, warn_name), getattr(eff, stop_name)
+        if warn < 0 or stop < 0 or (warn and stop and warn >= stop):
+            raise ValueError(
+                f"配置项 [efficiency].{warn_name}/{stop_name} 必须满足 "
+                f"0 <= 提示 < 停止（0 表示关闭），收到 {warn}/{stop}"
+            )
+    for name in ("cache_ttl_s", "cache_max_entries", "cache_max_chars",
+                 "cache_max_entry_chars", "dedupe_min_chars", "dedupe_max_seen"):
+        if getattr(eff, name) < 0:
+            raise ValueError(f"配置项 [efficiency].{name} 不能为负")
 
 
 @dataclass
@@ -247,6 +349,7 @@ class Config:
     sessions: SessionsConfig = field(default_factory=SessionsConfig)
     shell: ShellConfig = field(default_factory=ShellConfig)
     dev: DevConfig = field(default_factory=DevConfig)
+    efficiency: EfficiencyConfig = field(default_factory=EfficiencyConfig)
     subagents: SubagentConfig = field(default_factory=SubagentConfig)
     # 已登记的项目（名称 -> 路径）：[projects] 小节与 <home>/projects.json 合并（ADR 0013）
     projects: dict[str, str] = field(default_factory=dict)
@@ -300,37 +403,89 @@ def _loose_permissions(path: Path) -> bool:
         return False
 
 
+# 键名像密钥的判定：按 _ / - 分段，避免 tokenizer / max_tokens 这类误报；
+# *_env / *_name / *_ref 存的是引用名而不是值，不算。
+_SECRET_KEY_SEGMENTS = frozenset({"secret", "token", "password", "passwd", "apikey", "cookie"})
+_ENV_REF_FULL = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]*$")
+_VAR_REF = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def is_secret_key(key: Any) -> bool:
+    name = str(key).strip().lower()
+    # api_key_secret 存的是 [secrets] 里的名字引用，不是值
+    if name.endswith(("_env", "_name", "_ref")) or name == "api_key_secret":
+        return False
+    if name in {"authorization", "api_key", "api-key", "x-api-key"} or name.endswith(
+        ("_api_key", "-api-key")
+    ):
+        return True
+    return bool(_SECRET_KEY_SEGMENTS & set(re.split(r"[_-]", name)))
+
+
+def is_plain_secret(value: Any) -> bool:
+    """明文密钥判定：纯 ``env:NAME`` / ``${VAR}`` 引用（可带 Bearer 前缀）不算。
+
+    ``${}`` 拼接不能绕过：去掉引用与 Bearer/Basic 前缀后仍剩一截字面量
+    （如 ``sk-123456${REST}``）时按明文处理。
+    """
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip()
+    if _ENV_REF_FULL.match(text):
+        return False
+    residual = _VAR_REF.sub("", text)
+    residual = re.sub(r"^(?:Bearer|Basic)\s+", "", residual, flags=re.IGNORECASE)
+    if residual == text:
+        return True  # 没有任何引用，整串都是字面量
+    # 有引用时只看残留字面量：短前缀（如 sk-）不算，成截的拼接才算
+    return len(re.sub(r"[^A-Za-z0-9]", "", residual)) >= 6
+
+
 def plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
-    """列出配置树里以明文写着的密钥字段（``env:`` 引用与空值不算）。"""
+    """列出配置树里以明文写着的密钥字段（纯引用与空值不算）。
+
+    覆盖 agent/fallbacks/roles、[secrets]、channels、transcription，以及任意
+    嵌套位置键名像密钥的字段（含 MCP ``headers.Authorization``）。
+    """
     found: list[str] = []
 
-    def is_plain(value: Any) -> bool:
-        return isinstance(value, str) and bool(value.strip()) and not value.startswith(
-            _ENV_PREFIX
-        ) and "${" not in value
+    def add(path: str) -> None:
+        if path not in found:
+            found.append(path)
 
-    agent = data.get("agent") or {}
-    if is_plain(agent.get("api_key")):
-        found.append("agent.api_key")
-    for index, item in enumerate(agent.get("fallbacks") or []):
-        if isinstance(item, dict) and is_plain(item.get("api_key")):
-            found.append(f"agent.fallbacks[{index}].api_key")
-    for role, item in (agent.get("roles") or {}).items():
-        if isinstance(item, dict) and is_plain(item.get("api_key")):
-            found.append(f"agent.roles.{role}.api_key")
-    for key, value in (data.get("secrets") or {}).items():
-        if is_plain(value):
-            found.append(f"secrets.{key}")
-    for name, section in (data.get("channels") or {}).items():
-        if isinstance(section, dict):
-            for key, value in section.items():
-                if any(h in str(key).lower() for h in ("secret", "token", "api_key")) and is_plain(
-                    value
-                ):
-                    found.append(f"channels.{name}.{key}")
-    transcription = data.get("transcription") or {}
-    if isinstance(transcription, dict) and is_plain(transcription.get("api_key")):
-        found.append("transcription.api_key")
+    if not isinstance(data, dict):
+        return found
+    agent = data.get("agent") if isinstance(data.get("agent"), dict) else {}
+    if is_plain_secret(agent.get("api_key")):
+        add("agent.api_key")
+    fallbacks = agent.get("fallbacks")
+    for index, item in enumerate(fallbacks if isinstance(fallbacks, list) else []):
+        if isinstance(item, dict) and is_plain_secret(item.get("api_key")):
+            add(f"agent.fallbacks[{index}].api_key")
+    roles = agent.get("roles")
+    for role, item in (roles if isinstance(roles, dict) else {}).items():
+        if isinstance(item, dict) and is_plain_secret(item.get("api_key")):
+            add(f"agent.roles.{role}.api_key")
+    secrets = data.get("secrets")
+    for key, value in (secrets if isinstance(secrets, dict) else {}).items():
+        if is_plain_secret(value):
+            add(f"secrets.{key}")
+
+    def walk(node: Any, prefix: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                path = f"{prefix}.{key}" if prefix else str(key)
+                if path == "permissions.secret_env":
+                    continue  # 这里登记的是密钥名 -> 程序名单，不是密钥值
+                if isinstance(value, str) and is_secret_key(key) and is_plain_secret(value):
+                    add(path)
+                else:
+                    walk(value, path)
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                walk(item, f"{prefix}[{index}]")
+
+    walk(data, "")
     return found
 
 
@@ -349,6 +504,41 @@ def _merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _type_name(value: Any) -> str:
+    return {bool: "布尔", int: "整数", float: "数字", str: "字符串",
+            list: "列表", dict: "表"}.get(type(value), type(value).__name__)
+
+
+def _check_type(name: str, key: str, current: Any, value: Any) -> None:
+    """按字段默认值推断期望类型；写错类型直接报错并指出字段，不静默当真值用。"""
+    # secret_env 兼容 [NAME, ...] 简写（见 permissions._normalize_secret_env）
+    if key == "secret_env" and isinstance(value, (dict, list)):
+        return
+    if current is None:  # 如 expose_debug_tools: bool | None
+        ok, want = value is None or isinstance(value, bool), "布尔"
+    elif isinstance(current, bool):
+        ok, want = isinstance(value, bool), "布尔"
+    elif isinstance(current, int):
+        ok, want = isinstance(value, int) and not isinstance(value, bool), "整数"
+    elif isinstance(current, float):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        want = "数字"
+    elif isinstance(current, str):
+        ok, want = isinstance(value, str), "字符串"
+    elif isinstance(current, list):
+        ok, want = isinstance(value, list), "列表"
+        if ok and key != "fallbacks" and not all(isinstance(v, str) for v in value):
+            ok, want = False, "字符串列表"
+    elif isinstance(current, dict):
+        ok, want = isinstance(value, dict), "表"
+    else:
+        return
+    if not ok:
+        raise ValueError(
+            f"配置项 [{name}].{key} 类型错误：期望{want}，收到{_type_name(value)} {value!r}"
+        )
+
+
 def _apply(
     section: Any,
     target: Any,
@@ -356,13 +546,118 @@ def _apply(
     name: str = "",
     warnings: list[str] | None = None,
 ) -> None:
-    if not isinstance(section, dict):
+    if section is None:
         return
+    if not isinstance(section, dict):
+        raise ValueError(
+            f"配置项 [{name}] 类型错误：期望表，收到{_type_name(section)} {section!r}"
+        )
     for key, value in section.items():
         if hasattr(target, key):
+            _check_type(name, key, getattr(target, key), value)
             setattr(target, key, value)
         elif warnings is not None:
             warnings.append(f"未知配置项 [{name}].{key} 已忽略（请检查拼写或版本）")
+
+
+# 项目 .markbot/settings.toml 白名单：项目文件随仓库分发，不能改信任边界。
+# permissions.*/security.*/shell.*/packages.*/secrets/channels/tools（含 MCP 命令与
+# headers）/projects/transcription，以及 agent.base_url/api_key/provider/fallbacks/roles
+# （会把用户密钥发往别处）只能写在用户配置里；项目只能改模型名等非安全字段。
+# agent.routing 同样不在白名单内：项目文件不能关掉路由、改阈值把复杂任务降级到
+# fast 模型，或改角色名把请求引到用户为别的用途配置的模型上。
+_PROJECT_ALLOWED: dict[str, frozenset[str]] = {
+    "agent": frozenset({
+        "model", "max_tokens", "context_window", "max_steps", "tool_timeout_s",
+        "request_timeout_s", "max_retries", "retry_backoff_s", "parallel_tools",
+        "context_budget_ratio", "max_turn_seconds", "explore_streak_limit",
+        "tool_result_max_chars", "circuit_failures", "circuit_cooldown_s",
+        "prompt_cache", "vision", "vision_max_images", "prompt_style", "thinking",
+        "thinking_budget_tokens", "reasoning_effort", "parallel_tool_calls",
+        "history_dedupe",
+    }),
+    "ui": frozenset({"show_progress"}),
+    "dev": frozenset({"verify_reminder"}),
+    "subagents": frozenset({"max_steps", "max_parallel", "result_max_chars"}),
+    "memory": frozenset({
+        "resident_max_chars", "index_max_chars", "search_max_chars",
+        "notice_compaction", "show_stale", "budget", "lifespan",
+    }),
+    "sessions": frozenset({"legacy_views"}),
+    "cron": frozenset({"timezone"}),
+}
+
+
+def filter_project_settings(
+    data: dict[str, Any], *, source: str = "项目配置"
+) -> tuple[dict[str, Any], list[str]]:
+    """按白名单过滤项目 settings；被忽略的字段逐个进 warnings。"""
+    kept: dict[str, Any] = {}
+    warnings: list[str] = []
+    for section, value in (data or {}).items():
+        allowed = _PROJECT_ALLOWED.get(str(section))
+        if allowed is None or not isinstance(value, dict):
+            if isinstance(value, dict) and value:
+                # 枚举到叶子字段（如 channels.feishu.app_secret），便于定位
+                def leaves(node: Any, prefix: str) -> None:
+                    if isinstance(node, dict) and node:
+                        for key, item in node.items():
+                            leaves(item, f"{prefix}.{key}")
+                    else:
+                        warnings.append(f"{source} 的 {prefix} 只能由用户配置，已忽略")
+
+                leaves(value, str(section))
+            else:
+                warnings.append(f"{source} 的 {section} 只能由用户配置，已忽略")
+            continue
+        section_kept: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in allowed:
+                section_kept[key] = item
+            else:
+                warnings.append(f"{source} 的 {section}.{key} 只能由用户配置，已忽略")
+        if section_kept:
+            kept[str(section)] = section_kept
+    return kept, warnings
+
+
+_ROUTING_EFFORTS = frozenset({"", "minimal", "low", "medium", "high", "xhigh"})
+_ROUTING_THINKING = frozenset({"", "off", "enabled", "adaptive"})
+
+
+def _validate_routing(routing: RoutingConfig) -> None:
+    """[agent.routing] 取值校验：写错直接报错，不静默降级（与 model_profile 一致）。"""
+    for key in ("simple_max_score", "complex_min_score"):
+        value = getattr(routing, key)
+        if not 0 <= value <= 100:
+            raise ValueError(f"配置项 [agent.routing].{key} 必须在 0-100 之间，收到 {value!r}")
+    if routing.simple_max_score >= routing.complex_min_score:
+        raise ValueError(
+            "配置项 [agent.routing].simple_max_score 必须小于 complex_min_score，"
+            f"收到 {routing.simple_max_score} >= {routing.complex_min_score}"
+        )
+    if routing.long_prompt_chars < 0:
+        raise ValueError(
+            f"配置项 [agent.routing].long_prompt_chars 不能为负数，收到 {routing.long_prompt_chars!r}"
+        )
+    for key in ("simple_reasoning_effort", "complex_reasoning_effort"):
+        value = str(getattr(routing, key) or "").strip().lower()
+        if value not in _ROUTING_EFFORTS:
+            raise ValueError(
+                f"配置项 [agent.routing].{key} 非法：{value!r}"
+                "（可选 minimal | low | medium | high | xhigh，留空表示不覆盖）"
+            )
+        setattr(routing, key, value)
+    for key in ("simple_thinking", "complex_thinking"):
+        value = str(getattr(routing, key) or "").strip().lower()
+        if value not in _ROUTING_THINKING:
+            raise ValueError(
+                f"配置项 [agent.routing].{key} 非法：{value!r}"
+                "（可选 off | enabled | adaptive，留空表示不覆盖）"
+            )
+        setattr(routing, key, value)
+    for key in ("fast_role", "coder_role"):
+        setattr(routing, key, str(getattr(routing, key) or "").strip())
 
 
 def load_config(
@@ -401,9 +696,21 @@ def load_config(
                 )
         if path in (user_path, secret_path) and _loose_permissions(path):
             cfg.warnings.append(f"{path} 权限过宽，建议执行: chmod 600 {path}")
+        if path == project_path:
+            # 白名单过滤在合并前：被忽略的安全字段不进入 cfg，也不进入 cfg.raw
+            # （扩展 config 读 raw）。明文密钥上面已按原文检测，仍会拦截启动。
+            data, ignored = filter_project_settings(data, source=str(path))
+            cfg.warnings.extend(ignored)
         merged = _merge(merged, data)
         cfg.loaded.append(str(path))
 
+    # [agent.routing] 是嵌套表：从 agent 小节里取出单独 _apply 到 RoutingConfig，
+    # 否则 _apply 会把 dict 直接塞进 cfg.agent.routing。cfg.raw 保留原始树不变。
+    agent_section = merged.get("agent", {})
+    routing_section: Any = {}
+    if isinstance(agent_section, dict) and "routing" in agent_section:
+        agent_section = dict(agent_section)
+        routing_section = agent_section.pop("routing")
     for section_name, target in (
         ("agent", cfg.agent),
         ("permissions", cfg.permissions),
@@ -416,23 +723,36 @@ def load_config(
         ("sessions", cfg.sessions),
         ("shell", cfg.shell),
         ("dev", cfg.dev),
+        ("efficiency", cfg.efficiency),
         ("subagents", cfg.subagents),
         ("security", cfg.security),
     ):
         _apply(
-            merged.get(section_name, {}),
+            agent_section if section_name == "agent" else merged.get(section_name, {}),
             target,
             name=section_name,
             warnings=cfg.warnings,
         )
+    _apply(routing_section, cfg.agent.routing, name="agent.routing", warnings=cfg.warnings)
+    _validate_routing(cfg.agent.routing)
+    _validate_dev_efficiency(cfg, merged)
+    for index, item in enumerate(cfg.agent.fallbacks):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"配置项 [agent].fallbacks[{index}] 类型错误：期望表，收到{_type_name(item)}"
+            )
+    for role, item in cfg.agent.roles.items():
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"配置项 [agent].roles.{role} 类型错误：期望表，收到{_type_name(item)}"
+            )
     cfg.projects = load_projects(home, merged.get("projects"))
+    if "tools" in merged and not isinstance(merged["tools"], dict):
+        raise ValueError(
+            f"配置项 [tools] 类型错误：期望表，收到{_type_name(merged['tools'])}"
+        )
     tools = merged.get("tools") if isinstance(merged.get("tools"), dict) else {}
-    _apply(
-        tools.get("web", {}) if isinstance(tools.get("web"), dict) else {},
-        cfg.web,
-        name="tools.web",
-        warnings=cfg.warnings,
-    )
+    _apply(tools.get("web", {}), cfg.web, name="tools.web", warnings=cfg.warnings)
     cfg.agent.api_key = resolve_secret_ref(cfg.agent.api_key)
     if not cfg.agent.context_window and cfg.agent.max_tokens > 16384:
         # max_tokens 是单次回复的输出上限，被当成上下文窗口会让压缩触发得太早
@@ -440,9 +760,18 @@ def load_config(
             f"[agent] max_tokens = {cfg.agent.max_tokens} 是输出上限，不影响上下文容量；"
             "请补上 context_window（模型上下文窗口，例如 200000），否则按 max_tokens 估算压缩时机"
         )
+    raw_secrets = merged.get("secrets") or {}
+    if not isinstance(raw_secrets, dict):
+        raise ValueError(
+            f"配置项 [secrets] 类型错误：期望表，收到{_type_name(raw_secrets)}"
+        )
+    for key, value in raw_secrets.items():
+        if not isinstance(value, str):
+            raise ValueError(
+                f"配置项 [secrets].{key} 类型错误：期望字符串，收到{_type_name(value)}"
+            )
     cfg.secrets = {
-        str(key): resolve_secret_ref(value)
-        for key, value in (merged.get("secrets") or {}).items()
+        str(key): resolve_secret_ref(value) for key, value in raw_secrets.items()
     }
     cfg.raw = merged
     return cfg
@@ -551,8 +880,6 @@ def normalize_list(value: Any) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
-# 键名包含这些片段的字符串配置项视为密钥（如 [channels.feishu].app_secret）
-_SECRET_KEY_HINTS = ("api_key", "apikey", "secret", "token", "password", "passwd", "authorization")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -568,7 +895,7 @@ def secret_values(cfg: Config) -> list[str]:
         if isinstance(node, dict):
             for key, value in node.items():
                 if isinstance(value, str):
-                    if any(hint in str(key).lower() for hint in _SECRET_KEY_HINTS):
+                    if is_secret_key(key):
                         values.append(resolve_secret_ref(value))
                     for name in _ENV_REF.findall(value):
                         values.append(os.environ.get(name, ""))
@@ -587,6 +914,43 @@ def secret_values(cfg: Config) -> list[str]:
     return [v for v in values if isinstance(v, str) and v.strip() and "${" not in v]
 
 
+def strip_secrets_from_config(
+    raw: dict[str, Any], known_values: Iterable[str] = ()
+) -> dict[str, Any]:
+    """给扩展看的公开配置：递归剥离密钥值，只保留纯引用。
+
+    ``[secrets]`` 整表去掉；键名像密钥的字段若是明文值则去掉，若是纯
+    ``env:NAME`` / ``${VAR}`` 引用（可带 Bearer 前缀，如 MCP headers）则保留
+    ——引用本身不是密钥，扩展运行期才展开。任何位置出现已知密钥值的字符串
+    同样去掉。``permissions.secret_env`` 登记的是名字，保留。
+    """
+    known = [v for v in known_values if isinstance(v, str) and len(v) >= 6]
+
+    def clean(node: Any, path: str) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for key, value in node.items():
+                child = f"{path}.{key}" if path else str(key)
+                if child == "secrets":
+                    continue
+                if child == "permissions.secret_env":
+                    out[key] = value  # 登记的是密钥名 -> 程序名单，不是值
+                    continue
+                if is_secret_key(key) and not (
+                    isinstance(value, str) and not is_plain_secret(value)
+                ):
+                    continue
+                out[key] = clean(value, child)
+            return out
+        if isinstance(node, list):
+            return [clean(item, path) for item in node]
+        if isinstance(node, str) and any(v in node for v in known):
+            return ""
+        return node
+
+    return clean(raw or {}, "")
+
+
 def resolve_provider_kind(cfg: Config) -> str:
     explicit = cfg.agent.provider
     if explicit:
@@ -603,6 +967,7 @@ def with_agent(cfg: Config, **changes: Any) -> Config:
 
 __all__ = [
     "ALLOW_PLAINTEXT_ENV",
+    "SECRETS_FILE",
     "AgentConfig",
     "Config",
     "CronConfig",
@@ -612,24 +977,28 @@ __all__ = [
     "PackagesConfig",
     "PermissionConfig",
     "PlaintextSecretsError",
-    "SubagentConfig",
-    "load_projects",
-    "save_project",
-    "valid_project_name",
+    "RoutingConfig",
     "SecurityConfig",
     "SessionsConfig",
     "ShellConfig",
-    "SECRETS_FILE",
+    "SubagentConfig",
     "WebToolConfig",
     "enforce_secret_policy",
+    "filter_project_settings",
+    "is_plain_secret",
+    "is_secret_key",
     "load_config",
+    "load_projects",
     "markbot_home",
     "normalize_list",
     "plaintext_secret_fields",
     "read_secrets_file",
-    "resolve_secret_ref",
-    "secrets_path",
     "resolve_provider_kind",
+    "resolve_secret_ref",
+    "save_project",
     "secret_values",
+    "secrets_path",
+    "strip_secrets_from_config",
+    "valid_project_name",
     "with_agent",
 ]

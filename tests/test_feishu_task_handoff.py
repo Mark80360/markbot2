@@ -173,7 +173,8 @@ def test_tail_resumes_cursor_and_delivers_once(feishu, monkeypatch):
     assert stream.text == "前半段"
     # tail：从 after=2 续读
     assert pump.run() is not None
-    assert "after=2" in paths[-1]
+    assert any("after=2" in p for p in paths)
+    assert paths[-1] == "/tasks/task_1/ack"  # done 后 ack，避免服务端补投重复
     assert stream.text == "前半段后半段"
 
     replies: list[tuple] = []

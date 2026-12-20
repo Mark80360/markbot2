@@ -53,7 +53,7 @@ from markbot.optimizer.gate import illegal_paths
 from markbot.optimizer.run import OptimizerSettings, optimize
 from markbot.optimizer.snapshots import list_snapshots, restore_snapshot
 from markbot.schema.locking import learned_write_lock
-from markbot.server.http import (  # noqa: F401 - 兼容旧引用（测试与外部脚本）
+from markbot.server.http import (
     _ChatConfirmUI,
     _hook_url,
     _idle_archive_loop,
@@ -333,25 +333,21 @@ DEFAULT_DIRS = (
 
 DEFAULT_MODEL = "deepseek-4.1-flash"
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_PROFILE = "unrestricted"
+DEFAULT_PROFILE = "standard"
 PROFILES = ("strict", "standard", "trusted", "unrestricted")
-# 免逐次确认的常用程序：unrestricted 档位本来就不询问，这份名单是给
-# standard / trusted 档位留的（切档后不用回头补命令）。
+# 免逐次确认的程序只放只读类（行为变化：旧默认含 curl/git/python/rm 类
+# 写与执行程序，等于 standard 档位也大面积免确认）。写文件、联网、解释器、
+# 包管理等一律逐次确认；确需免确认请用户自己往 allow_exec 里加。
 DEFAULT_ALLOW_EXEC = (
-    "curl", "git", "date",
-    "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq",
-    "cut", "file", "stat", "du", "df", "which", "pwd", "find", "echo", "touch", "cd",
-    "mkdir", "cp", "mv", "sed", "awk", "tr",
-    "python3", "python", "pip", "pip3", "node", "npm",
-    "npx", "playwright", "chmod", "ps", "pgrep", "kill", "pkill", "ss", "ip", "xdotool",
-    "google-chrome",
+    "date", "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq",
+    "cut", "file", "stat", "du", "df", "which", "pwd", "tr", "ps", "pgrep", "ss",
 )
 
 _CONFIG_HEADER = """\
 # MarkBot 用户配置（由 `markbot init` 生成，可自由修改）
-# 默认档位 unrestricted：执行命令、写文件都不再逐次确认（受保护目录仍然禁止访问）。
-# 需要更保守时把 [permissions] 的 profile 改成 standard / strict，
-# 或重新运行 `markbot init --force --profile standard`。
+# 默认档位 standard：写文件、执行命令逐次确认（只读类命令免确认，
+# 受保护目录禁止访问）。trusted = 仅名单内命令免确认；unrestricted =
+# 完全不询问（危险，模型可无确认执行任意命令），只在完全信任时手动开启。
 """
 
 _AGENT_SECTION = """\
@@ -388,7 +384,7 @@ _PERMISSIONS_SECTION = """\
 profile = "{profile}"           # strict | standard | trusted | unrestricted（完全不询问）
 confirm_on_write = true        # 只在 standard 档位生效；unrestricted 一律直接放行
 confirm_on_exec = true
-trusted_exec = "all"           # trusted 档位下全部命令免确认
+trusted_exec = "listed"        # trusted 档位下仅 allow_exec / allow_commands 名单内免确认
 # 免逐次确认的命令：按程序名（allow_exec）或整条命令前缀（allow_commands，* 结尾）
 allow_exec = {allow_exec}
 # allow_commands = ["curl -s http://127.0.0.1:11235/*"]
@@ -398,6 +394,7 @@ allow_exec = {allow_exec}
 _CONFIG_REST = """\
 [packages]
 allow_project_packages = false # 允许加载 <project>/.markbot/ 下的包
+trust_repo_from_git = false    # 仓库内置包不靠 git 提交状态自动信任，需 markbot trust 批准
 
 # MCP server（需要安装可选依赖：pip install "markbot[mcp]"）
 # [tools.mcp_servers.filesystem]
@@ -490,7 +487,7 @@ def default_config(
     base_url: str = DEFAULT_BASE_URL,
     profile: str = DEFAULT_PROFILE,
 ) -> str:
-    """`markbot init` 写入的配置：默认最宽松档位，agent 参数直接可用。"""
+    """`markbot init` 写入的配置：默认 standard 档位，agent 参数直接可用。"""
     allow: list[str] = []
     for index in range(0, len(DEFAULT_ALLOW_EXEC), 8):
         chunk = ", ".join(f'"{name}"' for name in DEFAULT_ALLOW_EXEC[index : index + 8])
@@ -546,7 +543,24 @@ def _take_int(argv: list[str], name: str, default: int) -> tuple[int, list[str]]
 
 
 def _toml_string(value: str) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+    # 完整转义：换行/控制字符不转义可注入额外 TOML 配置项
+    out = []
+    for ch in str(value):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _infer_provider(model: str) -> str:
@@ -574,7 +588,14 @@ def _init_wizard(
     provider = _ask("provider（openai_compat | anthropic | echo）", provider)
     model = _ask("model", model)
     base_url = _ask("base_url", base_url)
-    api_key = _ask("api_key（可留空，稍后补到 secrets.toml）", api_key)
+    if not api_key:
+        import getpass
+
+        try:
+            api_key = getpass.getpass("api_key（可留空，稍后补到 secrets.toml）: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            api_key = ""
     return provider, model, base_url, api_key
 
 
@@ -589,6 +610,13 @@ def cmd_init(argv: list[str]) -> int:
     if profile not in PROFILES:
         print(f"error: --profile 只能是 {' | '.join(PROFILES)}", file=sys.stderr)
         return 2
+    if profile == "unrestricted":
+        print(
+            "警告: unrestricted 档位完全不询问确认，模型可无确认执行任意命令、"
+            "写任意工作区文件（受保护目录除外）。只应在完全信任的本机环境使用；"
+            "日常请用 standard / trusted。",
+            file=sys.stderr,
+        )
     model = _flag(argv, "--model") or DEFAULT_MODEL
     provider = _flag(argv, "--provider") or _infer_provider(model)
     base_url = _flag(argv, "--base-url")
@@ -1070,8 +1098,16 @@ def cmd_reload(argv: list[str]) -> int:
     return 0
 
 
+def _evals_root(cfg: Config) -> Path:
+    """项目内 evals/ 优先（开发/自定义），否则用随包分发的 evals。"""
+    from markbot._resources import bundled_path
+
+    local = Path(cfg.project_root) / "evals"
+    return local if local.is_dir() else bundled_path("evals")
+
+
 def _make_run_case(cfg: Config, provider):
-    fixtures_root = Path(cfg.project_root) / "evals"
+    fixtures_root = _evals_root(cfg)
 
     async def run_case(harness_dir: Path, case) -> str:
         # 每条用例一个全新 Kernel：工作区、权限守卫与执行环境都绑定在本用例的临时目录上。
@@ -1168,7 +1204,7 @@ def cmd_optimize(argv: list[str]) -> int:
         optimize(
             home=cfg.home,
             learned_dir=cfg.home / "learned",
-            evals_dir=Path(cfg.project_root) / "evals" / "cases",
+            evals_dir=_evals_root(cfg) / "cases",
             provider=provider,
             run_case=_make_run_case(cfg, provider),
             settings=settings,
@@ -1201,7 +1237,7 @@ def _gate_suites(cfg: Config, provider, argv: list[str]) -> dict:
         if name not in SUITES:
             print(f"warning: 未知门禁评测集 {name}，已忽略（可选 {', '.join(SUITES)}）", file=sys.stderr)
             continue
-        directory = Path(cfg.project_root) / "evals" / name
+        directory = _evals_root(cfg) / name
         if not directory.is_dir():
             print(f"warning: 门禁评测集 {name} 不存在 {directory}，已忽略", file=sys.stderr)
             continue
@@ -1340,8 +1376,12 @@ def cmd_memory(argv: list[str]) -> int:
 
 
 def cmd_stats(argv: list[str]) -> int:
-    """按天汇总 logs/events/*.jsonl：回合、失败、工具失败率、token、定时任务（ADR 0011）。"""
-    from markbot.kernel.metrics import render_summary, summarize
+    """按天汇总 logs/events/*.jsonl：成功率、步数、工具失败率、token、延迟、
+
+    重试/停滞/缓存命中/路由分布与定时任务（ADR 0011）。成本仅在配置了
+    ``[stats]`` 单价（input_per_1k/output_per_1k 等）时计算，未配置不编造。
+    """
+    from markbot.kernel.metrics import extract_prices, render_summary, summarize
 
     try:
         days, argv = _take_int(argv, "--days", 7)
@@ -1349,7 +1389,10 @@ def cmd_stats(argv: list[str]) -> int:
         print(f"用法: markbot stats [--days N] [--json]（{exc}）", file=sys.stderr)
         return 2
     days = max(1, days)
-    report = summarize(markbot_home(), days)
+    # 单价是可选配置：config.py 尚未声明 [stats] 段时从 raw 容错读取；
+    # 配置读失败也不阻断统计本身（_load 已打印错误，这里只取价格）。
+    prices = extract_prices(_load())
+    report = summarize(markbot_home(), days, prices=prices)
     if "--json" in argv:
         import json
 

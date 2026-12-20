@@ -126,4 +126,4 @@ class NullUI:
         return ""
 
 
-__all__ = ["ConsoleUI", "NullUI", "UI"]
+__all__ = ["UI", "ConsoleUI", "NullUI"]

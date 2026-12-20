@@ -12,7 +12,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from markbot.api.redaction import (
     redact_known,
     redact_secrets,
     register_secrets,
+    strip_secrets,
 )
 from markbot.schema.models import Message, SessionEvent, SessionMeta, ToolCallRecord
 from markbot.schema.session_log import (
@@ -42,11 +43,45 @@ _FINAL_NAME = "final.md"
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
 def new_session_id() -> str:
     return "sess_" + uuid.uuid4().hex[:12].upper()
+
+
+def validate_session_id(session_id: Any) -> str:
+    """校验外部传入的 session_id 可安全用作 ``sessions/<id>/`` 目录名。
+
+    id 会拼进事件日志、归档、scratch 与落盘目录路径：含 ``..``、路径
+    分隔符或 NUL 的 id 能逃出 sessions 目录，一律拒绝。子代理的
+    ``<parent>~<label><n>``、渠道的普通字符串 id 不受影响。
+    """
+    text = str(session_id or "")
+    if (
+        not text.strip()
+        or text != text.strip()
+        or ".." in text
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+        or text in {".", ".."}
+    ):
+        raise ValueError(f"invalid session_id: {session_id!r}")
+    return text
+
+
+def valid_session_id(session_id: Any) -> bool:
+    try:
+        validate_session_id(session_id)
+    except ValueError:
+        return False
+    return True
+
+
+def event_seq_is_contiguous(events: Iterable[SessionEvent]) -> bool:
+    """seq 是否从 1 起严格连续递增（无缺口、无重复、无乱序）。"""
+    return all(event.seq == index for index, event in enumerate(events, start=1))
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -65,6 +100,20 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def _fsync_dir(path: Path) -> None:
+    """fsync 目录使新建文件的目录项落盘；不支持的平台静默跳过。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 _TAIL_BYTES = 64 * 1024
@@ -108,7 +157,7 @@ class Session:
         append_request: bool = True,
         request_images: list[str] | None = None,
     ) -> None:
-        self.id = session_id or new_session_id()
+        self.id = validate_session_id(session_id) if session_id else new_session_id()
         self.request = request
         self.domain = domain
         self.skills = skills
@@ -133,6 +182,8 @@ class Session:
         )
         # 实时追加是否失败过：失败后归档时必须整体重写一次，补齐缺失事件
         self._events_dirty = False
+        # 真删除后旧派生文件里可能还有原文，归档时必须强制删除（见 redact_messages）
+        self._force_drop_legacy = False
         # 首次追加前检查文件末尾：上次崩溃可能留下没有换行的半行，直接追加会把新事件也写坏
         self._tail_checked = False
         if append_request:
@@ -180,11 +231,20 @@ class Session:
         return event
 
     def _write_event(self, event: SessionEvent) -> None:
+        """实时追加一条事件并 fsync。
+
+        全部事件类型都是关键事件（用户/助手/工具/压缩/遮蔽，丢任何一条
+        投影就分叉），因此每条都 flush+fsync：已返回的追加在断电后仍在，
+        持久化窗口为零。新建文件时再 fsync 父目录，保证目录项本身落盘。
+        写失败不打断回合，标记 dirty 由归档整体重写补齐（那时窗口以
+        「下一次归档」为界，``_events_dirty`` 即显式标记）。
+        """
         if self._events_path is None:
             return
         try:
             self._events_path.parent.mkdir(parents=True, exist_ok=True)
             prefix = ""
+            created = not self._events_path.exists()
             if not self._tail_checked:
                 self._tail_checked = True
                 if self._events_path.is_file() and self._events_path.stat().st_size > 0:
@@ -194,8 +254,11 @@ class Session:
                             prefix = "\n"  # 隔开残缺的末行；读取时它会被当作坏行跳过
             with self._events_path.open("a", encoding="utf-8") as fh:
                 fh.write(prefix + event.model_dump_json() + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            if created:
+                _fsync_dir(self._events_path.parent)
         except OSError:
-            # 事件日志写失败不应打断回合；标记后由归档整体重写补齐。
             self._events_dirty = True
 
     def _write_all_events(self, path: Path) -> None:
@@ -216,6 +279,15 @@ class Session:
 
     def _restore(self, events: list[SessionEvent], messages: list[Message]) -> None:
         self._events = sorted(events, key=lambda item: item.seq)
+        if not event_seq_is_contiguous(self._events):
+            # seq 有缺口/重复（坏行被跳过、日志被截断或手工改过）：按现有
+            # 顺序重编号恢复连续性，并标记 dirty，归档时整体重写干净日志；
+            # 否则新事件会与旧 seq 撞号或留下永久缺口，投影顺序不可信。
+            self._events = [
+                event.model_copy(update={"seq": index})
+                for index, event in enumerate(self._events, start=1)
+            ]
+            self._events_dirty = True
         self._seq = self._events[-1].seq if self._events else 0
         self.messages = messages
         self.compacted_segments = [
@@ -233,12 +305,14 @@ class Session:
         *,
         skills: Any = None,
         runtime: Any = None,
-    ) -> "Session | None":
+    ) -> Session | None:
         """从 ``sessions/<id>/`` 归档恢复会话；归档不存在或不可读时返回 None。
 
         优先读 ``events.jsonl``（append-only 权威日志）；旧归档只有
         ``trajectory.jsonl`` 时，把它反推成事件并补写事件日志。
         """
+        if not valid_session_id(session_id):
+            return None  # 含 .. 等的 id 不拼路径，直接当作不存在
         target = Path(home) / "sessions" / session_id
         events_path = target / EVENTS_FILE
         trajectory = target / TRAJECTORY_FILE
@@ -368,9 +442,22 @@ class Session:
         self.feedback = dict(payload)
 
     def redact_messages(
-        self, indexes: Iterable[int], placeholder: str, *, reason: str = ""
+        self,
+        indexes: Iterable[int],
+        placeholder: str,
+        *,
+        reason: str = "",
+        delete: bool = False,
     ) -> list[dict[str, Any]]:
         """把指定消息替换成占位文本（并清空其工具参数），作为 ``redaction`` 事件落盘。
+
+        两种语义必须分清：
+
+        - 遮蔽（默认 ``delete=False``）：投影里换成占位，原文仍在更早的
+          事件里，归档可审计、重启后靠 redaction 事件继续遮蔽；
+        - 真删除（``delete=True``）：连源事件的正文/工具参数/图片一并
+          清空并立即整体重写事件日志，原文不再存在于磁盘（压缩锚点则
+          连 ``removed_messages`` 原文一起清）。不可恢复。
 
         直接改 ``messages`` 会让内存与 ``events.jsonl`` 分叉：重启后从日志恢复，
         被移除的内容又会回来。返回被替换消息的摘要（不含原文）。
@@ -378,6 +465,9 @@ class Session:
         targets = sorted({i for i in indexes if isinstance(i, int) and 0 <= i < len(self.messages)})
         if not targets:
             return []
+        if delete:
+            self._force_drop_legacy = True
+            self._delete_message_sources(targets)
         removed: list[dict[str, Any]] = []
         for index in targets:
             message = self.messages[index]
@@ -389,12 +479,58 @@ class Session:
                     "chars": len(message.content),
                 }
             )
-            self.messages[index] = _redacted_message(message, placeholder)
+            if delete and message.role == "user" and message.content == self.request:
+                self.request = ""
+            replaced = _redacted_message(message, placeholder)
+            if delete:
+                replaced = replaced.model_copy(update={"images": []})
+            self.messages[index] = replaced
         self._append_event(
             "redaction",
-            {"indexes": targets, "placeholder": placeholder, "reason": reason},
+            {
+                "indexes": targets,
+                "placeholder": placeholder,
+                "reason": reason,
+                "mode": "delete" if delete else "mask",
+            },
         )
+        if delete and self._events_path is not None:
+            # 源事件已被改写：追加模式补不回已落盘的原文，必须整体重写
+            try:
+                self._write_all_events(self._events_path)
+            except OSError:
+                self._events_dirty = True
         return removed
+
+    def _delete_message_sources(self, targets: list[int]) -> None:
+        """真删除：按投影回放定位每条目标消息的源事件并清空其载荷。"""
+        sources: list[int | None] = []  # 投影下标 -> _events 下标
+        for event_index, event in enumerate(self._events):
+            if event.type in {"user_message", "assistant_message", "tool_result"}:
+                sources.append(event_index)
+            elif event.type == "compaction":
+                removed = max(0, int(event.data.get("removed") or 0))
+                sources = [event_index, *sources[removed:]]
+            # redaction 不增删消息，投影下标不变
+        for index in targets:
+            if index >= len(sources) or sources[index] is None:
+                continue
+            event = self._events[sources[index]]  # type: ignore[index]
+            data = dict(event.data)
+            if event.type == "compaction":
+                data["summary"] = ""
+                data["removed_messages"] = []
+                self.compacted_segments = []
+            else:
+                data["content"] = ""
+                data.pop("images", None)
+                if event.type == "assistant_message":
+                    data["tool_calls"] = [
+                        {**call, "arguments": {}}
+                        for call in data.get("tool_calls") or []
+                        if isinstance(call, dict)
+                    ]
+            self._events[sources[index]] = event.model_copy(update={"data": data})  # type: ignore[index]
 
     def apply_compaction(self, summary: str, cut: int) -> None:
         """把 ``messages[:cut]`` 换成一条摘要锚点；原文保留在归档里供审计。"""
@@ -451,6 +587,7 @@ class Session:
         harness_snapshot: str | None = None,
         legacy_views: bool | None = None,
     ) -> Path:
+        validate_session_id(self.id)  # id 可能被运行时改过，落盘前再验一次
         self.ended_at = self.ended_at or now_iso()
         target = Path(home) / "sessions" / self.id
         target.mkdir(parents=True, exist_ok=True)
@@ -492,7 +629,7 @@ class Session:
         """
         legacy_compacted = target / COMPACTED_FILE
         keep_compacted = False
-        if legacy_compacted.is_file():
+        if legacy_compacted.is_file() and not self._force_drop_legacy:
             try:
                 rows = sum(
                     1 for line in legacy_compacted.read_text(encoding="utf-8").splitlines()
@@ -625,10 +762,14 @@ __all__ = [
     "REDACTED",
     "Session",
     "clear_registered_secrets",
+    "event_seq_is_contiguous",
     "new_session_id",
     "now_iso",
     "project_messages",
     "redact_known",
     "redact_secrets",
     "register_secrets",
+    "strip_secrets",
+    "valid_session_id",
+    "validate_session_id",
 ]

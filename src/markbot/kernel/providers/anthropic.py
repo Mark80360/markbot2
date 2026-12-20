@@ -257,12 +257,22 @@ def _thinking_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _parse(data: dict[str, Any]) -> ModelReply:
+    if not isinstance(data, dict):
+        raise ProviderError("provider 响应畸形: 顶层不是 JSON 对象")
+    content = data.get("content") or []
+    if not isinstance(content, list):
+        raise ProviderError("provider 响应畸形: content 不是数组")
     text_parts: list[str] = []
     calls: list[ToolCall] = []
     native: list[dict[str, Any]] = []
-    for block in data.get("content") or []:
+    for block in content:
+        if not isinstance(block, dict):
+            raise ProviderError("provider 响应畸形: content 元素不是对象")
         if block.get("type") == "text":
-            text_parts.append(block.get("text") or "")
+            text = block.get("text") or ""
+            if not isinstance(text, str):
+                raise ProviderError("provider 响应畸形: text 块不是字符串")
+            text_parts.append(text)
         elif block.get("type") in {"thinking", "redacted_thinking"}:
             native.extend(_thinking_blocks({"native_blocks": [block]}))
         elif block.get("type") == "tool_use":

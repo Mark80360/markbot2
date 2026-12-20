@@ -20,7 +20,25 @@ from markbot.api import ExtensionAPI, Tool, ToolResult
 MAX_OUTPUT = 20_000
 _REF = re.compile(r"^[A-Za-z0-9._/@{}~^:-]{1,200}$")
 _BRANCH = re.compile(r"^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$")
-_SENSITIVE = re.compile(r"(^|/)(\.env(\..*)?|secrets\.toml|auth\.token|id_rsa|.*\.pem|.*\.key)$")
+_SENSITIVE = re.compile(
+    r"(^|/)(\.env(\..*)?|secrets?(\..*)?|credentials?(\..*)?|auth\.token|"
+    r"id_(rsa|ed25519|ecdsa|dsa)(\..*)?|.*\.(pem|key|p12|pfx|keystore))$"
+    r"|(^|/)\.aws/credentials$"
+)
+
+
+def _valid_ref(ref: str) -> bool:
+    """引用校验：不以 - 开头（防被当作选项，如 --upload-pack=...），
+    不含 .. / @{ / // 等 git 本身也拒绝的形状。"""
+    return bool(
+        ref
+        and not ref.startswith("-")
+        and ".." not in ref
+        and "@{" not in ref
+        and "//" not in ref
+        and not ref.endswith((".", "/", ".lock"))
+        and _REF.match(ref)
+    )
 
 
 async def _git(ctx, *args: str, timeout_s: float = 60) -> tuple[int, str]:
@@ -47,9 +65,27 @@ def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
 
 def _bad_paths(paths: list[str]) -> str | None:
     for path in paths:
-        if path.startswith("-") or ".." in path.replace("\\", "/").split("/"):
+        normalized = path.replace("\\", "/")
+        if (
+            path.startswith(("-", ":"))
+            or ".." in normalized.split("/")
+            or any(ch in path for ch in "*?[\n")
+        ):
+            # 禁止 pathspec magic（:(exclude)...）与通配符：提交集合必须
+            # 与 paths 字面一致，不能靠 pathspec 扩大到未声明的文件
             return f"非法路径: {path}"
     return None
+
+
+def _sensitive_in(paths: list[str]) -> list[str]:
+    return [path for path in paths if _SENSITIVE.search(path.replace("\\", "/"))]
+
+
+async def _changed_files(ctx, *argv: str) -> list[str]:
+    code, out = await _git(ctx, *argv)
+    if code != 0:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 class StatusIn(BaseModel):
@@ -110,9 +146,9 @@ def setup(api: ExtensionAPI) -> None:
         bad = _bad_paths(args.paths)
         if bad:
             return ToolResult.error(bad)
-        if args.ref and not _REF.match(args.ref):
+        if args.ref and not _valid_ref(args.ref):
             return ToolResult.error(f"非法引用: {args.ref}")
-        argv = ["diff", "--no-ext-diff"]
+        argv = ["diff", "--no-ext-diff", "--no-textconv"]
         if args.staged:
             argv.append("--cached")
         if args.stat:
@@ -126,10 +162,10 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult(content=_clip(out) or "（没有差异）")
 
     async def git_log(ctx, args: LogIn) -> ToolResult:
-        if args.ref and not _REF.match(args.ref):
+        if args.ref and not _valid_ref(args.ref):
             return ToolResult.error(f"非法引用: {args.ref}")
-        argv = ["log", f"--max-count={args.max_count}", "--date=short",
-                "--pretty=format:%h %ad %an %s"]
+        argv = ["log", "--no-ext-diff", "--no-textconv", f"--max-count={args.max_count}",
+                "--date=short", "--pretty=format:%h %ad %an %s"]
         if args.ref:
             argv.append(args.ref)
         if args.path:
@@ -146,13 +182,46 @@ def setup(api: ExtensionAPI) -> None:
         bad = _bad_paths(args.paths)
         if bad:
             return ToolResult.error(bad)
-        sensitive = [path for path in args.paths if _SENSITIVE.search(path.replace("\\", "/"))]
+        sensitive = _sensitive_in(args.paths)
         if sensitive:
             return ToolResult.error(f"拒绝提交疑似密钥文件: {', '.join(sensitive)}")
+        if args.paths and args.all:
+            return ToolResult.error("paths 与 all=true 不能同时使用：提交集合必须明确")
         if args.paths:
             code, out = await _git(ctx, "add", "--", *args.paths)
             if code != 0:
                 return ToolResult.error(f"git add 失败: {out}")
+        # 查实际将要提交的集合，而不是只信 paths 声明：预先暂存的文件、
+        # 目录展开、all 模式都会把未声明文件带进提交
+        if args.all:
+            actual = await _changed_files(ctx, "diff", "--name-only", "HEAD")
+            if not actual:
+                actual = await _changed_files(ctx, "diff", "--cached", "--name-only")
+        else:
+            actual = await _changed_files(ctx, "diff", "--cached", "--name-only")
+        if not actual:
+            return ToolResult.error(
+                "没有可提交的改动：用 paths 指定文件，或先 git add"
+            )
+        sensitive = _sensitive_in(actual)
+        if sensitive:
+            return ToolResult.error(
+                f"拒绝提交：实际提交集合包含疑似密钥文件 {', '.join(sensitive)}"
+                "（请先 git restore --staged 移出暂存区）"
+            )
+        if args.paths:
+            declared = {path.replace("\\", "/").rstrip("/") for path in args.paths}
+            extra = [
+                path for path in actual
+                if path not in declared
+                and not any(path.startswith(item + "/") for item in declared)
+            ]
+            if extra:
+                return ToolResult.error(
+                    "暂存区里还有 paths 之外的文件会被一并提交，已拒绝："
+                    + ", ".join(extra[:10])
+                    + "（请先 git restore --staged 移出，或把它们加入 paths）"
+                )
         argv = ["commit", "-m", args.message]
         if args.all:
             argv.insert(1, "--all")
@@ -164,8 +233,22 @@ def setup(api: ExtensionAPI) -> None:
             elif "nothing to commit" in out or "no changes added" in out:
                 hint = "（没有可提交的改动：用 paths 指定文件，或先 git add）"
             return ToolResult.error(f"git commit 失败{hint}: {_clip(out, 3000)}")
+        # 提交后复检实际集合（钩子等可能改动暂存内容）：发现密钥文件
+        # 立即软回退本次提交（保留工作区与暂存区），不让它留在历史里
+        committed = await _changed_files(
+            ctx, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "HEAD"
+        )
+        leaked = _sensitive_in(committed)
+        if leaked:
+            await _git(ctx, "reset", "--soft", "HEAD~1")
+            return ToolResult.error(
+                f"提交后复检发现疑似密钥文件 {', '.join(leaked)}，已软回退本次提交"
+            )
         _, head = await _git(ctx, "log", "-1", "--pretty=format:%h %s")
-        return ToolResult(content=f"已提交 {head}\n{_clip(out, 3000)}", details={"commit": head.split(" ", 1)[0]})
+        return ToolResult(
+            content=f"已提交 {head}\n{_clip(out, 3000)}",
+            details={"commit": head.split(" ", 1)[0], "files": committed},
+        )
 
     async def git_branch(ctx, args: BranchIn) -> ToolResult:
         if args.action == "list":
@@ -174,7 +257,7 @@ def setup(api: ExtensionAPI) -> None:
         if not _BRANCH.match(args.name):
             return ToolResult.error(f"非法分支名: {args.name!r}")
         if args.action == "create":
-            if args.start_point and not _REF.match(args.start_point):
+            if args.start_point and not _valid_ref(args.start_point):
                 return ToolResult.error(f"非法起点: {args.start_point}")
             argv = ["switch", "-c", args.name] + ([args.start_point] if args.start_point else [])
         else:
@@ -224,6 +307,7 @@ def setup(api: ExtensionAPI) -> None:
                 capabilities=frozenset({"exec:git"}),
                 timeout_s=150.0,
                 concurrency_safe=read_only,
+                safe_readonly=read_only,
                 expose=expose,
             )
         )
