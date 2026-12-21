@@ -29,7 +29,7 @@ htmlcov/
 logs/
 *.log
 output/
-# docs/ 为公开文档（ARCHITECTURE/ADR 索引/runbook），纳入版本管理
+docs/
 .screenshots/
 *.tmp
 *.bak

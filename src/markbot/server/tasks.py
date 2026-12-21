@@ -144,12 +144,15 @@ class TaskManager:
         token: str = "",
         cancel: Callable[[str], bool] | None = None,
         deliver: Callable[[dict[str, str], str], bool] | None = None,
+        show_progress: bool = True,
     ) -> None:
         self.dir = Path(home) / "tasks"
         self._runner = runner
         self._token = token
         self._cancel_session = cancel
         self._deliver = deliver or self._post_notify
+        # [ui].show_progress：关闭时仍维护任务元数据供 /status 查询，但不推送 progress 事件
+        self._show_progress = bool(show_progress)
         self._cond = threading.Condition()
         self._records: dict[str, TaskRecord] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
@@ -287,16 +290,17 @@ class TaskManager:
                     if record.current_tool:
                         text += f" · {record.current_tool}"
                     text += f" · 已用 {elapsed:g}s"
-                self._emit(
-                    task_id,
-                    {
-                        "type": "progress",
-                        "steps": record.steps,
-                        "current_tool": record.current_tool,
-                        "elapsed_s": elapsed,
-                        "text": text,
-                    },
-                )
+                if self._show_progress:
+                    self._emit(
+                        task_id,
+                        {
+                            "type": "progress",
+                            "steps": record.steps,
+                            "current_tool": record.current_tool,
+                            "elapsed_s": elapsed,
+                            "text": text,
+                        },
+                    )
 
         try:
             result = self._runner(record, args, on_delta, on_event)

@@ -415,7 +415,7 @@ trust_repo_from_git = false    # 仓库内置包不靠 git 提交状态自动信
 # EXAMPLE_KEY = "env:EXAMPLE_KEY"
 
 [ui]
-show_progress = true           # 交互模式下显示模型请求/工具调用等过程提示
+show_progress = true           # 是否推送过程提示（CLI 交互与渠道进度）；false 只看最终答案
 
 # 按日期写入 ~/.markbot/logs/{runtime,interaction}/YYYY-MM-DD.md
 [logging]

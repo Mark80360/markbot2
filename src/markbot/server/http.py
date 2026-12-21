@@ -1168,7 +1168,13 @@ def _assemble(kernel: Kernel, auth_token: str) -> _ServerDeps:
             on_start=args.get("_on_start"),
         )
 
-    tasks = TaskManager(kernel.home, task_runner, token=auth_token, cancel=kernel.cancel)
+    tasks = TaskManager(
+        kernel.home,
+        task_runner,
+        token=auth_token,
+        cancel=kernel.cancel,
+        show_progress=kernel.config.ui.show_progress,
+    )
     # 统一命令层：/stop、/status、/btw 等会话控制由这里实现，渠道只负责转发
     commands = SessionCommands(kernel, tasks)
     alerts = _Alerts(auth_token, tasks._post_notify)

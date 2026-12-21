@@ -244,7 +244,7 @@ allow_project_packages = false # 开启后才加载 <project>/.markbot/
 # EXAMPLE_KEY = "env:EXAMPLE_KEY"
 
 [ui]
-show_progress = true           # 交互模式显示过程提示，false 则只看最终答案
+show_progress = true           # 显示过程提示（CLI 交互/渠道进度），false 则只看最终答案
 
 [logging]
 enabled = true                 # 总开关

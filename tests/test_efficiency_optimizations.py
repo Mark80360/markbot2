@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -254,6 +255,45 @@ def test_task_manager_forwards_progress_event(tmp_path):
     assert progress[0]["current_tool"] == "echo"
     assert "第 2 步" in progress[0]["text"]
     assert manager.get(record.task_id).steps == 2
+
+
+def test_task_manager_hides_progress_but_keeps_status_when_disabled(tmp_path):
+    from markbot.server.tasks import TaskManager
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(record, args, on_delta, on_event):
+        on_delta("答案")
+        on_event(SimpleNamespace(type="progress", data={"step": 3, "tool": "echo"}))
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(
+            text="完成", stopped_reason="completed", error=None, session_id=record.session_id
+        )
+
+    manager = TaskManager(tmp_path / "home", runner, show_progress=False)
+    record = manager.submit(prompt="做", session_id="sess_q")
+    assert started.wait(5)
+    try:
+        # 过程事件不推送，但任务元数据继续更新，/status 仍可看到步数与当前工具
+        current = manager.get(record.task_id)
+        assert current.steps == 3
+        assert current.current_tool == "echo"
+    finally:
+        release.set()
+    collected: list = []
+    after = 0
+    for _ in range(20):
+        payload = manager.events(record.task_id, after=after, wait_s=1)
+        collected.extend(payload["events"])
+        after = payload["next"]
+        if any(event["type"] == "done" for event in collected):
+            break
+    assert not [event for event in collected if event["type"] == "progress"]
+    assert any(event["type"] == "delta" and event["text"] == "答案" for event in collected)
+    assert any(event["type"] == "done" for event in collected)
+    assert manager.get(record.task_id).steps == 3
 
 
 def test_feishu_stream_card_shows_status_before_text(tmp_path, monkeypatch):
