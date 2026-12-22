@@ -145,6 +145,19 @@ markbot init --force --profile unrestricted # 显式换到最宽松档位（不�
 再用 `--profile trusted` / `--profile unrestricted` 放宽；受保护目录与能力上限这类
 硬性拒绝在任何档位都生效。
 
+初始化后要调整模型服务、权限档位或飞书/微信渠道，运行 `markbot config` 打开终端向导：
+支持方向键选择、Enter 确认、←/Esc 返回；所有改动先留在草稿里，确认摘要后再保存或放弃。
+提供“快速配置”（模型服务 + 权限档位）与“高级配置”（模型参数、权限与命令放行、飞书/微信
+渠道、界面与日志），密钥输入不回显，只写入 `secrets.toml`（0600）；更新时保留
+`config.toml` 里的其它配置与注释。保存后会检查 gateway / 服务状态，询问是否立即重启让配置
+生效（`--restart` / `--no-restart` 可跳过询问；带
+`--provider/--model/--base-url/--api-key/--profile` 参数时非交互直接更新）：
+
+```bash
+markbot config                                  # 交互式配置向导
+markbot config --model deepseek-chat --profile standard
+```
+
 首次使用建议：
 
 ```bash
@@ -158,8 +171,9 @@ markbot packages               # 查看分发包与信任状态
 | 命令 | 作用 |
 |---|---|
 | `markbot init [--force] [--home DIR] [--provider P] [--model M] [--base-url URL] [--api-key KEY] [--profile 档位]` | 初始化 `~/.markbot`：生成配置（默认 `standard` 档位）、密钥文件、信任表与目录；终端里向导填模型服务 |
+| `markbot config [--home DIR] [--restart\|--no-restart] [--provider P] [--model M] [--base-url URL] [--api-key KEY] [--profile 档位]` | 配置向导：交互更新模型服务、权限档位与渠道；保存后引导/自动重启 gateway 或 systemd 服务让配置生效 |
 | `markbot "<prompt>"` | 一次性执行请求 |
-| `markbot chat` | 交互式会话；同一 session 保留多轮上下文，`/new` 开新会话 |
+| `markbot chat` | 交互式会话；同一 session 保留多轮上下文，`/new` 开新会话；支持输入历史、Tab 补全命令/技能、Alt+Enter/Shift+Enter 换行、Markdown 渲染与底部状态栏 |
 | `markbot selftest [--inject-failure <pkg>]` | 自检与故障注入隔离验证 |
 | `markbot doctor [--validate] [--learned-paths]` | 诊断、manifest/能力校验、学习层越界检查 |
 | `markbot skills` | 列出技能索引 |
@@ -732,7 +746,7 @@ shell 与提权（`sh`/`bash`/`eval`/`sudo`…）、命令替换（`$()`、反�
 ```toml
 [permissions]
 os_sandbox = "macos"   # 命令经 sandbox-exec 执行，受保护目录（home、学习层、配置）禁止读写
-```路径越界一律拒绝；能力声明语法：
+路径越界一律拒绝；能力声明语法：
 
 ```text
 fs.read:<glob>   fs.write:<glob>   net:<host|*>   exec:<program|*>   secret:<name>   ui

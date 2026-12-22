@@ -16,6 +16,7 @@ from pathlib import Path
 from markbot import __version__
 from markbot.api import style
 from markbot.api.ui import ConsoleUI, NullUI
+from markbot.cli.config_cmd import config_command
 from markbot.cli.eval_cmd import eval_command
 from markbot.cli.gateway import gateway_command
 from markbot.cli.ops import backup_command, ensure_version_stamp, restore_command
@@ -71,7 +72,12 @@ HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kerne
 用法：
   markbot init [--force] [--home DIR] [--model M] [--base-url URL]
                [--provider P] [--api-key KEY] [--profile strict|standard|trusted|unrestricted]
-                                初始化 ~/.markbot（默认最宽松档位；终端里会向导填写模型服务）
+                                 初始化 ~/.markbot（默认最宽松档位；终端里会向导填写模型服务）
+  markbot config [--home DIR] [--restart|--no-restart]
+                 [--provider P] [--model M] [--base-url URL] [--api-key KEY]
+                 [--profile strict|standard|trusted|unrestricted]
+                                 配置向导：交互更新模型服务、权限档位与渠道配置；
+                                 保存后可引导重启 gateway / 服务让配置生效；也可带参数直接更新
   markbot "你的请求"            一次性执行
   markbot chat                  交互式会话（/help、/skill:<name>、/skills、/exit）
   markbot selftest              自检（含依赖方向与故障注入）
@@ -682,6 +688,7 @@ def cmd_init(argv: list[str]) -> int:
     ensure_version_stamp(home)
 
     print(f"MarkBot Home 已就绪: {home}")
+    print("提示：运行 `markbot config` 可打开交互式配置向导调整模型、权限与渠道")
     if base_url:
         print("下一步：markbot doctor 检查配置，或 markbot chat 开始对话")
     else:
@@ -699,11 +706,20 @@ def cmd_chat(argv: list[str]) -> int:
     except _UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    ui = ConsoleUI(interactive=True)
+    from markbot.cli import chat_ui
+
+    enhanced = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    rich_ui: chat_ui.ChatUI | None = chat_ui.ChatUI() if enhanced else None
+    ui: ConsoleUI = rich_ui if rich_ui is not None else ConsoleUI(interactive=True)
     kernel = _build(ui=ui, enforce_secrets=True)
     if kernel is None:
         return 2
-    _print_banner(kernel, project)
+    if rich_ui is not None:
+        chat_ui.print_banner(
+            rich_ui.console, kernel, project, err_console=rich_ui.err_console
+        )
+    else:
+        _print_banner(kernel, project)
     # 交互模式每次回合不归档；空闲线程负责把中途快照写入 sessions/
     run_lock = threading.Lock()
     if kernel.config.memory.enabled and kernel.config.memory.idle_archive_minutes > 0:
@@ -713,7 +729,15 @@ def cmd_chat(argv: list[str]) -> int:
             daemon=True,
             name="memory-idle-archive",
         ).start()
-    if ui.styled:
+    prompt_session = None
+    if rich_ui is not None:
+        chat_ui.print_hints(rich_ui.console)
+        prompt_session = chat_ui.build_prompt_session(
+            history_path=Path(kernel.home) / "chat_history.txt",
+            skill_names=lambda: [meta.name for meta in kernel.runtime.skills.all()],
+            toolbar=chat_ui.make_toolbar(kernel, project),
+        )
+    elif ui.styled:
         hints = (
             ("/help", "全部命令"),
             ("/new", "新会话"),
@@ -731,57 +755,111 @@ def cmd_chat(argv: list[str]) -> int:
             "/skills 查看技能，/skill:<name> [补充] 直接使用技能。"
         )
     while True:
-        prompt = style.paint("\nYou > ", "bold", "cyan") if ui.styled else "\nYou > "
-        try:
-            line = input(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+        if prompt_session is not None:
+            try:
+                line = prompt_session.prompt()
+            except EOFError:
+                if rich_ui is not None:
+                    rich_ui.console.print()
+                else:
+                    print()
+                break
+            except KeyboardInterrupt:
+                if rich_ui is not None:
+                    rich_ui.console.print(
+                        "[dim]已取消当前输入（/exit 或 Ctrl+D 退出）[/]"
+                    )
+                else:
+                    print("已取消当前输入（/exit 或 Ctrl+D 退出）")
+                continue
+        else:
+            prompt = (
+                style.paint("\n\nYou > ", "bold", "cyan") if ui.styled else "\n\nYou > "
+            )
+            try:
+                line = input(prompt).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
         if not line:
             continue
         if line in {"/exit", "/quit"}:
             break
         if line == "/help":
-            _print_chat_help()
+            if rich_ui is not None:
+                chat_ui.print_chat_help(rich_ui.console)
+            else:
+                _print_chat_help()
             continue
         if line == "/new":
             with run_lock:
                 asyncio.run(kernel.end_session())
-            print("已结束当前会话，下一条输入将开启新会话。")
+            if rich_ui is not None:
+                rich_ui.console.print(
+                    "[green]✓[/] 已结束当前会话，下一条输入将开启新会话。"
+                )
+            else:
+                print("已结束当前会话，下一条输入将开启新会话。")
             continue
         if line == "/session":
-            print(f"session: {kernel.session.id if kernel.session else '(未开始)'}")
+            if rich_ui is not None:
+                chat_ui.print_session(rich_ui.console, kernel, project)
+            else:
+                print(f"session: {kernel.session.id if kernel.session else '(未开始)'}")
             continue
         if line == "/skills":
             metas = kernel.runtime.skills.all()
-            if not metas:
-                print("（无技能）")
-            for rendered in _skill_lines(metas, show_path=False):
-                print(rendered)
+            if rich_ui is not None:
+                chat_ui.print_skills(rich_ui.console, metas)
+            else:
+                if not metas:
+                    print("（无技能）")
+                for rendered in _skill_lines(metas, show_path=False):
+                    print(rendered)
             continue
-        ui.status("思考中…")
-        started = time.monotonic()
-        if line.startswith("/skill:"):
-            body = line[len("/skill:") :]
-            name, _, extra = body.partition(" ")
-            with run_lock:
-                result = asyncio.run(kernel.run_skill(name, extra.strip()))
+        if rich_ui is not None:
+            rich_ui.start_thinking("思考中…")
         else:
-            with run_lock:
-                result = asyncio.run(kernel.run(line, archive=False, project=project))
+            ui.status("思考中…")
+        started = time.monotonic()
+        try:
+            if line.startswith("/skill:"):
+                body = line[len("/skill:") :]
+                name, _, extra = body.partition(" ")
+                with run_lock:
+                    result = asyncio.run(kernel.run_skill(name, extra.strip()))
+            else:
+                with run_lock:
+                    result = asyncio.run(kernel.run(line, archive=False, project=project))
+        finally:
+            if rich_ui is not None:
+                rich_ui.stop_thinking()
         elapsed = time.monotonic() - started
         if result.error:
-            print(f"error: {result.error}", file=sys.stderr)
+            if rich_ui is not None:
+                rich_ui.error(result.error)
+            else:
+                print(f"error: {result.error}", file=sys.stderr)
         if result.text:
-
-            # cyan 换成 橘色
-            label = style.paint("MarkBot >", "orange", "bold") if ui.styled else "MarkBot >"
-            # 单独一行标出模型回答；正文仍从行首开始，方便整段复制。
-            print(f"\n{label}")
-            print(result.text)
+            if rich_ui is not None:
+                chat_ui.print_response(rich_ui.console, result.text)
+            else:
+                # cyan 换成 橘色
+                label = (
+                    style.paint("MarkBot >", "orange", "bold")
+                    if ui.styled
+                    else "MarkBot >"
+                )
+                # 单独一行标出模型回答；正文仍从行首开始，方便整段复制。
+                print(f"\n{label}")
+                print(result.text)
         if not result.error:
             # 关掉 [ui] show_progress 时保持安静：既不要过程提示，也不要回合摘要。
-            _print_turn_footer(result, elapsed, ui.styled and ui.show_status)
+            if rich_ui is not None:
+                if rich_ui.styled and rich_ui.show_status:
+                    chat_ui.print_turn_footer(rich_ui.console, result, elapsed)
+            else:
+                _print_turn_footer(result, elapsed, ui.styled and ui.show_status)
     with run_lock:
         asyncio.run(kernel.shutdown())
     return 0
@@ -1554,6 +1632,7 @@ def cmd_serve(argv: list[str]) -> int:
 
 COMMANDS = {
     "init": cmd_init,
+    "config": config_command,
     "chat": cmd_chat,
     "selftest": cmd_selftest,
     "doctor": cmd_doctor,
@@ -1612,7 +1691,14 @@ def main(argv: list[str] | None = None) -> int:
     if result.error:
         print(f"error: {result.error}", file=sys.stderr)
     if result.text:
-        print(result.text)
+        if sys.stdout.isatty() and style.enabled():
+            from rich.console import Console
+
+            from markbot.cli import chat_ui
+
+            chat_ui.print_response(Console(), result.text)
+        else:
+            print(result.text)
     return 0 if not result.error else 1
 
 

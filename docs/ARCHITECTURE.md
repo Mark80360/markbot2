@@ -29,8 +29,9 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
   负责装配并启动 cron 调度器（只允许 `server -> cron`，`tests/test_dependencies.py`
   守这条边）。
 - `src/markbot/cron/`：定时任务定义、调度与执行；不得反向 import `server`。
-- `src/markbot/cli/`：只解析参数（chat / serve / gateway / eval / optimize /
-  trust / doctor 等子命令）。
+- `src/markbot/cli/`：解析参数与交互终端（chat / serve / gateway / eval / optimize /
+  trust / doctor / config 等子命令；`config` 是 rich+questionary 配置向导，
+  `chat` 使用 prompt_toolkit 输入与 rich 渲染，非 TTY 时退回纯文本）。
 - `src/markbot/optimizer/`：离线优化器，读已完成会话产出提示词与技能候选；
   候选通过回归评测门禁才晋升到学习层，晋升有快照、可回滚（`markbot rollback`）。
 - `src/markbot/memory/`：长期记忆库层（存储、检索、整理）。
