@@ -253,6 +253,36 @@ def test_file_outline(root):
     assert "class B" in ts.content and "const go" in ts.content
 
 
+def test_grep_search_allows_carve_out_dirs(root, tmp_path):
+    home = tmp_path.resolve() / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "note.txt").write_text("needle here\n", encoding="utf-8")
+    session_id = "sess_test"
+    scratch = home / "sessions" / session_id / "scratch"
+    scratch.mkdir(parents=True)
+    (scratch / "tmp.txt").write_text("needle scratch\n", encoding="utf-8")
+    spill = home / "sessions" / session_id / "files"
+    spill.mkdir(parents=True)
+    (spill / "big.txt").write_text("needle spill\n", encoding="utf-8")
+    (grep,) = _tools(search, "grep_search")
+    ctx = _ctx(root, home=home, session=Session(session_id))
+
+    for directory, expected in (
+        (workspace, "note.txt"),
+        (scratch, "tmp.txt"),
+        (spill, "big.txt"),
+    ):
+        result = _call(grep, ctx, pattern="needle", path=str(directory))
+        assert not result.is_error, result.content
+        assert expected in result.content
+
+    outline = _call(
+        _tools(search, "file_outline")[0], ctx, path=str(workspace / "note.txt")
+    )
+    assert not outline.is_error, outline.content
+
+
 # ===================================================================== 后台进程
 
 

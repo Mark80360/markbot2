@@ -275,6 +275,18 @@ EXPLORE_REMINDER = (
     "已有足够信息就收尾回复，不要再反复换参数重试。"
 )
 
+# 连续权限拒绝触发护栏后，把拒绝详情交给模型生成面向用户的说明（不再直接抛原始报错）
+DENIAL_STOP_PROMPT = (
+    "[系统提醒] 本回合已连续 {streak} 次工具调用被权限策略拒绝，系统已停止继续调用工具。\n"
+    "被拒绝的调用及原因：\n{details}\n\n"
+    "请不要调用任何工具，直接用简洁、友好的中文向用户说明：\n"
+    "1. 刚才想做什么、哪些操作被权限策略拦下了；\n"
+    "2. 为什么会被拒绝（把错误原因转述成用户能懂的话）；\n"
+    "3. 用户可以如何调整请求、补充信息或修改权限后再继续。\n"
+    "不要假装操作成功，也不要直接复述原始技术报错；直接给出最终回复。"
+)
+DENIAL_STOP_ERROR = "连续多次尝试调用工具都被权限策略拒绝，已停止本次操作"
+
 _FINISH_NOTICES = {
     "content_filter": ("filtered", "本次回复被上游内容过滤中止。"),
     "refusal": ("refusal", "模型拒绝了本次请求。"),
@@ -628,6 +640,7 @@ class AgentLoop:
         last_usage: dict[str, int] = {}
         call_signatures: dict[tuple[str, str], int] = {}
         denial_streak = 0
+        denied_calls: list[dict[str, str]] = []
         reminded = False
         verify_attempts = 0
         eff_cfg = getattr(self._cfg, "efficiency", None)
@@ -944,6 +957,10 @@ class AgentLoop:
                     raise
                 results = self._finalize_tool_slots(slots)
                 results = self._spill_large_results(session, reply.tool_calls, results)
+                # 在去重前记录拒绝详情：去重会把重复结果替换成引用标记，丢掉拒绝原因
+                denial_streak, denied_calls = self._track_denials(
+                    denial_streak, denied_calls, reply.tool_calls, results
+                )
                 if eff_enabled and getattr(eff_cfg, "dedupe_enabled", True):
                     outcome = dedupe_results(
                         results, ids=[c.id for c in reply.tool_calls], seen=dedupe_seen,
@@ -981,7 +998,6 @@ class AgentLoop:
                             session_id=session.id, usage=last_usage,
                         )
                         break
-                denial_streak = self._update_denials(denial_streak, results)
                 names = {str(call.name) for call in reply.tool_calls}
                 if len(names) == 1:
                     only = next(iter(names))
@@ -1014,18 +1030,28 @@ class AgentLoop:
                         f"提醒：已连续 {same_tool_streak} 步调用 {last_tool_name}，注意及时收尾"
                     )
                 if denial_streak >= self._cfg.permission_denial_limit:
-                    result = TurnResult(
-                        tool_calls=tool_calls_made,
-                        stopped_reason="guarded",
-                        error=f"连续 {denial_streak} 次工具调用被拒绝，已停止",
-                        session_id=session.id,
-                        usage=last_usage,
-                    )
                     self._log(
                         "WARN",
                         "连续权限拒绝达到上限",
                         session=session.id,
                         streak=denial_streak,
+                    )
+                    self._status("连续权限拒绝达到上限，正在向用户说明原因")
+                    text, last_usage = await self._summarize_denial_stop(
+                        session,
+                        streak=denial_streak,
+                        denied=list(denied_calls),
+                        last_usage=last_usage,
+                        deliver=deliver if on_delta is not None else None,
+                        delivered=delivered,
+                    )
+                    result = TurnResult(
+                        text=text,
+                        tool_calls=tool_calls_made,
+                        stopped_reason="guarded",
+                        error=DENIAL_STOP_ERROR,
+                        session_id=session.id,
+                        usage=last_usage,
                     )
                     break
             else:
@@ -1172,10 +1198,98 @@ class AgentLoop:
                 abandoned.append({"tool": tool_name, "reason": reason, "at": time.time()})
 
     @staticmethod
-    def _update_denials(streak: int, results: list[ToolResult]) -> int:
-        for result in results:
-            streak = streak + 1 if result.details.get("denied") else 0
-        return streak
+    def _track_denials(
+        streak: int,
+        denied: list[dict[str, str]],
+        calls: list[Any],
+        results: list[ToolResult],
+    ) -> tuple[int, list[dict[str, str]]]:
+        """更新连续拒绝计数，并保留最近连续被拒调用的工具名/参数/原因。"""
+        for call, result in zip(calls, results):
+            if not result.details.get("denied"):
+                streak = 0
+                denied.clear()
+                continue
+            streak += 1
+            args = json.dumps(call.args or {}, ensure_ascii=False)
+            if len(args) > 200:
+                args = args[:200] + "…"
+            reason = str(result.content or "").strip()
+            if len(reason) > 400:
+                reason = reason[:400] + "…"
+            denied.append({
+                "tool": str(call.name),
+                "args": redact_known(args),
+                "reason": redact_known(reason),
+            })
+        return streak, denied
+
+    @staticmethod
+    def _denial_fallback_text(streak: int, denied: list[dict[str, str]]) -> str:
+        """模型侧说明生成失败时的确定性兜底文案（仍比原始报错友好）。"""
+        lines = [
+            f"抱歉，我连续 {streak} 次尝试调用工具都被权限策略拒绝了，所以这次没法继续完成。"
+        ]
+        names = list(dict.fromkeys(
+            str(item.get("tool") or "").strip()
+            for item in denied
+            if str(item.get("tool") or "").strip()
+        ))
+        if names:
+            lines.append("被拒绝的工具调用：" + "、".join(names[:8]) + "。")
+        lines.append(
+            "可能是请求的操作超出了当前工作区或权限策略允许的范围"
+            "（例如访问受保护目录、执行未授权命令），或需要确认/授权后才能进行。"
+            "可以缩小范围、换一种方式，或在配置中调整权限后再试。"
+        )
+        return "\n".join(lines)
+
+    async def _summarize_denial_stop(
+        self,
+        session: Any,
+        *,
+        streak: int,
+        denied: list[dict[str, str]],
+        last_usage: dict[str, Any],
+        deliver: Any = None,
+        delivered: list[str] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """连续权限拒绝后，让模型基于拒绝详情向用户解释发生了什么。"""
+        details = "\n".join(
+            f"- {item.get('tool') or '工具'}"
+            + (f"({item['args']})" if item.get("args") else "")
+            + f"：{item.get('reason') or '被权限策略拒绝'}"
+            for item in denied[-10:]
+        ) or "- 被权限策略拒绝"
+        prompt = DENIAL_STOP_PROMPT.format(streak=streak, details=details)
+        stream = (
+            self._step_stream(deliver, delivered)
+            if deliver is not None and delivered is not None
+            else None
+        )
+        try:
+            session.append_user(prompt)
+            # 不再下发工具 schema：只用一次不调用工具的模型请求生成最终说明
+            payload = await self._context.build(session, [])
+            reply = await self._complete(payload, session.id, stream)
+        except Exception as exc:  # noqa: BLE001 - 说明生成失败时退回友好兜底文案
+            self._log(
+                "WARN",
+                "连续权限拒绝后生成用户说明失败",
+                session=session.id,
+                error=describe_error(exc)[:200],
+            )
+            text = self._denial_fallback_text(streak, denied)
+            session.append_assistant(text)
+            return text, last_usage
+        if self._logs:
+            self._logs.exchange(session.id, _log_payload(payload), reply)
+        text = reply.text.strip()
+        if not text:
+            text = self._denial_fallback_text(streak, denied)
+        # 不带 native_blocks：万一模型仍返回 tool_use 块，也不会在下轮留下无配对的调用
+        session.append_assistant(text)
+        return text, dict(reply.usage or {})
 
     def _log(self, level: str, message: str, **fields: Any) -> None:
         if self._logs:

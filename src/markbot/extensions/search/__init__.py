@@ -69,21 +69,34 @@ def _protected(ctx, path: Path) -> bool:
 
 
 def _outside_workspace(ctx, path: Path) -> bool:
-    """解析后路径是否在工作区与额外可读目录之外（符号链接逃逸判定）。"""
+    """解析后路径是否在工作区与守卫开放的例外目录之外（符号链接逃逸判定）。
+
+    例外目录包括可写工作区（``<home>/workspace``）、会话 scratch 与超限结果落盘目录；
+    直接复用 ``guard.denial``/``carve_out``，避免这里自己维护一份不完整的白名单。
+    """
     root = getattr(ctx.env, "root", None)
     if root is None:
         return False
     resolved = path.resolve() if hasattr(path, "resolve") else path
-    roots = [Path(root).resolve()]
     guard = getattr(ctx.env, "guard", None)
-    for item in getattr(guard, "readable", None) or []:
-        roots.append(Path(item).resolve())
-    for base in roots:
+    denial = getattr(guard, "denial", None)
+    if callable(denial):
         try:
-            resolved.relative_to(base)
-            return False
-        except ValueError:
-            continue
+            return denial(resolved, write=False) is not None
+        except Exception:  # noqa: BLE001 - 判定失败按越界处理
+            return True
+    try:
+        resolved.relative_to(Path(root).resolve())
+        return False
+    except ValueError:
+        pass
+    for attr in ("writable", "readable"):
+        for item in getattr(guard, attr, None) or []:
+            try:
+                resolved.relative_to(Path(item).resolve())
+                return False
+            except ValueError:
+                continue
     return True
 
 
