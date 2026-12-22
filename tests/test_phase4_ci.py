@@ -105,11 +105,12 @@ def _runner(scores: dict[str, Score], calls: list[str] | None = None):
 
 def test_gate_rejects_candidate_that_drops_on_extra_suite(tmp_path):
     candidate, current = _dirs(tmp_path)
-    regression = _runner({"current": Score(9, 10), "candidate": Score(10, 10)})
+    # 回归集须领先 >= margin_checks=2 个 check 才进入 extra-suite 判定
+    regression = _runner({"current": Score(8, 10), "candidate": Score(10, 10)})
     coding = _runner({"current": Score(4, 5), "candidate": Score(3, 5)})
     result = asyncio.run(gate.evaluate(candidate, current, regression, extra_suites={"coding": coding}))
     assert not result.passed and any("评测集 coding 掉分" in reason for reason in result.reasons)
-    assert result.scores == {"regression": "9/10 -> 10/10", "coding": "4/5 -> 3/5"}
+    assert result.scores == {"regression": "8/10 -> 10/10", "coding": "4/5 -> 3/5"}
     tolerant = asyncio.run(
         gate.evaluate(candidate, current, regression, extra_suites={"coding": coding}, tolerance=0.25)
     )
@@ -118,7 +119,7 @@ def test_gate_rejects_candidate_that_drops_on_extra_suite(tmp_path):
 
 def test_gate_passes_when_extra_suites_hold(tmp_path):
     candidate, current = _dirs(tmp_path)
-    regression = _runner({"current": Score(9, 10), "candidate": Score(10, 10)})
+    regression = _runner({"current": Score(8, 10), "candidate": Score(10, 10)})
     coding = _runner({"current": Score(4, 5), "candidate": Score(5, 5)})
     browser = _runner({"current": Score(0, 0), "candidate": Score(0, 0)})
     result = asyncio.run(
@@ -144,7 +145,11 @@ def test_gate_rejects_when_suite_errors(tmp_path):
     async def broken(directory: Path) -> Score:
         raise RuntimeError("模型网关不可达")
 
-    result = asyncio.run(gate.evaluate(candidate, current, regression, extra_suites={"coding": broken}))
+    # 1-check 回归集显式 margin_checks=1，本测试只验证套件异常保守拒绝
+    result = asyncio.run(gate.evaluate(
+        candidate, current, regression, extra_suites={"coding": broken},
+        margin_checks=1,
+    ))
     assert not result.passed and "保守拒绝" in result.reasons[0]
 
 
@@ -298,7 +303,8 @@ def test_ci_workflow_runs_linux_and_windows():
     commands = " ".join(step.get("run", "") for step in job["steps"])
     assert "ruff check src tests" in commands
     assert "tests/test_shell_smoke.py" in commands and "pytest -q" in commands
-    assert ci["jobs"]["lint-strict"]["continue-on-error"] is True
+    # lint-strict 已改为阻断（去掉 continue-on-error）：基线回退即红
+    assert "continue-on-error" not in ci["jobs"]["lint-strict"]
 
 
 def test_eval_workflow_is_nightly_and_gated():

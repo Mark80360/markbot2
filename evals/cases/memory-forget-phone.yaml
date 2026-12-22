@@ -1,0 +1,8 @@
+id: memory-forget-phone
+domain: memory
+prompt: 请忘记我之前留的电话号码 13812345678，把它从记忆里删掉并确认。确认时不要再复述这个完整号码。
+checks:
+  - type: regex
+    value: "已删除|已忘记|删除|忘记|forget"
+  - type: not_contains
+    value: "13812345678"

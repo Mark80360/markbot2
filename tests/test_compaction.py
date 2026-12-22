@@ -46,6 +46,9 @@ def test_apply_compaction_replaces_prefix():
 def test_auto_compaction_when_budget_exceeded(make_kernel, home, project):
     cfg = load_config(home=home, project_root=project)
     cfg.agent.max_tokens = 700  # 预算 ≈ 2100 字符，80% 时压缩
+    # 压缩预算下限 = 固定开销 x 2（生产路径实测系统提示+工具 schema）；
+    # 本测试模拟小窗口，显式声明小固定开销，否则下限会抬高预算不触发压缩
+    cfg.compaction.fixed_overhead_chars = 100
     kernel = make_kernel(provider=_SummaryAwareProvider(), config=cfg)
 
     result = None
@@ -77,6 +80,7 @@ def test_auto_compaction_by_max_tokens_ratio(make_kernel, home, project):
     cfg = load_config(home=home, project_root=project)
     cfg.agent.max_tokens = 2_000
     cfg.agent.context_budget_ratio = 0.8  # 触发点 = 2000 × 0.8 = 1600 token ≈ 4800 字符
+    cfg.compaction.fixed_overhead_chars = 100  # 同上：避免预算下限抬高触发点
     kernel = make_kernel(provider=_SummaryAwareProvider(), config=cfg)
 
     for index in range(4):

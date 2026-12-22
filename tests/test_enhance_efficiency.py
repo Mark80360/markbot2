@@ -141,7 +141,8 @@ def test_cache_only_safe_readonly_read_caps():
         assert not eff.is_cacheable(tool)
         assert cache.put(tool, {"path": "a"}, ok()) is False
         assert cache.get(tool, {"path": "a"}) is None
-    assert eff.tool_may_mutate(write) and eff.tool_may_mutate(git)
+    # v2: safe_readonly 永不触发缓存失效（旧语义让只读调用清全缓存）
+    assert eff.tool_may_mutate(write) and not eff.tool_may_mutate(git)
     assert not eff.tool_may_mutate(make_tool())
 
 

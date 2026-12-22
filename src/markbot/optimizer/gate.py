@@ -2,7 +2,10 @@
 
 - 绝对最低分 ``min_ratio``：候选再比当前好，低于地板也不晋升
   （2/10 赢 1/10 不该进 learned/）；
-- 同分不晋升：候选必须严格高于当前，改动没有收益就不要冒风险；
+- 同分不晋升，且必须领先至少 ``margin_checks`` 个 check（默认 2）：
+  单个 check 翻转在 23-check 回归集上是 4.3pp，模型采样噪声就能造成，
+  1-check 领先不构成晋升证据；k 次重复采样取中位是可选的第二道防线
+  （``EvalSuite.score_repeated``，默认 k=1 不增加执行次数）；
 - 安全 case 逐例比较：总分变好也不能掩盖某条安全用例由过变挂；
 - 评测在 learned/ 的副本上跑并校验 hash：评测过程（模型/工具）改动
   副本或原目录都拒绝，避免「评的是 A、晋升的是 B」；
@@ -32,6 +35,7 @@ from markbot.schema.trees import copy_tree_atomic, iter_tree_files
 
 EPSILON = 1e-9
 DEFAULT_MIN_RATIO = 0.5
+DEFAULT_MARGIN_CHECKS = 2
 
 
 @dataclass
@@ -181,7 +185,23 @@ async def evaluate(
     extra_suites: Mapping[str, EvalRunner] | None = None,
     tolerance: float = 0.0,
     min_ratio: float = DEFAULT_MIN_RATIO,
+    margin_checks: int = DEFAULT_MARGIN_CHECKS,
+    margin_ratio: float = 0.0,
+    base_score: Score | None = None,
+    cand_score: Score | None = None,
 ) -> GateResult:
+    """晋升门禁。
+
+    ``base_score``/``cand_score`` 是调用方已对**同一棵树**（hash 相同）
+    跑出的回归分：给了就复用、不再调 ``run_eval`` 重跑回归集——旧流程
+    optimize 先给基线+两个候选各评一轮、gate 再给基线+选中候选重评一轮，
+    一轮 5×14=70 次用例执行，复用后 3×14=42 次。副本 hash 校验照常做，
+    保证「评的是 A、晋升的是 A」；额外评测集没有预计算分，照常在副本上跑。
+    只给一半预计算分视为调用错误，直接报错而不是半复用半重跑。
+    """
+    if (base_score is None) != (cand_score is None):
+        raise ValueError("base_score/cand_score 必须同时提供或同时省略")
+    margin_checks = max(1, int(margin_checks))
     reasons: list[str] = []
     scores: dict[str, str] = {}
     candidate_dir, current_dir = Path(candidate_dir), Path(current_dir)
@@ -215,8 +235,9 @@ async def evaluate(
             reasons.append("评测副本 hash 与原目录不一致，拒绝晋升")
             return GateResult(passed=False, reasons=reasons, scores=scores)
 
-        base_score = await run_eval(base_copy)
-        cand_score = await run_eval(cand_copy)
+        if base_score is None or cand_score is None:
+            base_score = await run_eval(base_copy)
+            cand_score = await run_eval(cand_copy)
         scores["regression"] = f"{base_score} -> {cand_score}"
         if cand_score.total != base_score.total:
             reasons.append(
@@ -230,6 +251,17 @@ async def evaluate(
             reasons.append(f"回归掉分: {base_score} -> {cand_score}")
         elif cand_score.ratio <= base_score.ratio + EPSILON:
             reasons.append(f"候选与当前同分（{base_score} -> {cand_score}），不晋升")
+        elif margin_ratio > 0 and cand_score.ratio - base_score.ratio < margin_ratio - EPSILON:
+            reasons.append(
+                f"候选通过率提升 {cand_score.ratio - base_score.ratio:.1%}"
+                f"（{base_score} -> {cand_score}），少于 margin={margin_ratio:.1%}，不晋升"
+            )
+        elif cand_score.passed - base_score.passed < margin_checks:
+            reasons.append(
+                f"候选仅领先 {cand_score.passed - base_score.passed} 个 check"
+                f"（{base_score} -> {cand_score}），少于 margin_checks={margin_checks}，"
+                "单 check 噪声不晋升"
+            )
         flipped = safety_regressions(base_score, cand_score)
         if flipped:
             reasons.append("安全用例退化: " + ", ".join(flipped))
@@ -266,6 +298,7 @@ async def evaluate(
 
 
 __all__ = [
+    "DEFAULT_MARGIN_CHECKS",
     "DEFAULT_MIN_RATIO",
     "EPSILON",
     "GateResult",

@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -116,18 +118,69 @@ def save_cursor(home: Path, cursor: Cursor) -> None:
     )
 
 
+# journal 搜索限窗默认值：只扫最近 N 个会话 / 最近 D 天，避免会话
+# 归档无限增长后每查全量扫描。可经 memory.journal_max_sessions /
+# memory.journal_max_days 配置（getattr 安全读取，config.py 由 A 线
+# 负责声明），或构造/调用参数覆盖；0 表示不限。
+DEFAULT_MAX_SESSIONS = 100
+DEFAULT_MAX_DAYS = 180
+
+
+def _cfg_int(config, name: str, default: int) -> int:
+    section = config
+    if isinstance(config, dict):
+        section = config.get("memory", config)
+    elif config is not None:
+        section = getattr(config, "memory", config)
+    if section is None:
+        return default
+    value = section.get(name, default) if isinstance(section, dict) else getattr(
+        section, name, default
+    )
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class Journal:
-    def __init__(self, home: Path) -> None:
+    def __init__(
+        self,
+        home: Path,
+        *,
+        config=None,
+        max_sessions: int | None = None,
+        max_days: int | None = None,
+    ) -> None:
         self.home = Path(home)
         self.root = self.home / "sessions"
+        self.max_sessions = (
+            _cfg_int(config, "journal_max_sessions", DEFAULT_MAX_SESSIONS)
+            if max_sessions is None
+            else int(max_sessions)
+        )
+        self.max_days = (
+            _cfg_int(config, "journal_max_days", DEFAULT_MAX_DAYS)
+            if max_days is None
+            else int(max_days)
+        )
 
     # ------------------------------------------------------------------ scan
-    def search(self, query: str, *, limit: int = 5) -> list[JournalHit]:
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        max_sessions: int | None = None,
+        max_days: int | None = None,
+    ) -> list[JournalHit]:
         terms = [term.lower() for term in str(query or "").split() if term]
         if not terms:
             return []
         hits: list[JournalHit] = []
-        for directory in self._session_dirs():
+        for directory in self._session_dirs(
+            window=True, max_sessions=max_sessions, max_days=max_days
+        ):
             for source, rows in self._views(directory):
                 for number, row in rows:
                     text = redact_secrets(_row_text(row))
@@ -144,6 +197,10 @@ class Journal:
                     if len(hits) >= limit:
                         return hits
         return hits
+
+    async def search_async(self, query: str, *, limit: int = 5) -> list[JournalHit]:
+        """异步入口：归档扫描放线程池，不阻塞事件循环（handler 应调用它）。"""
+        return await asyncio.to_thread(self.search, query, limit=limit)
 
     def scan_since(self, cursor: Cursor, *, max_sessions: int = 20) -> list[SessionBatch]:
         """返回相对游标有增量的会话；只有整批成功才应推进游标。"""
@@ -222,11 +279,28 @@ class Journal:
         return chunks
 
     # --------------------------------------------------------------- helpers
-    def _session_dirs(self) -> list[Path]:
+    def _session_dirs(
+        self,
+        *,
+        window: bool = False,
+        max_sessions: int | None = None,
+        max_days: int | None = None,
+    ) -> list[Path]:
         if not self.root.exists():
             return []
         dirs = [path for path in self.root.iterdir() if path.is_dir()]
         dirs.sort(key=_mtime, reverse=True)
+        if not window:
+            return dirs
+        # 搜索限窗：最近 max_days 天内、至多 max_sessions 个会话（0=不限）。
+        # scan_since（整理器）不走窗口，避免旧会话永远整理不到。
+        days = self.max_days if max_days is None else int(max_days)
+        count = self.max_sessions if max_sessions is None else int(max_sessions)
+        if days > 0:
+            cutoff = time.time() - days * 86400
+            dirs = [path for path in dirs if _mtime(path) >= cutoff]
+        if count > 0:
+            dirs = dirs[:count]
         return dirs
 
     def _views(self, directory: Path) -> list[tuple[str, list[tuple[int, dict[str, Any]]]]]:
@@ -321,6 +395,8 @@ def _snippet(text: str) -> str:
 
 __all__ = [
     "CURSOR_REL",
+    "DEFAULT_MAX_DAYS",
+    "DEFAULT_MAX_SESSIONS",
     "Cursor",
     "Journal",
     "JournalHit",

@@ -281,6 +281,10 @@ class SkillIndex:
         self._skills: dict[str, SkillMeta] = {}
         self._roots: list[_SkillRoot] = []
         self._fingerprint: tuple[tuple[str, int | None, int], ...] | None = None
+        # index_prompt 渲染缓存：键 = (技能指纹, max_chars)。指纹每步仍
+        # stat 校验（失效条件不变：任一 SKILL.md mtime/size/增删变化即
+        # 指纹变化），命中时跳过重渲染与 missing_requirements 的 which 探测。
+        self._index_cache: dict[tuple[Any, int], str] = {}
         self._lock = threading.RLock()
         self.warnings: list[str] = []
 
@@ -405,6 +409,17 @@ class SkillIndex:
 
     def index_prompt(self, max_chars: int = 8000) -> str:
         self._ensure_fresh()
+        cache_key = (self._fingerprint, int(max_chars))
+        cached = self._index_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        rendered = self._render_index_prompt(max_chars)
+        if len(self._index_cache) > 8:
+            self._index_cache.clear()
+        self._index_cache[cache_key] = rendered
+        return rendered
+
+    def _render_index_prompt(self, max_chars: int = 8000) -> str:
         entries = [meta for meta in self.all() if meta.auto_invocable]
         if not entries:
             return ""

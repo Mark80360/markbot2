@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from markbot.api.media import image_block
@@ -13,6 +14,7 @@ from markbot.kernel.providers.base import (
     ToolCall,
     make_tool_call,
     normalize_finish_reason,
+    unsupported_param,
 )
 from markbot.kernel.providers.http import (
     post_json,
@@ -21,6 +23,8 @@ from markbot.kernel.providers.http import (
     stream_sse,
     usage_items,
 )
+
+logger = logging.getLogger("markbot.provider")
 
 
 class OpenAICompatProvider:
@@ -50,10 +54,11 @@ class OpenAICompatProvider:
         self.parallel_tool_calls = bool(parallel_tool_calls)
         # 部分第三方兼容网关不认 stream_options；400 提到它时自动降级并记住
         self._stream_usage = True
+        # 网关不支持的参数（400 点名后剥离并记住）：set 经浅拷贝共享，
+        # 路由 apply_decision 拷贝 provider 后学到的禁用项仍回写到共享实例
+        self._disabled_params: set[str] = set()
 
-    async def complete(
-        self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
-    ) -> ModelReply:
+    def _build_body(self, payload: dict[str, Any]) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": _messages(payload),
@@ -73,64 +78,75 @@ class OpenAICompatProvider:
                 }
                 for tool in tools
             ]
-            if not self.parallel_tool_calls:
+            if not self.parallel_tool_calls \
+                    and "parallel_tool_calls" not in self._disabled_params:
                 body["parallel_tool_calls"] = False
-        if self.reasoning_effort:
+        if self.reasoning_effort and "reasoning_effort" not in self._disabled_params:
             body["reasoning_effort"] = self.reasoning_effort
+        return body
+
+    async def complete(
+        self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
+    ) -> ModelReply:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         url = self.base_url + "/chat/completions"
-        if on_delta is None:
-            return await post_json(
-                url,
-                body,
-                headers,
-                parse=_parse,
-                timeout_s=self.timeout_s,
-                max_retries=self.max_retries,
-                backoff_s=self.retry_backoff_s,
-            )
-        body["stream"] = True
-        # 标准 OpenAI 兼容端点只有显式要求才会在流尾带 usage；没有它缓存命中与成本都看不见
-        if self._stream_usage:
-            body["stream_options"] = {"include_usage": True}
         emitted = False
 
         def tracking(chunk: str) -> None:
             nonlocal emitted
             if chunk:
                 emitted = True
-            on_delta(chunk)
+            if on_delta is not None:
+                on_delta(chunk)
 
-        try:
-            return await stream_sse(
-                url,
-                body,
-                headers,
-                new_accumulator=_OpenAIStream,
-                on_delta=tracking,
-                timeout_s=self.timeout_s,
-                max_retries=self.max_retries,
-                backoff_s=self.retry_backoff_s,
-            )
-        except ProviderError as exc:
-            # 降级重放只允许在尚未向用户输出任何文本时：已输出再重发会重复交付
-            if not emitted and self._stream_usage and "stream_options" in str(exc).lower():
-                self._stream_usage = False
-                body.pop("stream_options", None)
-                return await stream_sse(
-                    url,
-                    body,
-                    headers,
-                    new_accumulator=_OpenAIStream,
-                    on_delta=on_delta,
-                    timeout_s=self.timeout_s,
-                    max_retries=self.max_retries,
-                    backoff_s=self.retry_backoff_s,
+        # 参数类 400（网关不支持 reasoning_effort/parallel_tool_calls/
+        # stream_options 等）：剥离被点名的参数重试一次，并记住禁用项
+        for attempt in range(2):
+            body = self._build_body(payload)
+            try:
+                if on_delta is None:
+                    reply = await post_json(
+                        url, body, headers, parse=_parse,
+                        timeout_s=self.timeout_s, max_retries=self.max_retries,
+                        backoff_s=self.retry_backoff_s,
+                    )
+                else:
+                    body["stream"] = True
+                    # 标准 OpenAI 兼容端点只有显式要求才会在流尾带 usage；
+                    # 没有它缓存命中与成本都看不见
+                    if self._stream_usage and "stream_options" not in self._disabled_params:
+                        body["stream_options"] = {"include_usage": True}
+                    reply = await stream_sse(
+                        url, body, headers, new_accumulator=_OpenAIStream,
+                        on_delta=tracking, timeout_s=self.timeout_s,
+                        max_retries=self.max_retries,
+                        backoff_s=self.retry_backoff_s,
+                    )
+            except ProviderError as exc:
+                param = unsupported_param(exc)
+                if param is None and self._stream_usage \
+                        and "stream_options" in str(exc).lower():
+                    param = "stream_options"  # 旧降级路径：文案未必带不支持提示词
+                if attempt or emitted or not param or param in self._disabled_params:
+                    raise
+                self._disabled_params.add(param)
+                if param == "stream_options":
+                    self._stream_usage = False
+                logger.warning(
+                    "provider %s 不支持参数 %s，剥离后重试一次: %s",
+                    self.name, param, str(exc)[:200],
                 )
-            raise
+                continue
+            reply.model = reply.model or self.model
+            reply.provider = reply.provider or self.name
+            if attempt:
+                reply.retries += 1
+                reply.attempts += 1
+            return reply
+        raise ProviderError("provider 调用失败")  # pragma: no cover - 循环必返回或抛出
 
 
 def _image_parts(paths: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -292,6 +308,8 @@ def _parse(data: dict[str, Any]) -> ModelReply:
         text=_content_text(message.get("content")),
         tool_calls=calls,
         usage=usage_items(usage),
+        model=str(data.get("model") or ""),
+        provider="openai_compat",
         finish_reason=normalize_finish_reason(choice.get("finish_reason")),
         native_blocks=_reasoning_blocks(message),
         raw=data,
@@ -307,10 +325,13 @@ class _OpenAIStream:
         self.usage: dict[str, int] = {}
         self.reasoning: dict[str, list[str]] = {}
         self.finish_reason: str = ""
+        self.model: str = ""
         # 收到 finish_reason 才说明这是一条完整的流；连接提前关闭时保持 False
         self.finished = False
 
     def feed(self, event: dict[str, Any]) -> str | None:
+        if event.get("model"):
+            self.model = str(event["model"])
         if event.get("error"):
             raise stream_error(event["error"])
         if event.get("usage"):
@@ -368,6 +389,8 @@ class _OpenAIStream:
             text="".join(self.text),
             tool_calls=calls,
             usage=self.usage,
+            model=self.model,
+            provider="openai_compat",
             finish_reason=normalize_finish_reason(self.finish_reason),
             native_blocks=native,
         )

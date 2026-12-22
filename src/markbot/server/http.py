@@ -39,6 +39,10 @@ from typing import Any
 
 from markbot._resources import bundled_path
 from markbot.api.ui import NullUI
+from markbot.cron.commitments import CommitmentStore, check_due_commitments
+from markbot.cron.logctx import bind_log_context, install_log_context
+from markbot.cron.notify import NotifyGate
+from markbot.cron.runner import _deliver as _cron_deliver
 from markbot.cron.runner import build_failure_notifier, build_job_runner
 from markbot.cron.service import CronService, set_service
 from markbot.kernel import local_auth
@@ -48,6 +52,7 @@ from markbot.kernel.session import new_session_id
 from markbot.kernel.turn import RunGate, session_scope
 from markbot.memory.consolidator import Consolidator
 from markbot.server.commands import SessionCommands, parse_command
+from markbot.server.lock import ServeLock, ServeLockError
 from markbot.server.supervisor import Supervisor, sd_notify
 from markbot.server.tasks import IdempotencyConflict, TaskLimitError, TaskManager
 
@@ -423,7 +428,9 @@ def execute_chat(
     被 /stop 取消时，不能拿到锁之后照常跑（2026-11-23：/stop 后排队的消息又跑了 112 秒）。
     ``on_start``：确定要执行后回调，异步任务据此把状态从 queued 改成 running。
     """
-    with session_scope(run_lock, session_id):
+    with session_scope(run_lock, session_id), bind_log_context(
+        session_id=session_id or ""
+    ):
         if should_run is not None and not should_run():
             from markbot.kernel.loop import TurnResult
 
@@ -1039,11 +1046,11 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
 
-# /health 未鉴权只回 status、/metrics 只有计数与耗时：不需要令牌，便于探活与抓取；
-# /health 细节与其余端点一律要求本机令牌（ADR 0004、0010）。
+# /health 未鉴权只回 status，便于探活；/metrics 含用量与任务计数，
+# 与其余端点一样要求本机令牌（抓取端带 X-MarkBot-Token 头即可）。
 _GET_ROUTES = (
     _Route(("health",), _Handler._get_health, auth=False),
-    _Route(("metrics",), _Handler._get_metrics, auth=False),
+    _Route(("metrics",), _Handler._get_metrics),
     _Route(("projects",), _Handler._get_projects),
     _Route(("tasks",), _Handler._get_tasks),
     _Route(("tasks", _SEG), _Handler._get_task),
@@ -1097,7 +1104,9 @@ class _LimitedHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
-def _start_cron(kernel: Kernel, run_lock: Any, supervisor: Supervisor) -> CronService | None:
+def _start_cron(
+    kernel: Kernel, run_lock: Any, supervisor: Supervisor, auth_token: str = ""
+) -> CronService | None:
     """按配置装配并启动定时任务调度器；未启用时返回 ``None``。"""
     if not kernel.config.cron.enabled:
         _LOG.info("定时任务调度器已关闭（[cron] enabled = false）")
@@ -1117,6 +1126,52 @@ def _start_cron(kernel: Kernel, run_lock: Any, supervisor: Supervisor) -> CronSe
         alert_after_failures=cron_cfg.alert_after_failures,
         on_failure=build_failure_notifier(kernel),
     )
+    # commitments 到期检查 + 延迟通知刷出：复用 cron tick，不另起调度器。
+    # 提醒投递走与 cron 相同的通知门控（_cron_deliver）。
+    gate = NotifyGate.for_home(kernel.home, kernel.config)
+    commitments = CommitmentStore.for_home(kernel.home)
+
+    def _commitment_deliver(item: dict, text: str) -> bool:
+        from types import SimpleNamespace
+
+        job = SimpleNamespace(
+            id=f"commitment:{item['id']}",
+            payload=SimpleNamespace(notify=item.get("notify") or {}),
+        )
+        return _cron_deliver(
+            job, text, auth_token,
+            priority=str(item.get("priority") or "normal"), gate=gate,
+        )
+
+    def _flush_delayed(item: dict) -> bool:
+        from types import SimpleNamespace
+
+        job = SimpleNamespace(
+            id=f"delayed:{item['id']}",
+            payload=SimpleNamespace(notify={
+                "url": item["url"], "chat_id": item["chat_id"],
+                "reply_to": item.get("reply_to") or "",
+                "reply_in_thread": item.get("reply_in_thread") or "",
+            }),
+        )
+        # 延迟消息在入队时已过门控（指纹已记录），刷出时直投不再判定，
+        # 否则会被自己的指纹误判为重复。
+        return _cron_deliver(job, item["text"], auth_token, priority="urgent", gate=None)
+
+    def _tick_hook() -> None:
+        cfg = getattr(kernel.config, "commitments", None)
+        if cfg is None or (
+            getattr(cfg, "enabled", True) and getattr(cfg, "reminder_enabled", True)
+        ):
+            check_due_commitments(
+                commitments,
+                _commitment_deliver,
+                lead_minutes=float(getattr(cfg, "reminder_lead_minutes", 0) or 0),
+                max_reminders=int(getattr(cfg, "max_reminders_per_item", 1) or 0),
+            )
+        gate.flush_delayed(_flush_delayed)
+
+    cron.register_tick_hook(_tick_hook)
     set_service(cron)
     cron.start_in_thread()
     supervisor.watch("cron-scheduler", cron.is_running, cron.start_in_thread)
@@ -1171,13 +1226,17 @@ def _assemble(kernel: Kernel, auth_token: str) -> _ServerDeps:
     tasks = TaskManager(
         kernel.home,
         task_runner,
+        notify_config=kernel.config,
         token=auth_token,
         cancel=kernel.cancel,
         show_progress=kernel.config.ui.show_progress,
     )
     # 统一命令层：/stop、/status、/btw 等会话控制由这里实现，渠道只负责转发
     commands = SessionCommands(kernel, tasks)
-    alerts = _Alerts(auth_token, tasks._post_notify)
+    alerts = _Alerts(
+        auth_token,
+        lambda target, text: tasks._post_notify(target, text, priority="urgent"),
+    )
     supervisor = Supervisor(
         on_crash=lambda name, reason: alerts.send(
             f"component:{name}", f"⚠️ MarkBot 后台组件「{name}」异常，已自动重启：{reason[:200]}"
@@ -1190,7 +1249,7 @@ def _assemble(kernel: Kernel, auth_token: str) -> _ServerDeps:
         )
     supervisor.spawn("log-retention", _log_retention_loop, kernel)
     supervisor.spawn("runtime-watch", _watch_runtime, kernel, run_lock)
-    cron = _start_cron(kernel, run_lock, supervisor)
+    cron = _start_cron(kernel, run_lock, supervisor, auth_token)
     _spawn_idle_loops(kernel, run_lock, supervisor)
     supervisor.start_monitor()
     return _ServerDeps(
@@ -1214,13 +1273,27 @@ def run_server(
     auth_token: str,
 ) -> int:
     """启动 HTTP 入口并阻塞到退出；返回进程退出码。"""
+    # 同 home 双 serve 锁：第二个实例明确报错，而不是与已有实例抢
+    # 同一份任务/会话状态（不同端口也拦）。
+    serve_lock = ServeLock(kernel.home)
+    try:
+        serve_lock.acquire()
+    except ServeLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    install_log_context()
     # 先占住端口再装配：端口被占用时不能先去恢复任务、启动后台线程，
     # 否则启动失败的实例会改写正在运行的实例的任务状态。
-    server = _LimitedHTTPServer((host, port), _Handler)
+    try:
+        server = _LimitedHTTPServer((host, port), _Handler)
+    except Exception:
+        serve_lock.release()
+        raise
     try:
         deps = _assemble(kernel, auth_token)
     except Exception:
         server.server_close()
+        serve_lock.release()
         raise
     server.deps = deps
     server.daemon_threads = True
@@ -1271,6 +1344,7 @@ def run_server(
         server.server_close()
         _drain(kernel, deps.tasks, _LOG)
         asyncio.run(kernel.shutdown())
+        serve_lock.release()
     return exit_code
 
 

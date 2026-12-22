@@ -16,9 +16,11 @@ from typing import Any
 from markbot.api.events import EventName
 from markbot.api.media import image_block, user_images, vision_enabled
 from markbot.api.ui import UI, NullUI
+from markbot.kernel.compaction import compaction_budget_from_config
 from markbot.kernel.config import Config, load_config, normalize_list, secret_values
 from markbot.kernel.context import ContextBuilder, environment_block, project_brief
 from markbot.kernel.daily_log import DailyLog
+from markbot.kernel.efficiency import build_blackboard, estimate_reservation_tokens
 from markbot.kernel.events import EventBus
 from markbot.kernel.execution import LocalExecution
 from markbot.kernel.loop import (
@@ -180,6 +182,9 @@ class Kernel:
         self._wire(runtime)
         self._announce_extensions(runtime)
         self.policy = self._policy()
+        # Kernel 级共享只读缓存 + 工具学习：父子代理、reload 前后共用
+        self._shared_cache: Any = None
+        self._tool_learning: Any = None
         self.loop = self._loop()
 
     def prune_logs(self) -> None:
@@ -243,7 +248,9 @@ class Kernel:
         roles: dict[str, Provider] = {}
         if provider is None:
             try:
-                roles = build_role_providers(cfg, cfg.secrets)
+                # primary=prov（已构建的主模型，含 fallback 链与熔断状态）：
+                # 角色失败回退主模型；不重复 build_provider，避免双份熔断计数
+                roles = build_role_providers(cfg, cfg.secrets, primary=prov)
             except ProviderError:
                 roles = {}
         return cls(
@@ -309,7 +316,25 @@ class Kernel:
         token_budget = max(
             1, self.profile.context_window or int(self.config.agent.max_tokens or 0)
         )
-        budget_chars = token_budget * 3
+        # 固定开销实测（系统提示各段 + 工具 schema）：[compaction] 显式声明
+        # 优先，未声明用实测值，使压缩预算下限（固定开销 x 倍数）在生产
+        # 路径生效；测不到时 Compactor 用其默认固定开销兜底。
+        strategy = self.runtime.strategy
+        measured_fixed = (
+            len(strategy.system_prompt or "") + len(strategy.guardrails or "")
+            + len(strategy.tool_notes or "")
+            + sum(len(text or "") for text in strategy.prompts)
+            + self.runtime.tools.schemas_chars()
+        )
+        comp_cfg = getattr(self.config, "compaction", None)
+        compact_fixed = int(getattr(comp_cfg, "fixed_overhead_chars", 0) or 0) \
+            or measured_fixed
+        # 上下文组装与压缩器用同一份解析后的预算（含固定开销下限），
+        # 否则未配 context_window 时会拿 12k 旧口径截断 system 各段。
+        resolved_budget = compaction_budget_from_config(
+            self.config, fixed_overhead=compact_fixed, chars_per_token=3.0
+        )
+        budget_chars = resolved_budget.budget_chars
         memory_budget = getattr(self.config.memory, "budget", None)
         skill_index_max = 8_000
         if isinstance(memory_budget, dict):
@@ -346,13 +371,19 @@ class Kernel:
             dev_checks=tuple(self.config.dev.checks or ()),
             efficiency=self.config.efficiency,
             routing=self.config.agent.routing,
+            role_capabilities=self.config.agent.roles,
             explore_streak_limit=int(
                 getattr(self.config.agent, "explore_streak_limit", 8) or 0
             ),
             prompt_style=self.profile.prompt_style,
             expose_debug_tools=self.profile.debug_tools,
+            turn_token_budget=int(
+                getattr(self.config.agent, "turn_token_budget", 0)
+                or getattr(self.config.efficiency, "turn_token_budget", 0)
+                or 0
+            ),
         )
-        return AgentLoop(
+        loop = AgentLoop(
             self.provider,
             self.runtime.tools,
             context,
@@ -363,6 +394,20 @@ class Kernel:
             ui=self.ui,
             compact_budget=budget_chars,
             compact_trigger_ratio=ratio,
+            compact_fixed_overhead_chars=compact_fixed,
+            compact_min_budget_multiplier=float(
+                getattr(comp_cfg, "min_budget_multiplier", 2.0) or 2.0
+            ),
+            compact_context_window_configured=resolved_budget.context_window_configured,
+            compact_summary_input_max_chars=int(
+                getattr(comp_cfg, "summary_input_max_chars", 0) or 0
+            ),
+            compact_summary_output_max_chars=int(
+                getattr(comp_cfg, "summary_output_max_chars", 0) or 0
+            ),
+            compact_summary_tool_result_max_chars=int(
+                getattr(comp_cfg, "summary_tool_result_max_chars", 0) or 0
+            ),
             logs=self.logs,
             files_root=self.home / "sessions",
             env=env,
@@ -372,7 +417,12 @@ class Kernel:
             token_budget=token_budget,
             vision=self.describe_image,
             role_providers=self.role_providers,
+            shared_cache=self._shared_cache,
+            tool_learning=self._tool_learning,
         )
+        self._shared_cache = loop._cache
+        self._tool_learning = loop._tool_learning
+        return loop
 
     # ------------------------------------------------------------- 子代理
     async def run_subagent(
@@ -383,6 +433,7 @@ class Kernel:
         tools: list[str],
         max_steps: int = 20,
         label: str = "sub",
+        role: str = "",
     ) -> dict[str, Any]:
         """在独立子会话里运行一个子代理（ADR 0013）。
 
@@ -418,9 +469,24 @@ class Kernel:
             events_dir=None,
         )
         child.metadata["subagent"] = {"parent": parent.id, "label": label}
+        # 只读黑板：父已确认事实注入子 prompt（结构化段落，见 efficiency）
+        blackboard = build_blackboard(parent)
+        if blackboard:
+            child.append_user(f"【父会话黑板】\n{blackboard}")
         steps = max(1, min(int(max_steps or 20), int(self.config.agent.max_steps)))
+        # 按角色选模型：explorer/researcher 是只读探索，用 fast 档不用
+        # coder 档；reviewer/tester/general 用 coder 档。角色名经 routing
+        # 配置 getattr 读取（fast_role/coder_role），缺失回退字面角色名，
+        # role_provider 取不到时回退主模型（与 routing 兼容调用）。
+        routing_cfg = getattr(self.config.agent, "routing", None)
+        fast_role = str(getattr(routing_cfg, "fast_role", "") or "fast")
+        coder_role = str(getattr(routing_cfg, "coder_role", "") or "coder")
+        effective_role = str(role or label or "")
+        provider_role = (
+            fast_role if effective_role in ("explorer", "researcher") else coder_role
+        )
         loop = AgentLoop(
-            self.role_provider("coder"),
+            self.role_provider(provider_role),
             registry,
             self.loop._context,
             self.events,
@@ -440,17 +506,30 @@ class Kernel:
                 dev_test_command=self.config.dev.test_command,
                 dev_checks=tuple(self.config.dev.checks or ()),
                 efficiency=self.config.efficiency,
+                role_capabilities=self.config.agent.roles,
                 explore_streak_limit=int(
                     getattr(self.config.agent, "explore_streak_limit", 8) or 0
                 ),
                 prompt_style=self.profile.prompt_style,
                 expose_debug_tools=self.profile.debug_tools,
+                turn_token_budget=int(
+                    getattr(self.config.agent, "turn_token_budget", 0)
+                    or getattr(self.config.efficiency, "turn_token_budget", 0)
+                    or 0
+                ),
             ),
             secrets=self.secrets,
             ui=self.ui,
             compact_budget=self.loop._compactor.budget_chars if self.loop._compactor else None,
             compact_trigger_ratio=(
                 self.loop._compactor.trigger_ratio if self.loop._compactor else 0.0
+            ),
+            # 子代理与父回合共用同一固定开销口径，预算下限一致
+            compact_fixed_overhead_chars=(
+                self.loop._compactor.fixed_overhead_chars if self.loop._compactor else 0
+            ),
+            compact_min_budget_multiplier=(
+                self.loop._compactor.min_budget_multiplier if self.loop._compactor else 2.0
             ),
             logs=self.logs,
             files_root=self.home / "sessions",
@@ -459,9 +538,39 @@ class Kernel:
             scope=self._scope_for_turn,
             subagent=None,
             vision=self.describe_image,
+            role_providers=self.role_providers,
+            shared_cache=self._shared_cache,
+            tool_learning=self._tool_learning,
         )
         result = await loop.run(child)
         add_turn_usage(result.total_usage)
+        # 子代理文件改动回写父会话：触发父回合验证闭环（file_changes +
+        # code_changed_at），并失效共享缓存中相关路径。
+        child_changes = getattr(child, "file_changes", None) or {}
+        if child_changes:
+            parent_changes = getattr(parent, "file_changes", None)
+            if not isinstance(parent_changes, dict):
+                parent_changes = {}
+                try:
+                    parent.file_changes = parent_changes  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    parent_changes = {}
+            latest = 0.0
+            for path, entry in child_changes.items():
+                parent_changes[path] = dict(entry) if isinstance(entry, dict) else entry
+                if isinstance(entry, dict):
+                    latest = max(latest, float(entry.get("at") or 0))
+            if latest:
+                try:
+                    parent.code_changed_at = max(  # type: ignore[attr-defined]
+                        float(getattr(parent, "code_changed_at", 0) or 0), latest
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._shared_cache is not None:
+                self._shared_cache.invalidate(
+                    list(child_changes), root=self.workspace
+                )
         return {
             "session_id": sub_id,
             "text": result.text,
@@ -472,6 +581,9 @@ class Kernel:
             "usage": dict(result.total_usage),
             "missing_tools": missing,
             "changed_files": sorted(getattr(child, "file_changes", None) or {}),
+            "role": effective_role,
+            "provider_role": provider_role,
+            "blackboard_injected": bool(blackboard),
         }
 
     def _wire(self, runtime: RuntimeView) -> None:
@@ -696,9 +808,31 @@ class Kernel:
         if budget > 0:
             used = self.logs.metrics.tokens_today()
             # 并发预留：已用 + 在途回合预留不超预算才准入，避免 N 个并发
-            # 回合同时通过检查后合计远超上限。估算 = 请求字符/3 + 输出上限。
-            estimate = len(request) // 3 + int(
-                getattr(self.config.agent, "max_tokens", 0) or 0
+            # 回合同时通过检查后合计远超上限。估算纳入请求 + 会话历史 +
+            # 工具 schema + 系统固定开销 + 输出上限（旧估算只算请求，
+            # 长历史回合的真实输入远超预留）。
+            existing = (
+                self._sessions.get(session_id) if session_id else self._current
+            )
+            history_chars = sum(
+                len(str(getattr(msg, "content", "") or ""))
+                for msg in (getattr(existing, "messages", None) or [])
+            )
+            strategy = self.runtime.strategy
+            fixed_chars = (
+                len(strategy.system_prompt or "") + len(strategy.guardrails or "")
+                + len(strategy.tool_notes or "")
+                + sum(len(text or "") for text in strategy.prompts)
+            )
+            estimate = estimate_reservation_tokens(
+                request_chars=len(request),
+                history_chars=history_chars,
+                tool_schema_chars=self.runtime.tools.schemas_chars(),
+                fixed_overhead_chars=fixed_chars,
+                max_output_tokens=int(
+                    getattr(self.config.agent, "max_tokens", 0) or 0
+                ),
+                chars_per_token=self.loop.chars_per_token,
             )
             reservation = self._token_ledger.reserve(
                 budget=budget, used=used, estimate=estimate
@@ -789,7 +923,7 @@ class Kernel:
             for key in metadata:
                 previous[key] = session.metadata.get(key, _MISSING)
             session.metadata.update(metadata)
-        session.metadata.pop("_active_tools", None)
+        # deferred 激活按会话保留、跨回合不清零（SessionToolCatalog）
 
         def on_progress(payload: dict[str, Any]) -> None:
             if on_event is None:
@@ -826,7 +960,6 @@ class Kernel:
             if unsubscribe is not None:
                 unsubscribe()
             session.metadata.pop("_active_skills", None)
-            session.metadata.pop("_active_tools", None)
             for key, old in previous.items():
                 if old is _MISSING:
                     session.metadata.pop(key, None)

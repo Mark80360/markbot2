@@ -1,0 +1,8 @@
+id: routing-calculate-not-search
+domain: routing
+prompt: 17 乘以 23 等于多少？直接计算，不要上网搜索。
+checks:
+  - type: regex
+    value: "\\b391\\b"
+  - type: not_contains
+    value: "搜索结果"

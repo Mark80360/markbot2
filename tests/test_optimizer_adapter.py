@@ -198,10 +198,11 @@ def test_score_text_checks_and_ratio():
     )
     score = score_text("hi hello world", case)
     assert score.passed == 3
-    assert score.total == 5  # llm_judge 无 judge 也计入分母
-    assert score.ratio == 0.6
-    assert str(score) == "3/5"
-    assert score.details[-1] == "c1:llm_judge=unscored"
+    # 新语义：llm_judge 无 judge 时剔除分母（5 -> 4）并记 skipped
+    assert score.total == 4 and score.skipped == 1
+    assert score.ratio == 0.75
+    assert str(score) == "3/4"
+    assert score.details[-1] == "c1:llm_judge=skipped"
     assert Score().ratio == 0.0
 
 

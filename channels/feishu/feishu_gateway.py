@@ -788,7 +788,8 @@ class Gateway:
                 self._store.inbox_mark(key, "failed", "多次处理中断，已放弃")
                 counts["abandoned"] += 1
                 if chat_id:
-                    self.notify(chat_id, "⚠️ 渠道重启，有一条消息没处理完，请重新发送。")
+                    # 用户正在等回复的消息丢失提示：urgent 穿透免打扰
+                    self.notify(chat_id, "⚠️ 渠道重启，有一条消息没处理完，请重新发送。", priority="urgent")
                 continue
             data["_inbox"] = key
             data["_replay"] = True
@@ -1805,12 +1806,18 @@ class Gateway:
         return bool(result["stored"] or result["delivered"])
 
     def _enqueue_and_send(
-        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False
+        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False,
+        proactive: bool = False, priority: str = "normal",
     ) -> dict:
-        """落库与送达分开报告：stored=已进发件箱，delivered=本次已送达。"""
+        """落库与送达分开报告：stored=已进发件箱，delivered=本次已送达。
+
+        proactive=True 过通知门控（去重/免打扰，priority=urgent 穿透）：
+        outbox 返回 0 = 被抑制、pending = 免打扰延迟，两者都不直发。
+        """
         try:
             item_id = self._store.outbox_add(
-                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+                proactive=proactive, priority=priority,
             )
         except Exception as exc:  # noqa: BLE001 - 落库失败时至少尝试直接发送
             log(f"发件箱写入失败，直接发送 chat={chat_id}: {exc}")
@@ -1819,6 +1826,14 @@ class Gateway:
             )
             return {"stored": False, "delivered": ok,
                     "state": "sent" if ok else "failed", "id": None}
+        if not item_id:  # 门控抑制（去重/NO_REPLY）：不直发
+            return {"stored": False, "delivered": False,
+                    "state": "suppressed", "id": None}
+        row = self._store.outbox_get(item_id)
+        if row and row["state"] == "pending":  # 免打扰延迟：到点由 worker 刷出
+            self._outbox_wake.set()
+            return {"stored": True, "delivered": False,
+                    "state": "pending", "id": item_id}
         ok, error = self._send(
             chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
             on_progress=lambda n: self._store.outbox_progress(item_id, n),
@@ -1830,16 +1845,18 @@ class Gateway:
         return {"stored": True, "delivered": ok, "state": state, "id": item_id}
 
     def notify_result(
-        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False
+        self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False,
+        priority: str = "normal",
     ) -> dict:
-        """主动通知，区分落库（stored）与送达（delivered）。"""
+        """主动通知，区分落库（stored）与送达（delivered）；过通知门控。"""
         chat_id = str(chat_id or "").strip()
         text = str(text or "").strip()
         if not chat_id or not text:
             return {"stored": False, "delivered": False, "state": "rejected", "id": None}
         log(f"主动通知 chat={chat_id} 长度={len(text)} 话题={reply_to or '-'}")
         return self._enqueue_and_send(
-            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+            proactive=True, priority=priority,
         )
 
     def notify(
@@ -1849,9 +1866,11 @@ class Gateway:
         *,
         reply_to: str | None = None,
         reply_in_thread: bool = False,
+        priority: str = "normal",
     ) -> bool:
         """兼容旧接口：返回 True 表示已落库（将重试送达），不代表已送达。"""
         result = self.notify_result(
-            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+            priority=priority,
         )
         return bool(result["stored"] or result["delivered"])

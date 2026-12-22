@@ -94,6 +94,8 @@ class CronPayload:
     delivery: Delivery = "none"
     # 渠道投递需要的信息，由创建任务时的 ``session.metadata["notify"]`` 带过来
     notify: dict[str, str] = field(default_factory=dict)
+    # 投递优先级：urgent 穿透免打扰时段，normal/low 延迟（通知门控）
+    priority: str = "normal"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +104,7 @@ class CronPayload:
             "session_id": self.session_id,
             "delivery": self.delivery,
             "notify": dict(self.notify),
+            "priority": self.priority,
         }
 
     @classmethod
@@ -110,12 +113,16 @@ class CronPayload:
         if delivery not in ("none", "channel"):
             delivery = "none"
         notify = data.get("notify")
+        priority = str(data.get("priority") or "normal").strip().lower()
+        if priority not in ("low", "normal", "urgent"):
+            priority = "normal"
         return cls(
             kind=str(data.get("kind") or "agent_turn"),
             message=str(data.get("message") or ""),
             session_id=_opt_str(data.get("session_id")),
             delivery=delivery,  # type: ignore[arg-type]
             notify={str(k): str(v) for k, v in (notify or {}).items()},
+            priority=priority,
         )
 
 

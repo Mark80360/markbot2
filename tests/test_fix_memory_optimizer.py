@@ -160,7 +160,10 @@ def test_consolidator_capacity_failure_keeps_cursor_and_rolls_back(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     store = MemoryStore(learned)
-    assert store.remember("旧事实" + "长" * 5800).ok
+    # 种子直写文件：5803 字单条事实会被 remember 的单条上限（1000）拒绝，
+    # 这里要的是「常驻记忆已接近 6000 容量上限」的既有状态
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    store.resident_path.write_text("- 旧事实" + "长" * 5800 + "\n", encoding="utf-8")
     _session(home, "s1", ["新事实"])
     provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
@@ -402,14 +405,17 @@ def test_scoring_denominator_consistent_with_and_without_judge_and_on_error():
         prompt="p",
         checks=(Check(type="contains", value="ok"), Check(type="llm_judge", rubric="r")),
     )
-    assert asyncio.run(score_case("ok", case)).total == 2
+    # 新语义：judge 关闭时 llm_judge 检查剔除分母并记 skipped（不恒挂）；
+    # 同一 judge 开关内成功/异常路径分母一致
+    no_judge = asyncio.run(score_case("ok", case))
+    assert (no_judge.passed, no_judge.total, no_judge.skipped) == (1, 1, 1)
     assert asyncio.run(score_case("ok", case, judge=lambda t, r: True)).total == 2
 
     async def boom(harness: Path, eval_case: EvalCase) -> str:
         raise RuntimeError("down")
 
     score = asyncio.run(EvalSuite([case], boom).score(Path("/tmp")))
-    assert (score.passed, score.total) == (0, 2)
+    assert (score.passed, score.total, score.skipped) == (0, 1, 1)
 
 
 def test_baseline_errors_fail_fast(tmp_path):

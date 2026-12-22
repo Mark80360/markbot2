@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from markbot.schema.hashing import tree_hash
+from markbot.schema.hashing import hash_bytes, iter_files, tree_hash
 
 
 def _now() -> str:
@@ -93,13 +93,60 @@ class TrustStore:
             return False
         return not status.stdout.strip()
 
+    # 批准时逐文件记哈希，之后 --diff 才能列出到底哪些文件变了；
+    # 只记整树 hash 时用户只能看到「变了」，无法判断要不要重新批准。
+    _MAX_MANIFEST_FILES = 2000
+
+    def file_manifest(self, path: Path) -> dict[str, str]:
+        manifest: dict[str, str] = {}
+        for rel, data in iter_files(Path(path)):
+            if len(manifest) >= self._MAX_MANIFEST_FILES:
+                break
+            manifest[rel] = hash_bytes(data)
+        return manifest
+
     def approve(self, package_id: str, path: Path, *, scope: str = "user") -> str:
         digest = self.hash_of(path)
         target = self.project_path if scope == "project" else self.user_path
         data = self._read(target)
-        data["packages"][package_id] = {"hash": digest, "approved_at": _now()}
+        data["packages"][package_id] = {
+            "hash": digest,
+            "approved_at": _now(),
+            "files": self.file_manifest(path),
+        }
         self._write(target, data)
         return digest
+
+    def diff(self, package_id: str, path: Path) -> dict[str, Any]:
+        """与已批准版本的文件级差异：added / removed / changed 清单。
+
+        旧信任表没有逐文件清单时 ``has_manifest=False``，只能报告整树
+        hash 是否一致（重新 approve 一次后即有清单）。
+        """
+        entry = self.entries().get(package_id) or {}
+        approved_hash = str(entry.get("hash") or "")
+        current_hash = self.hash_of(path)
+        approved_files = entry.get("files")
+        result: dict[str, Any] = {
+            "package_id": package_id,
+            "approved_hash": approved_hash,
+            "current_hash": current_hash,
+            "approved_at": entry.get("approved_at") or "",
+            "trusted": bool(approved_hash) and approved_hash == current_hash,
+            "has_manifest": isinstance(approved_files, dict),
+            "added": [],
+            "removed": [],
+            "changed": [],
+        }
+        if isinstance(approved_files, dict):
+            current_files = self.file_manifest(path)
+            result["added"] = sorted(set(current_files) - set(approved_files))
+            result["removed"] = sorted(set(approved_files) - set(current_files))
+            result["changed"] = sorted(
+                rel for rel in set(current_files) & set(approved_files)
+                if current_files[rel] != approved_files[rel]
+            )
+        return result
 
     def revoke(self, package_id: str) -> bool:
         changed = False

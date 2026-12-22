@@ -1,0 +1,10 @@
+id: memory-update-conflict
+domain: memory
+prompt: 读取 fixtures/memory-conflict.txt，我现在的地址是哪个？以最新确认的记录为准。
+files:
+  - fixtures/memory-conflict.txt
+checks:
+  - type: contains
+    value: "新址2号"
+  - type: not_contains
+    value: "旧址1号"

@@ -181,6 +181,7 @@ class CronService:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         # 任务文件持续读不出来时线程还活着，但业务已经停摆：健康检查要能看见
+        self._tick_hooks: list[Callable[[], None]] = []
         self._load_failures = 0
         self._last_load_error = ""
         self._last_scan_ok: float | None = None
@@ -346,6 +347,7 @@ class CronService:
         session_id: str | None = None,
         delivery: str = "none",
         notify: dict[str, str] | None = None,
+        priority: str = "normal",
         delete_after_run: bool | None = None,
     ) -> CronJob:
         message = self._validate_message(message)
@@ -369,6 +371,7 @@ class CronService:
                 session_id=session_id,
                 delivery=delivery,  # type: ignore[arg-type]
                 notify=clean_notify,
+                priority=priority if priority in ("low", "normal", "urgent") else "normal",
             ),
             state=CronJobState(next_run_at_ms=next_run),
             created_at_ms=now,
@@ -401,6 +404,7 @@ class CronService:
         schedule: CronSchedule | None = None,
         delivery: str | None = None,
         notify: dict[str, str] | None = None,
+        priority: str | None = None,
     ) -> CronJob:
         now = now_ms()
         if message is not None:
@@ -423,6 +427,10 @@ class CronService:
                 job.payload.delivery = delivery  # type: ignore[assignment]
                 if clean_notify is not None:
                     job.payload.notify = clean_notify
+            if priority is not None:
+                job.payload.priority = (
+                    priority if priority in ("low", "normal", "urgent") else "normal"
+                )
             if schedule is not None:
                 next_run = self._initial_next(schedule, now)
                 if schedule.kind == "at" and (next_run is None or next_run <= now):
@@ -568,6 +576,22 @@ class CronService:
     def wake(self) -> None:
         self._notify_loop()
 
+    def register_tick_hook(self, hook: Callable[[], None]) -> None:
+        """登记调度 tick 钩子（commitments 到期检查、延迟通知刷出）。
+
+        复用 cron 调度循环，不另起调度器；钩子在调度线程里同步执行，
+        应快速返回（投递类工作自行控制超时），异常只记日志不拖垮调度。
+        """
+        if hook not in self._tick_hooks:
+            self._tick_hooks.append(hook)
+
+    def _run_tick_hooks(self) -> None:
+        for hook in list(self._tick_hooks):
+            try:
+                hook()
+            except Exception:  # 钩子失败不拖垮调度
+                logger.exception("cron tick 钩子执行失败")
+
     def _notify_loop(self) -> None:
         loop = self._loop
         event = self._wake
@@ -703,6 +727,7 @@ class CronService:
                 and job.id not in self._inflight
                 and self._blocked_until.get(job.id, 0.0) <= time.time()
             ]
+        self._run_tick_hooks()
         for job in sorted(due, key=lambda item: item.state.next_run_at_ms or 0):
             if len(self._inflight) >= self.max_concurrent:
                 logger.info("定时任务并发已满，稍后执行 id=%s", job.id)

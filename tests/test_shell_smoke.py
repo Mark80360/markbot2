@@ -145,9 +145,14 @@ def test_spawned_process_can_be_stopped(tmp_path):
         assert proc.poll() is None
     finally:
         kill_pid_tree(proc.pid)
-    deadline = time.monotonic() + 15
-    while proc.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.2)
+    # kill 后必须 wait 回收子进程：只 poll 不 wait 会留下僵尸进程，
+    # 且 Popen.__del__ 时报 ResourceWarning / Event loop 相关警告。
+    try:
+        proc.wait(timeout=15)
+    except Exception:
+        deadline = time.monotonic() + 15
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.2)
     assert proc.poll() is not None, "进程树没有被结束"
 
 

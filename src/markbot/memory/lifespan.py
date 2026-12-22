@@ -23,6 +23,8 @@ _ATTRS = {
     "s": "source_sessions",
     "k": "key",
     "p": "project_rev",
+    "x": "superseded",
+    "g": "supersedes",
 }
 _META_RE = re.compile(r"<!--\s*m:([^>]*?)\s*-->\s*$")
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.:,\-]+")
@@ -84,6 +86,7 @@ def annotate(
     verified_by: str = "",
     sources: tuple[str, ...] | list[str] = (),
     project_rev: str = "",
+    supersedes: str = "",
 ) -> str:
     """给正文追加元数据注释；未知 lifespan 按 durable 处理。
 
@@ -109,7 +112,22 @@ def annotate(
         fields.append(f"k={_safe(key, 80)}")
     if project_rev:
         fields.append(f"p={_safe(project_rev, 40)}")
+    if supersedes:
+        # 只记被取代旧条目的内容哈希，不复制原文
+        fields.append(f"g={_safe(supersedes, 16)}")
     return f"{clean} <!-- {';'.join(fields)} -->"
+
+
+def mark_superseded(line: str) -> str:
+    """给旧条目打上「已被新条目取代」标记（x=1），正文与原元数据保留。"""
+    body, meta = split_meta(line)
+    if meta.get("superseded"):
+        return line
+    if meta:
+        return _META_RE.sub(lambda m: f"<!-- m:{m.group(1).strip()};x=1 -->", line, count=1)
+    prefix = "- " if body.lstrip().startswith(("- ", "* ", "+ ")) else ""
+    text = annotate(body.lstrip("-*+ ").strip(), "durable", verified_by="agent")
+    return prefix + text.replace(" -->", ";x=1 -->")
 
 
 def status(meta: dict, *, now: date | None = None) -> str:
@@ -132,6 +150,8 @@ def inject_line(line: str, *, now: date | None = None, show_stale: bool = True) 
     body, meta = split_meta(line)
     if meta and not meta.get("verified_by"):
         return None
+    if meta.get("superseded"):
+        body = f"[已被新条目取代] {body}"
     state = status(meta, now=now)
     if state != "stale":
         return body
@@ -145,6 +165,7 @@ __all__ = [
     "LIFESPANS",
     "annotate",
     "inject_line",
+    "mark_superseded",
     "parse_date",
     "review_days",
     "split_meta",

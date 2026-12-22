@@ -21,6 +21,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from markbot.api.redaction import redact_secrets
+from markbot.cron.logctx import bind_log_context
+from markbot.cron.notify import NotifyGate, gate_for_kernel, is_no_reply
 from markbot.cron.types import TIPS_MAX_CHARS, CronJob, now_ms
 from markbot.kernel import local_auth
 from markbot.kernel.turn import session_scope
@@ -52,6 +54,7 @@ CRON_TIPS>>>
   tips 保持精简（不超过 {tips_max} 字符），只记可复用的操作经验；不要写入当天新闻正文、
   临时链接、大段原文或任何密钥。
 - 完成后直接把最终结果写给用户；这条回复会作为任务结果归档，并投递到任务的聊天。
+- 若本次没有值得打扰用户的内容，最终回复只写 NO_REPLY，系统不会投递。
 - 不要在定时任务里再创建新的定时任务。
 """
 
@@ -64,6 +67,7 @@ def build_job_runner(
     """返回 ``CronService.on_job``：在独立线程里跑一个完整的 Agent 回合。"""
     home = getattr(kernel, "home", None)
     token = local_auth.load_or_create_token(home) if home is not None else ""
+    gate = gate_for_kernel(kernel)
 
     async def on_job(job: CronJob) -> str:
         prompt = PROMPT_TEMPLATE.format(
@@ -96,7 +100,9 @@ def build_job_runner(
         def _run() -> str:
             # 每次执行是独立会话：只占自己的会话锁，与聊天并发（RunGate）；
             # 传入普通锁时退化为整体互斥
-            with session_scope(run_lock, session_id):
+            with session_scope(run_lock, session_id), bind_log_context(
+                session_id=session_id
+            ):
                 if abandoned.is_set():
                     # 排队期间已经超时被放弃：不再开始执行
                     raise RuntimeError("执行前已超时取消")
@@ -142,13 +148,16 @@ def build_job_runner(
                     break
             raise
         if job.payload.delivery == "channel" and text.strip():
-            delivered = await asyncio.to_thread(_deliver, job, text, token)
+            delivered = await asyncio.to_thread(
+                _deliver, job, text, token,
+                priority=getattr(job.payload, "priority", "normal"), gate=gate,
+            )
             if not delivered:
                 # 投递失败不能记 ok：抛错让调度器按失败重试/告警
                 raise RuntimeError("任务结果投递到聊天失败")
         notice = denial_notice(job, denied)
         if notice:
-            await asyncio.to_thread(_deliver, job, notice, token)
+            await asyncio.to_thread(_deliver, job, notice, token, gate=gate)
         return text
 
     return on_job
@@ -195,6 +204,7 @@ def build_failure_notifier(kernel: Any) -> Callable[[CronJob, int, str], None]:
     """定时任务连续失败时通知创建它的聊天（ADR 0010）。"""
     home = getattr(kernel, "home", None)
     token = local_auth.load_or_create_token(home) if home is not None else ""
+    gate = gate_for_kernel(kernel)
 
     def notify(job: CronJob, failures: int, error: str) -> None:
         text = (
@@ -202,16 +212,32 @@ def build_failure_notifier(kernel: Any) -> Callable[[CronJob, int, str], None]:
             f"最近一次错误：{redact_secrets(error)[:300]}\n"
             "可以发送消息让我排查，或在终端运行 `markbot cron history` 查看详情。"
         )
-        _deliver(job, text, token)
+        # 连续失败告警穿透免打扰
+        _deliver(job, text, token, priority="urgent", gate=gate)
 
     return notify
 
 
-def _deliver(job: CronJob, text: str, token: str = "") -> bool:
-    """把任务结果发回创建任务的聊天；返回是否投递成功（HTTP 成功才算）。"""
+def _deliver(
+    job: CronJob,
+    text: str,
+    token: str = "",
+    *,
+    priority: str = "normal",
+    gate: NotifyGate | None = None,
+) -> bool:
+    """把任务结果发回创建任务的聊天；返回是否已受理（投递/抑制/延迟都算）。
+
+    通知门控：NO_REPLY 不投递、窗口内相同内容只发一次、免打扰时段
+    延迟到时段结束（urgent 穿透）。抑制与延迟都返回 True，避免调度器
+    把「不打扰」当投递失败重试。
+    """
     notify = job.payload.notify or {}
     url = str(notify.get("url") or "")
     chat_id = str(notify.get("chat_id") or "")
+    if is_no_reply(text):
+        logger.info("任务 %s 回复 NO_REPLY，不投递", job.id)
+        return True
     if not url or not chat_id:
         logger.warning("任务 %s 未绑定渠道回调，结果仅归档", job.id)
         return False
@@ -219,7 +245,24 @@ def _deliver(job: CronJob, text: str, token: str = "") -> bool:
         # jobs.json 可能被手工改过：只投递到本机渠道
         logger.warning("任务 %s 的回调地址不是本机地址，拒绝投递", job.id)
         return False
+    decision = None
+    if gate is not None:
+        decision = gate.admit(chat_id=chat_id, text=text, priority=priority)
+        if decision.action == "suppress":
+            logger.info("任务 %s 通知被门控抑制（%s）", job.id, decision.reason)
+            return True
+        if decision.action == "defer" and decision.until:
+            gate.enqueue_delayed(
+                url=url, chat_id=chat_id, text=text, until=decision.until,
+                priority=priority,
+                reply_to=str(notify.get("reply_to") or ""),
+                reply_in_thread=bool(notify.get("reply_in_thread")),
+            )
+            logger.info("任务 %s 通知延迟到免打扰结束", job.id)
+            return True
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if priority != "normal":
+        payload["priority"] = priority
     for key in ("reply_to", "reply_in_thread"):
         if notify.get(key):
             payload[key] = notify[key]
@@ -239,6 +282,8 @@ def _deliver(job: CronJob, text: str, token: str = "") -> bool:
             response.read()
     except Exception as exc:  # noqa: BLE001 - 由调用方决定失败语义
         logger.warning("任务 %s 结果投递失败: %s", job.id, type(exc).__name__)
+        if gate is not None and decision is not None:
+            gate.release(decision)
         return False
     logger.info("任务 %s 结果已投递 chat=%s", job.id, chat_id)
     return True

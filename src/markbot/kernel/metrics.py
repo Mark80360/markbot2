@@ -250,6 +250,8 @@ class Metrics:
         self.retries = 0
         self.durations: deque[float] = deque(maxlen=DURATION_WINDOW)
         self.tool_latencies: deque[float] = deque(maxlen=DURATION_WINDOW)
+        # 每工具延迟（工具选择学习的 stats 侧数据源；有界窗口）
+        self.tool_latency_by_tool: dict[str, deque[float]] = {}
         self.provider_latencies: deque[float] = deque(maxlen=DURATION_WINDOW)
         self._day = datetime.now().astimezone().date()
         self.today_tokens = 0
@@ -283,6 +285,9 @@ class Metrics:
                 latency = _num(event.get("latency_ms"))
                 if latency is not None:
                     self.tool_latencies.append(latency)
+                    self.tool_latency_by_tool.setdefault(
+                        name, deque(maxlen=DURATION_WINDOW)
+                    ).append(latency)
                 if not event.get("ok"):
                     self.tool_failures[name] += 1
                     self.tool_errors[str(event.get("error_class") or "failed")] += 1
@@ -336,6 +341,24 @@ class Metrics:
                 "turn_kinds": dict(self.turn_kinds),
                 "tool_calls": dict(self.tool_calls),
                 "tool_failures": dict(self.tool_failures),
+                "tool_stats": {
+                    name: {
+                        "calls": calls,
+                        "failures": self.tool_failures.get(name, 0),
+                        "success_rate": _rate(
+                            calls - self.tool_failures.get(name, 0), calls
+                        ),
+                        "avg_latency_ms": round(
+                            sum(self.tool_latency_by_tool.get(name, ()))
+                            / max(1, len(self.tool_latency_by_tool.get(name, ()))),
+                            1,
+                        ) if self.tool_latency_by_tool.get(name) else 0.0,
+                        "p50_latency_ms": round(
+                            quantile(self.tool_latency_by_tool.get(name, ()), 0.5), 1
+                        ),
+                    }
+                    for name, calls in sorted(self.tool_calls.items())
+                },
                 "tool_errors": dict(self.tool_errors),
                 "provider_calls": dict(self.provider_calls),
                 "provider_failures": dict(self.provider_failures),
@@ -429,6 +452,8 @@ _PRICE_ALIASES: dict[str, tuple[str, ...]] = {
                       "output_per_1000", "completion_per_1k"),
     "cached_input_per_1k": ("cached_input_per_1k", "cache_read_per_1k",
                             "cached_price_per_1k", "price_cached_input_per_1k"),
+    "cache_write_per_1k": ("cache_write_per_1k", "cache_creation_per_1k",
+                           "cached_write_per_1k", "price_cache_write_per_1k"),
 }
 _PRICE_PER_1M: dict[str, tuple[str, ...]] = {
     "input_per_1k": ("input_per_1m", "input_price_per_1m", "price_input_per_1m",
@@ -437,6 +462,8 @@ _PRICE_PER_1M: dict[str, tuple[str, ...]] = {
                       "output_per_million"),
     "cached_input_per_1k": ("cached_input_per_1m", "cache_read_per_1m",
                             "cached_price_per_1m"),
+    "cache_write_per_1k": ("cache_write_per_1m", "cache_creation_per_1m",
+                           "cached_write_per_1m"),
 }
 
 
@@ -478,6 +505,24 @@ def extract_prices(config: Any = None) -> dict[str, Any] | None:
             value = per_1m / 1000 if per_1m is not None else None
         if value is not None:
             prices[field] = value
+    # 按模型单价：[stats.models.<model>] 或 prices_by_model / models 键，
+    # 值是与全局同字段的单价 dict/对象。缺失不编造，该模型回退全局单价。
+    models_raw: Any = None
+    for key in ("models", "prices_by_model", "model_prices"):
+        candidate = (
+            section.get(key) if isinstance(section, dict) else getattr(section, key, None)
+        )
+        if isinstance(candidate, dict) and candidate:
+            models_raw = candidate
+            break
+    model_prices: dict[str, Any] = {}
+    if models_raw:
+        for model_name, model_section in models_raw.items():
+            extracted = extract_prices(model_section)
+            if extracted:
+                model_prices[str(model_name)] = extracted
+    if model_prices:
+        prices["models"] = model_prices
     if not prices:
         return None
     currency = (
@@ -494,15 +539,22 @@ def _cost(tokens: dict[str, int], prices: dict[str, Any] | None) -> dict[str, An
     if not prices:
         return None
     cached = max(0, tokens.get("tokens_cached", 0))
-    input_total = max(tokens.get("tokens_input_total", 0), cached)
-    uncached = input_total - cached
+    cache_write = max(0, tokens.get("tokens_cache_write", 0))
+    input_total = max(tokens.get("tokens_input_total", 0), cached + cache_write)
+    uncached = input_total - cached - cache_write
     parts: dict[str, float] = {}
     if "input_per_1k" in prices:
         parts["input"] = uncached / 1000 * float(prices["input_per_1k"])
         if "cached_input_per_1k" not in prices:
             parts["input"] += cached / 1000 * float(prices["input_per_1k"])
+        if "cache_write_per_1k" not in prices:
+            # 未配 cache_write 单价时按普通输入价计（写入本就是输入 token），
+            # 并在 partial 里标注口径不完整，不假装精确。
+            parts["input"] += cache_write / 1000 * float(prices["input_per_1k"])
     if "cached_input_per_1k" in prices:
         parts["cached_input"] = cached / 1000 * float(prices["cached_input_per_1k"])
+    if "cache_write_per_1k" in prices:
+        parts["cache_write"] = cache_write / 1000 * float(prices["cache_write_per_1k"])
     if "output_per_1k" in prices:
         parts["output"] = tokens.get("tokens_out", 0) / 1000 * float(prices["output_per_1k"])
     if not parts:
@@ -513,9 +565,61 @@ def _cost(tokens: dict[str, int], prices: dict[str, Any] | None) -> dict[str, An
         "output": round(parts.get("output", 0.0), 6),
         "currency": str(prices.get("currency") or ""),
         # 只配了输入或输出一侧单价时 total 只是已知部分
-        "partial": not ("input_per_1k" in prices and "output_per_1k" in prices),
-        "prices_per_1k": {k: v for k, v in prices.items() if k != "currency"},
+        "cache_write": round(parts.get("cache_write", 0.0), 6),
+        "partial": not (
+            "input_per_1k" in prices and "output_per_1k" in prices
+            and (cache_write == 0 or "cache_write_per_1k" in prices)
+        ),
+        "prices_per_1k": {
+            k: v for k, v in prices.items() if k not in ("currency", "models")
+        },
     }
+
+
+def _models_with_cost(
+    models: dict[str, dict[str, int]], prices: dict[str, Any] | None
+) -> dict[str, Any]:
+    """每模型用量 + 成本（该模型单价优先，缺失回退全局；都缺失 cost=None）。"""
+    out: dict[str, Any] = {}
+    model_prices = (prices or {}).get("models") or {}
+    global_prices = {k: v for k, v in (prices or {}).items() if k != "models"}
+    for name, entry in models.items():
+        row: dict[str, Any] = dict(entry)
+        # 按模型单价字段级覆盖，未写字段回退全局（与 config.StatsConfig.price_for 同口径）
+        merged = {**global_prices, **(model_prices.get(name) or {})} or None
+        row["cost"] = _cost(dict(entry), merged)
+        out[name] = row
+    return out
+
+
+def _total_cost(
+    models: dict[str, dict[str, int]],
+    tokens: dict[str, int],
+    prices: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """总成本：配了按模型单价且有 provider 模型明细时逐模型汇总，否则全局口径。"""
+    if not prices:
+        return None
+    model_prices = prices.get("models") or {}
+    if model_prices and models:
+        global_prices = {k: v for k, v in prices.items() if k != "models"}
+        parts = [
+            _cost(dict(entry), {**global_prices, **(model_prices.get(name) or {})} or None)
+            for name, entry in models.items()
+        ]
+        known = [part for part in parts if part]
+        if known:
+            return {
+                "total": round(sum(part["total"] for part in known), 6),
+                "input": round(sum(part["input"] for part in known), 6),
+                "output": round(sum(part["output"] for part in known), 6),
+                "cache_write": round(sum(part.get("cache_write", 0.0) for part in known), 6),
+                "currency": str(prices.get("currency") or known[0].get("currency") or ""),
+                "partial": len(known) < len(parts) or any(part["partial"] for part in known),
+                "by_model": True,
+            }
+    return _cost(tokens, prices)
+
 
 
 def aggregate_events(
@@ -540,8 +644,10 @@ def aggregate_events(
     errors: Counter[str] = Counter()
     jobs: dict[str, dict[str, int]] = defaultdict(lambda: {"runs": 0, "failed": 0, "tokens": 0})
     models: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"calls": 0, "failures": 0, "tokens_in": 0, "tokens_out": 0}
+        lambda: {"calls": 0, "failures": 0, "tokens_in": 0, "tokens_out": 0,
+                 "tokens_cached": 0, "tokens_cache_write": 0, "tokens_input_total": 0}
     )
+    tool_latency_by_tool: dict[str, list[float]] = defaultdict(list)
     routing: Counter[str] = Counter()
     routing_categories: Counter[str] = Counter()
     cache_hits: Counter[str] = Counter()
@@ -597,6 +703,7 @@ def aggregate_events(
             turn_tokens["tokens_in"] += _int(event.get("tokens_in"))
             turn_tokens["tokens_out"] += _int(event.get("tokens_out"))
             turn_tokens["tokens_cached"] += _int(event.get("tokens_cached"))
+            turn_tokens["tokens_cache_write"] += _int(event.get("tokens_cache_write"))
             turn_tokens["tokens_input_total"] += (
                 _int(event.get("tokens_input_total")) or _int(event.get("tokens_in"))
             )
@@ -616,6 +723,7 @@ def aggregate_events(
             latency = _num(event.get("latency_ms"))
             if latency is not None:
                 tool_latencies.append(latency)
+                tool_latency_by_tool[name].append(latency)
             if not event.get("ok"):
                 row["tool_failures"] += 1
                 totals["tool_failures"] += 1
@@ -638,9 +746,15 @@ def aggregate_events(
             row["tokens_out"] += tokens_out
             entry["tokens_in"] += tokens_in
             entry["tokens_out"] += tokens_out
+            entry["tokens_cached"] += _int(event.get("tokens_cached"))
+            entry["tokens_cache_write"] += _int(event.get("tokens_cache_write"))
+            entry["tokens_input_total"] += (
+                _int(event.get("tokens_input_total")) or tokens_in
+            )
             provider_tokens["tokens_in"] += tokens_in
             provider_tokens["tokens_out"] += tokens_out
             provider_tokens["tokens_cached"] += _int(event.get("tokens_cached"))
+            provider_tokens["tokens_cache_write"] += _int(event.get("tokens_cache_write"))
             provider_tokens["tokens_input_total"] += (
                 _int(event.get("tokens_input_total")) or tokens_in
             )
@@ -713,6 +827,7 @@ def aggregate_events(
         "tokens_in": tokens["tokens_in"],
         "tokens_out": tokens["tokens_out"],
         "tokens_cached": tokens["tokens_cached"],
+        "tokens_cache_write": tokens["tokens_cache_write"],
         "tokens_input_total": tokens["tokens_input_total"],
         "tokens_total": tokens_total,
         "tokens_source": tokens_source,
@@ -742,9 +857,23 @@ def aggregate_events(
         "routing_shares": {
             name: _rate(count, routing_total) for name, count in routing.most_common()
         },
-        "models": dict(models),
-        # 无单价配置时为 None，不编造成本
-        "cost": _cost(dict(tokens), extract_prices(prices) if prices else None),
+        "models": _models_with_cost(models, extract_prices(prices) if prices else None),
+        "tool_stats": {
+            name: {
+                "calls": calls,
+                "failures": tool_failures.get(name, 0),
+                "success_rate": _rate(calls - tool_failures.get(name, 0), calls),
+                "avg_latency_ms": round(
+                    sum(tool_latency_by_tool.get(name, ()))
+                    / max(1, len(tool_latency_by_tool.get(name, ()))),
+                    1,
+                ) if tool_latency_by_tool.get(name) else 0.0,
+                "p50_latency_ms": round(quantile(tool_latency_by_tool.get(name, ()), 0.5), 1),
+            }
+            for name, calls in tools.most_common()
+        },
+        # 无单价配置时为 None，不编造成本；按模型单价优先于全局单价汇总
+        "cost": _total_cost(models, dict(tokens), extract_prices(prices) if prices else None),
     }
     return {
         "days": days,
@@ -823,12 +952,26 @@ def render_summary(report: dict[str, Any]) -> str:
                 f"{name} {count}（{shares.get(name, 0):.1%}）"
                 for name, count in routing.items()
             ))
+        tool_stats = summary.get("tool_stats") or {}
+        if tool_stats:
+            ranked = sorted(
+                tool_stats.items(),
+                key=lambda item: (-item[1].get("success_rate", 0), item[0]),
+            )
+            lines.append("工具成功率/延迟: " + "、".join(
+                f"{name} {row.get('success_rate', 0):.0%}/{row.get('avg_latency_ms', 0):.0f}ms"
+                f"（{row.get('calls', 0)} 次）"
+                for name, row in ranked[:8]
+            ))
         cost = summary.get("cost")
         if cost:
             suffix = "（仅已配置单价部分）" if cost.get("partial") else ""
+            write_part = (
+                f" / 缓存写入 {cost.get('cache_write', 0)}" if cost.get("cache_write") else ""
+            )
             lines.append(
                 f"估算成本: {cost.get('total', 0)} {cost.get('currency', '')}".rstrip()
-                + f"（输入 {cost.get('input', 0)} / 输出 {cost.get('output', 0)}）{suffix}"
+                + f"（输入 {cost.get('input', 0)} / 输出 {cost.get('output', 0)}{write_part}）{suffix}"
             )
     if report["tool_failures"]:
         lines.append("")

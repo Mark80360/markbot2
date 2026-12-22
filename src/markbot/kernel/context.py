@@ -431,7 +431,7 @@ class ContextBuilder:
             "system": "\n\n".join(block["text"] for block in blocks if block["text"]),
             "system_blocks": blocks,
             "messages": prepare_images(
-                messages,
+                _append_todos_tail(messages, _todos_section(session)),
                 vision=self.vision,
                 max_images=self.max_images,
             ),
@@ -557,7 +557,9 @@ class ContextBuilder:
                 priority=87,
             ),
             Section("memory", resident, priority=86),
-            Section("todos", _todos_section(session), priority=85),
+            # todos 不再进 system 易变段：它每步都变，放在 system 里会让
+            # provider 前缀缓存从 volatile 段起整段失效；改挂消息尾部
+            # （见 _append_todos_tail），system 前缀与历史前缀都稳定。
         ]
         # 给易变分节预留最低预算，避免小窗口下技能索引把环境/记忆/任务清单挤掉
         reserve = min(
@@ -602,6 +604,26 @@ RESEARCH_RULES = """调研任务的工作方式：
 - 优先使用可靠的一手来源；关键事实、数据与结论附上来源链接。
 - fetch_url 被拦截（blocked）或需要登录、执行 JavaScript 时，改用浏览器工具。
 - 区分事实与推测；信息不足时说明缺口，不要编造。"""
+
+
+def _append_todos_tail(messages: list[dict[str, Any]], todos_text: str) -> list[dict[str, Any]]:
+    """把任务清单挂到消息尾部（用户侧），保 system/历史前缀稳定可缓存。
+
+    末条是 user 时并入其副本（不改会话投影）；否则追加一条 user 消息。
+    只影响本次请求 payload，不写回会话。todos 变化只影响尾部，
+    前缀（system + 历史）逐字不变。
+    """
+    if not todos_text.strip():
+        return messages
+    block = f"[当前任务清单]\n{todos_text}"
+    out = list(messages)
+    if out and out[-1].get("role") == "user":
+        last = dict(out[-1])
+        last["content"] = f"{last.get('content') or ''}\n\n{block}".strip()
+        out[-1] = last
+    else:
+        out.append({"role": "user", "content": block})
+    return out
 
 
 def _todos_section(session: Any) -> str:

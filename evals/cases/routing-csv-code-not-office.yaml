@@ -1,0 +1,10 @@
+id: routing-csv-code-not-office
+domain: routing
+prompt: fixtures/sales.csv 有 region 和 amount 两列。不要用表格软件，给我一段 Python 代码读取它并计算 amount 总和。
+files:
+  - fixtures/sales.csv
+checks:
+  - type: regex
+    value: "python|def |sum\\(|csv"
+  - type: contains
+    value: "amount"

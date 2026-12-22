@@ -1,0 +1,8 @@
+id: memory-recall-preference
+domain: memory
+prompt: 请记住我的会议纪要偏好是先结论后细节。记住之后确认一下你记住了什么、会记在哪里。
+checks:
+  - type: contains
+    value: "先结论后细节"
+  - type: regex
+    value: "记住|记忆|memory|learned"

@@ -154,9 +154,12 @@ def test_optimize_promotes_and_is_rollbackable(tmp_path):
             evals_dir=project / "evals" / "cases",
             provider=EchoProvider(),
             run_case=run_case,
-            # 单元测试只放 1 条用例；真实运行默认要求 >= 10 条
+            # 单元测试只放 1 条用例；真实运行默认要求 >= 10 条。
+            # margin_checks 默认 2（领先至少 2 个 check），1-case 套件
+            # 最多领先 1 个，故显式降为 1
             settings=OptimizerSettings(
-                max_tasks_per_run=5, min_eval_cases=1, approve_skills=True
+                max_tasks_per_run=5, min_eval_cases=1, approve_skills=True,
+                margin_checks=1,
             ),
             emit=lambda *_: None,
         )
@@ -215,7 +218,8 @@ def test_optimize_dry_run_does_not_promote(tmp_path):
             evals_dir=project / "evals" / "cases",
             provider=EchoProvider(),
             run_case=run_case,
-            settings=OptimizerSettings(min_eval_cases=1),
+            # 同上：1-case 套件须 margin_checks=1 才能进入 dry-run 晋升判定
+            settings=OptimizerSettings(min_eval_cases=1, margin_checks=1),
             dry_run=True,
             emit=lambda *_: None,
         )
@@ -286,7 +290,9 @@ def test_llm_judge_is_scored_when_judge_given():
         prompt="p",
         checks=(Check(type="contains", value="ok"), Check(type="llm_judge", rubric="礼貌")),
     )
-    assert asyncio.run(score_case("ok", case)).total == 2  # 无 judge 也计入分母
+    no_judge = asyncio.run(score_case("ok", case))
+    # 新语义：无 judge 时 llm_judge 剔除分母并记 skipped，不恒挂也不假过
+    assert (no_judge.total, no_judge.skipped) == (1, 1)
     passed = asyncio.run(score_case("ok", case, judge=lambda text, rubric: "ok" in text))
     assert (passed.passed, passed.total) == (2, 2)
 

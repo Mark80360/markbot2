@@ -15,7 +15,7 @@ from markbot.kernel.context import Section, compose_sections
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
 from markbot.kernel.runtime_view import SkillIndex
-from markbot.memory.consolidator import Consolidator, restore_snapshot
+from markbot.memory.consolidator import Consolidator, _parse_candidates, restore_snapshot
 from markbot.memory.journal import Journal, SessionBatch, load_cursor, save_cursor
 from markbot.memory.lifespan import annotate, inject_line, split_meta, status
 from markbot.memory.provider import MemoryProvider
@@ -550,7 +550,8 @@ def test_skill_description_with_yaml_specials_stays_indexable(tmp_path):
     assert meta.description == description
 
 
-def test_consolidator_can_promote_skill(tmp_path):
+def test_consolidator_new_skill_waits_for_approval(tmp_path):
+    # 新语义：consolidator 新建技能一律走 pending 审批，不自动落盘晋升
     home = tmp_path / "home"
     learned = home / "learned"
     _write_session(home, "sess_S", [{"role": "user", "content": "以后按这个流程部署"}])
@@ -559,8 +560,10 @@ def test_consolidator_can_promote_skill(tmp_path):
         '"steps": ["跑测试", "构建", "部署"]}]'
     )
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
-    assert report.written == 1 and report.cursor_advanced
-    assert (learned / "skills" / "deploy-flow" / "SKILL.md").exists()
+    assert report.pending == 1 and report.written == 0 and report.cursor_advanced
+    assert not (learned / "skills" / "deploy-flow" / "SKILL.md").exists()
+    pending = list((home / "memory" / "staging" / "pending-skills").glob("*.md"))
+    assert pending and "跑测试" in pending[0].read_text(encoding="utf-8")
 
 
 def test_memory_package_imports_standalone(repo_root):
@@ -596,6 +599,49 @@ def test_consolidator_invalid_json_keeps_cursor(tmp_path):
 
     assert report.incomplete and not report.cursor_advanced
     assert not (home / "memory" / "cursor.json").exists()
+
+
+def test_parse_candidates_tolerates_prose_brackets():
+    cases = [
+        '说明[可选]：\n[{"text": "以后用中文", "target": "memory"}]',
+        '[{"text": "以后用中文", "target": "memory"}]\n[完成]',
+        '```json\n[{"text": "以后用中文", "target": "memory"}]\n```',
+        '结果如下：\n```json\n[{"text": "以后用中文", "target": "memory"}]\n```\n以上',
+    ]
+    for text in cases:
+        parsed = _parse_candidates(text)
+        assert parsed and parsed[0]["text"] == "以后用中文", text
+    assert _parse_candidates("不是 JSON") is None
+    assert _parse_candidates('{"candidates": [{"text": "x", "target": "memory"}]}')[0][
+        "text"
+    ] == "x"
+
+
+def test_consolidator_parse_failure_poison_after_max_attempts(tmp_path):
+    home = tmp_path / "home"
+    _write_session(home, "sess_P", [{"role": "user", "content": "以后回复用中文"}])
+    provider = _StaticProvider("不是 JSON，密钥 " + SECRET)
+    consolidator = Consolidator(
+        home / "learned", home=home, provider=provider, max_write_attempts=2
+    )
+
+    first = asyncio.run(consolidator.run())
+    assert first.incomplete and not first.poisoned and not first.cursor_advanced
+    assert not (home / "memory" / "cursor.json").exists()
+    assert not list((home / "memory" / "staging").glob("poison-*-parse.json"))
+
+    second = asyncio.run(consolidator.run())
+    assert second.poisoned and second.cursor_advanced and second.incomplete
+    assert (home / "memory" / "cursor.json").exists()
+    poison = list((home / "memory" / "staging").glob("poison-*-parse.json"))
+    assert len(poison) == 1
+    text = poison[0].read_text(encoding="utf-8")
+    assert SECRET not in text
+    payload = json.loads(text)
+    assert payload["kind"] == "parse" and "不是 JSON" in payload["raw_output"]
+
+    third = asyncio.run(consolidator.run())
+    assert third.no_input
 
 
 def test_consolidator_rollback_removes_new_skill(tmp_path):

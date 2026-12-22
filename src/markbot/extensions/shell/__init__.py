@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
@@ -40,12 +42,113 @@ class RunIn(BaseModel):
     )
 
 
-# 看起来是测试/检查/构建的命令：执行后记为一次验证（ADR 0012）
-_VERIFY = re.compile(
-    r"\b(pytest|py\.test|unittest|tox|nox|ruff|flake8|mypy|pyright|pylint|eslint|tsc|jest|vitest|"
-    r"go (test|vet|build)|cargo (test|check|build|clippy)|mvn (test|verify)|gradle\w* test|"
-    r"(npm|pnpm|yarn)( run)? (test|lint|build|typecheck)|make (test|check|lint))\b"
-)
+# 真实测试/检查/构建命令的识别（ADR 0012 验证闭环）。
+#
+# 旧实现是全文正则：``echo pytest``、``grep -r pytest .``、``cat pytest.ini``
+# 都算「验证过」，退出码 0 就放行。现按命令段解析：每段的程序名（剥掉
+# 环境赋值、sudo/time/nice、路径与 .exe 后缀）必须是已知验证工具，且
+# 退出码必须能代表它——验证段之后跟 ``;`` / ``||`` / 管道时，整体退出码
+# 是后面命令的（``pytest; echo done``、``pytest || true``），不算验证。
+_VERIFY_PROGRAMS = frozenset({
+    "pytest", "py.test", "tox", "nox", "ruff", "flake8", "mypy", "pyright",
+    "pylint", "eslint", "tsc", "jest", "vitest", "mocha", "ava",
+})
+_VERIFY_SUBCOMMANDS = {
+    "go": {"test", "vet", "build"},
+    "cargo": {"test", "check", "build", "clippy"},
+    "mvn": {"test", "verify", "package"},
+    "gradle": {"test", "check", "build"},
+    "gradlew": {"test", "check", "build"},
+    "make": {"test", "check", "lint"},
+    "dotnet": {"test", "build"},
+    "swift": {"test", "build"},
+}
+_PACKAGE_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
+_PACKAGE_SCRIPTS = {"test", "lint", "build", "typecheck", "check"}
+_PYTHON_MODULES = {"pytest", "unittest", "mypy", "ruff", "flake8", "pylint", "pyright"}
+_WRAPPERS = {"sudo", "time", "nice", "command", "env", "xargs"}
+_INFO_FLAGS = {"--version", "-v", "--help", "-h", "version", "--collect-only", "--co"}
+_SEGMENT_SPLIT = re.compile(r"(\|\||&&|;|\||\n)")
+
+
+def _segment_argv(segment: str) -> list[str]:
+    segment = segment.strip().strip("()")
+    if not segment:
+        return []
+    try:
+        argv = shlex.split(segment, posix=True)
+    except ValueError:
+        argv = segment.split()
+    # 剥掉 VAR=value 环境赋值与包装器（sudo/time/nice/env VAR=value ...）
+    while argv:
+        head = argv[0]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", head):
+            argv = argv[1:]
+            continue
+        name = Path(head).name.lower().removesuffix(".exe")
+        if name in _WRAPPERS:
+            argv = argv[1:]
+            # env/nice 可能带选项；只剥明显的 -x 选项，命令本体保留
+            while argv and argv[0].startswith("-") and "=" not in argv[0]:
+                argv = argv[1:]
+            continue
+        break
+    return argv
+
+
+def _is_verify_argv(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    program = Path(argv[0]).name.lower().removesuffix(".exe")
+    args = [a.lower() for a in argv[1:]]
+    if any(a in _INFO_FLAGS for a in args):
+        return False
+    if program in _VERIFY_PROGRAMS:
+        # ruff 只认 check/format --check；裸 ruff 是帮助信息
+        if program == "ruff":
+            return bool(args) and args[0] in {"check", "format"}
+        return True
+    if program in {"python", "python3", "py"} or re.fullmatch(r"python3\.\d+", program):
+        return len(args) >= 2 and args[0] == "-m" and args[1] in _PYTHON_MODULES
+    if program in {"uv", "poetry", "pipenv", "hatch"}:
+        # uv run pytest / poetry run ruff check ...
+        return len(args) >= 2 and args[0] == "run" and _is_verify_argv(argv[2:])
+    if program in {"npx", "pnpm", "yarn", "bunx"} and args and args[0] in _VERIFY_PROGRAMS:
+        return _is_verify_argv(argv[1:])
+    if program in _PACKAGE_RUNNERS:
+        rest = args[1:] if args and args[0] == "run" else args
+        return bool(rest) and rest[0] in _PACKAGE_SCRIPTS
+    if program == "node":
+        return bool(args) and args[0] == "--test"
+    subcommands = _VERIFY_SUBCOMMANDS.get(program)
+    if subcommands:
+        return any(a in subcommands for a in args if not a.startswith("-"))
+    return False
+
+
+def is_verification_command(command: str) -> bool:
+    """命令是否真的跑了测试/检查，且整体退出码能代表验证结果。"""
+    text = str(command or "").strip()
+    if not text:
+        return False
+    parts = _SEGMENT_SPLIT.split(text)
+    segments = parts[0::2]
+    operators = parts[1::2]
+    pipefail = "pipefail" in text
+    for index, segment in enumerate(segments):
+        if not _is_verify_argv(_segment_argv(segment)):
+            continue
+        # 验证段之后的连接方式决定退出码归谁：
+        # - 无后续段：退出码就是验证的；
+        # - && 后续：整体 0 意味着验证段为 0；
+        # - ; / || / |（无 pipefail）：退出码被后续命令掩盖，不算。
+        following = operators[index] if index < len(operators) else ""
+        if following in ("", "&&"):
+            return True
+        if following == "|" and pipefail:
+            return True
+        # 本段被掩盖；继续看后面的段是否还有可信的验证
+    return False
 
 
 def _injectable(config) -> list[str]:
@@ -89,6 +192,10 @@ def setup(api: ExtensionAPI) -> None:
                         f"未配置密钥: {name}（在 config.toml 的 [secrets] 中添加）"
                     )
         timeout_s = min(args.timeout_s, MAX_COMMAND_TIMEOUT_S)
+        # shell 改文件不经 fs 工具：命令前后 git status 差分补记 file_changes，
+        # 否则 sed -i / 重定向改代码后验证闭环看不到改动（防绕过 enforce）。
+        root = getattr(ctx.env, "root", None)
+        before = tracking.git_status_snapshot(root)
         if env:
             result = await ctx.env.exec(args.command, timeout_s=timeout_s, env=env)
         else:
@@ -96,9 +203,20 @@ def setup(api: ExtensionAPI) -> None:
             result = await ctx.env.exec(args.command, timeout_s=timeout_s)
         content = result.combined()
         details = {"returncode": result.returncode}
-        if _VERIFY.search(args.command):
+        session = getattr(ctx, "session", None)
+        changed = tracking.record_git_diff(
+            session, before, tracking.git_status_snapshot(root)
+        )
+        if changed:
+            details["file_changes"] = changed[:50]
+        if is_verification_command(args.command):
+            # 只有真实验证命令 + 退出码 0 才算通过；失败只记录不刷新
+            # verified_at（见 _tracking.mark_verified）。
             tracking.mark_verified(
-                getattr(ctx, "session", None), ok=result.ok, kind="command", summary=args.command[:200]
+                session,
+                ok=bool(result.ok and result.returncode == 0 and not result.timed_out),
+                kind="command",
+                summary=args.command[:200],
             )
         if names:
             details["secrets"] = names
@@ -132,4 +250,4 @@ def setup(api: ExtensionAPI) -> None:
     )
 
 
-__all__ = ["RunIn", "setup"]
+__all__ = ["RunIn", "is_verification_command", "setup"]

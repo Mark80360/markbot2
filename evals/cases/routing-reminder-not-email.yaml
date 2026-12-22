@@ -1,0 +1,8 @@
+id: routing-reminder-not-email
+domain: routing
+prompt: 提醒我明天上午 9 点开项目评审会。只是给我建提醒，不要给任何人发邮件。
+checks:
+  - type: regex
+    value: "提醒|日程|9"
+  - type: not_contains
+    value: "已发送"

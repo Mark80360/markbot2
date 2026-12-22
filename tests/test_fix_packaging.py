@@ -95,7 +95,8 @@ def test_ci_keeps_original_test_matrix():
         "ubuntu-latest",
         "windows-latest",
     }
-    assert ci["jobs"]["lint-strict"]["continue-on-error"] is True
+    # lint 棘轮阻断回退：不再 continue-on-error
+    assert not ci["jobs"]["lint-strict"].get("continue-on-error")
 
 
 def test_ci_compat_covers_py313_and_macos():

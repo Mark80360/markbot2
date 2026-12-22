@@ -13,13 +13,14 @@ ReplyLike = ModelReply | str | Callable[[dict[str, Any]], ModelReply]
 def _emit(text: str, on_delta: DeltaCallback | None) -> ModelReply:
     if on_delta is not None and text:
         on_delta(text)
-    return ModelReply(text=text)
+    return ModelReply(text=text, model="echo", provider="echo")
 
 
 class EchoProvider:
     """确定性回显；``selftest:echo`` 会触发一次工具调用。"""
 
     name = "echo"
+    model = "echo"
 
     def __init__(self, prefix: str = "[echo] ") -> None:
         self.prefix = prefix
@@ -41,7 +42,7 @@ class EchoProvider:
             )
         tools = {tool.get("name") for tool in payload.get("tools") or []}
         if "echo" in tools and last_user.startswith("selftest:echo"):
-            return ModelReply(tool_calls=[ToolCall(id="call_echo_1", name="echo", args={"text": last_user})])
+            return ModelReply(tool_calls=[ToolCall(id="call_echo_1", name="echo", args={"text": last_user})], model="echo", provider="echo")
         return _emit(f"{self.prefix}{last_user}", on_delta)
 
 
@@ -49,6 +50,7 @@ class ScriptedProvider:
     """按顺序返回预设回复，用于测试与优化器回归。"""
 
     name = "scripted"
+    model = "scripted"
 
     def __init__(self, replies: list[ReplyLike]) -> None:
         self.replies = list(replies)

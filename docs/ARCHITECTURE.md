@@ -1,0 +1,154 @@
+# MarkBot2 架构
+
+本文是结构总览；协作约束（依赖方向、回合不变量、并发与门禁）以仓库根目录
+`AGENTS.md` 为准，用户向说明见 `README.md`，历史决策编号见
+[`decisions/README.md`](decisions/README.md)。
+
+## 分层与依赖方向
+
+```text
+schema  <-  api  <-  kernel  <-  server / cron  <-  cli
+                \           (memory 库层：extensions / server / cli 可用，kernel 不可用)
+                 <-  extensions (+ memory)
+optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_auth）
+```
+
+- `src/markbot/schema/`：纯数据模型与纯规则（白名单、哈希、学习层写锁、会话日志
+  `SessionLog`），不 import 任何其他层。
+- `src/markbot/api/`：冻结契约（工具、执行环境、媒体等），只能依赖 `schema`；
+  新增字段要兼容旧值。
+- `src/markbot/kernel/`：极薄 Kernel——模型调用、工具执行、会话持久化、权限策略
+  （`PermissionPolicy.check`）、运行时视图合成（`registry`）、配置与信任表。
+  不依赖 `memory`：常驻记忆由 memory 扩展经
+  `api.append_entry("context_providers", factory)` 注入。
+- `src/markbot/extensions/`：内置扩展（fs、shell、git、search、web、browser、
+  desktop、mcp、memory、skills、agents、plan、process、report、sysops、
+  vision、dev 等），只依赖 `api` 与库层
+  `memory`；子进程一律走 `ctx.env`。
+- `src/markbot/server/`：HTTP 入口与后台线程（应用服务层），不依赖 `cli`；
+  负责装配并启动 cron 调度器（只允许 `server -> cron`，`tests/test_dependencies.py`
+  守这条边）。
+- `src/markbot/cron/`：定时任务定义、调度与执行；不得反向 import `server`。
+- `src/markbot/cli/`：只解析参数（chat / serve / gateway / eval / optimize /
+  trust / doctor 等子命令）。
+- `src/markbot/optimizer/`：离线优化器，读已完成会话产出提示词与技能候选；
+  候选通过回归评测门禁才晋升到学习层，晋升有快照、可回滚（`markbot rollback`）。
+- `src/markbot/memory/`：长期记忆库层（存储、检索、整理）。
+
+删掉仓库顶层 `capabilities/` 后 `markbot selftest` 仍然通过——Kernel 不依赖
+任何分发包。
+
+## 仓库顶层目录
+
+| 目录 | 内容 |
+|---|---|
+| `channels/feishu/`、`channels/weixin/` | 独立进程的渠道网关，只经本机 HTTP（带 `X-MarkBot-Token`）调用 `markbot serve`；例外是日志复用 `markbot.kernel.gateway_log`。收件箱/发件箱落库，重启不丢消息。 |
+| `capabilities/` | 随仓库分发的能力包（clawhub、cron、github、office、skill-creator、tmux、weather），每个含 `markbot.toml` manifest；加载受能力上限与信任表约束。 |
+| `evals/` | 评测集：`cases/`（优化器回归集）、`coding/`、`browser/`、`fixtures/`、`baselines.json`（各套件最低通过率）。 |
+| `scripts/` | `lint_strict.sh`（严格 lint 棘轮）、`bootstrap_git.sh`（git 初始化与提交前门禁）。 |
+| `tests/` | pytest 全量测试；`test_dependencies.py` 守依赖方向，`test_loop_guard.py` 守回合不变量。 |
+| `docs/` | 本文档、决策索引、试运行手册。 |
+
+## 运行时形态
+
+- 终端：`markbot "<prompt>"` 一次性执行，`markbot chat` 多轮会话。
+- 常驻：`markbot gateway start|run` 托管 `markbot serve`（默认
+  `http://127.0.0.1:8787`）与已配置的飞书/微信渠道子进程；`run` 为前台守护
+  模式（systemd / Windows 计划任务，子进程指数退避拉起）。`markbot service`
+  管理开机自启。
+- 定时任务调度器随 `serve`/`gateway` 启动；无人值守时需要确认的操作一律拒绝，
+  创建任务时会预先提示这类风险。
+- 状态都在 `~/.markbot/`（可用 `MARKBOT_HOME` 覆盖）：`config.toml`、
+  `secrets.toml`（0600）、`trust.json`、`workspace/`、`media/`、`channels/`、
+  `packages/`、`learned/`、`snapshots/`、`sessions/`、`cron/`、`memory/`、
+  `gateway/`、`optimizer/`、`logs/`、`cache/`，以及 `VERSION` 版本戳、
+  `commitments.db`、`notify.db`（通知门控去重/延迟队列）、`.serve.lock`。
+  项目级覆盖在
+  `<project>/.markbot/`（`settings.toml`、扩展、技能、信任表）。
+- 会话归档以 `events.jsonl` 为唯一事实来源；`messages` 是其投影缓存，
+  读归档一律经 `schema.session_log.SessionLog`（ADR 0007）。
+- 密钥只放 `secrets.toml` 或 `env:NAME` 引用，只在工具边界经 `ctx.secret()`
+  获取，不进模型上下文；归档与日志写入前统一 `redact_secrets`。
+
+## 权限与信任（摘要）
+
+- 四档 `profile`：`strict` / `standard`（默认）/ `trusted` / `unrestricted`。
+  档位只决定「问不问」，能力清单（`fs.read:<glob>`、`exec:<program>` 等）、
+  工作区与受保护目录边界始终生效。
+- 分发包首次加载默认拒绝，`markbot trust <name>` 按内容哈希批准；
+  内容变化后重新变为未信任。`[packages] trust_repo_from_git` 默认关闭，
+  打开后仓库内置包在已提交且无未提交改动时才自动信任（开发模式）。
+- 渠道 `allow_from` 为空表示拒绝所有发送者，必须显式填写允许的发送者 id。
+
+## 打包
+
+构建后端是 hatchling（`pyproject.toml` 的 `[build-system]`）：运行时资源在
+仓库顶层目录，不在 `src/` 下，需要 `force-include` 映射进 wheel；
+setuptools 没有 force-include，`package-data` 写 `../../channels/**/*`
+会被静默丢弃（已实测）。
+
+- wheel：`src/markbot` 包 + `channels/`、`capabilities/`、`evals/` 映射为
+  `markbot/_bundled/channels|capabilities|evals`。不映射到 site-packages
+  顶层：`channels` 等名字太通用会与其它包冲突，且现有相对路径逻辑在
+  site-packages 布局下也对不上（见下）。
+- sdist：同样的顶层目录原样进包（`docs/`、`scripts/`、`tests/`、`AGENTS.md`
+  一并），保证从 sdist 构建 wheel 时 force-include 的源目录存在。
+  hatchling 不读 `MANIFEST.in`，不要新增该文件指望它生效。
+- editable 安装（`pip install -e .`）时 `_bundled/` 是 site-packages 里的
+  一份拷贝，不随源码更新；开发时应优先命中仓库顶层目录。
+
+### 运行时定位
+
+`src/markbot/_resources.py::bundled_path` 统一资源定位：仓库布局优先，
+其次包内 `markbot/_bundled/`。渠道脚本（`cli/gateway.py::_channel_script`）、
+内置能力包（`kernel/registry.py::_package_sources`，随包分发默认信任、
+用户/项目包仍走 hash trust）、evals（`cli/main.py::_evals_root`）都经它
+回退；`server/http.py` 的运行时指纹同时监视实际使用的目录。
+
+CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
+内的 `docs/` 内容、在空目录用新 venv 装 wheel 后 `markbot --help` 与
+`markbot selftest` 通过、安装后 `_bundled` 资源齐全。
+
+## 可靠性与工程地基
+
+- 验证闭环（ADR 0012）：验证失败不写 `verified_at`（只记失败记录）；
+  shell 工具按命令段识别真实验证命令（pytest/ruff/npm test 等），
+  `echo pytest`、`pytest || true` 不算；shell 改文件用命令前后
+  `git status` 差分补记 `file_changes`，防绕过 enforce；检测不到
+  测试配置的项目 enforce 降为 remind 一次，不双催。
+- 技能安装链：ClawHub 只下载到 workspace 暂存目录，审查后经
+  `markbot skills import --source clawhub --slug … --version …` 进
+  learned 并记录 provenance（slug/版本/内容 hash，代码计算）。
+  workspace 绝不注册为技能根（registry 拒绝）。`markbot trust <name>
+  --diff` 展示与已批准版本的文件级变更清单（批准时逐文件记哈希）。
+- 通知门控（`cron/notify.py` + `channels/_shared.py` 同口径）：
+  回复 `NO_REPLY`/空标记不投递；内容指纹窗口去重；`[notify]`
+  免打扰时段内 normal/low 延迟投递（延迟队列由 cron tick 刷出，
+  渠道侧复用 outbox `next_at`），`urgent` 穿透。cron 结果、失败
+  告警、异步任务主动推送、commitments 提醒统一过门控。
+- Commitments（`cron/commitments.py`）：承诺/待办 SQLite 表
+  （标题/到期/状态/来源/优先级），`commitments` 工具
+  add/list/complete/cancel（声明 `ui` 能力）；到期检查复用 cron
+  调度 tick，提醒走通知门控，不另起调度器。
+- 工程地基：`/metrics` 需本机令牌（只有 `/health` 免鉴权且只回
+  status）；数据目录 `VERSION` 戳（markbot/schema 版本）；
+  `markbot backup|restore`（manifest 逐文件 sha256 校验，默认不含
+  密钥，serve 运行中拒绝恢复）；同 home 双 serve 锁文件
+  （`.serve.lock`，第二实例明确报错）；日志带 `turn_id` +
+  `session_id` 关联字段（`cron/logctx.py`，contextvars 传播）。
+
+## 门禁与 CI
+
+提交前全绿：
+
+```bash
+.venv/bin/ruff check src tests
+.venv/bin/python -m pytest -q
+```
+
+`.github/workflows/ci.yml`：`test`（Linux/Windows × Python 3.12，ruff +
+shell 冒烟 + 全量测试 + selftest）、`test-compat`（Python 3.13 与 macOS）、
+`package`（构建 + 空目录安装验证）、`extras`（每个可选依赖与 `all` 组合
+逐个安装冒烟）、`lint-strict`（ruff B/UP/SIM/RUF/BLE001 + pyright
+棘轮，计数超过 `scripts/.lint_baseline` 即阻断；工具缺失时脚本 fail）。
+夜间评测见 `.github/workflows/eval.yml`（需显式启用变量与密钥）。

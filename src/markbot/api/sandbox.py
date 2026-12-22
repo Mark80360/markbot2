@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import signal
@@ -263,6 +264,15 @@ async def _communicate(proc: asyncio.subprocess.Process, timeout_s: float) -> Pr
         _kill_tree(proc)
         task.cancel()
         raise
+    # 进程已退出时显式关闭 transport：否则 proc/transport 引用环要等
+    # 循环 GC 才回收，事件循环已关闭时 __del__ 会报
+    # "Event loop is closed"（PytestUnraisableExceptionWarning）
+    if proc.returncode is not None:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            # 清理失败不掩盖执行结果
+            with contextlib.suppress(Exception):
+                transport.close()
     return ProcessResult(
         returncode=proc.returncode if proc.returncode is not None else -1,
         stdout=_decode(out),

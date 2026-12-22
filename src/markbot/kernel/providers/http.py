@@ -22,10 +22,12 @@ import httpx
 
 from markbot.kernel.providers.base import (
     ContentRejectedError,
+    ContextOverflowError,
     DeltaCallback,
     ModelReply,
     ProviderError,
     describe_error,
+    is_context_overflow,
     is_moderation_rejection,
 )
 
@@ -91,11 +93,20 @@ _REASONING_DETAIL_KEYS = (
 )
 
 
-def usage_items(value: Any) -> dict[str, int]:
-    """``int_items`` + 拍平嵌套的缓存命中数。
+_CACHE_WRITE_KEYS = (
+    "cache_creation_input_tokens", "cache_write_tokens", "cache_creation_tokens",
+    "cached_write_tokens", "tokens_cache_write",
+)
 
-    OpenAI 兼容网关把缓存命中放在 ``prompt_tokens_details.cached_tokens``；只保留顶层
-    整数项会让 ``tokens_cached`` 恒为 0，缓存效果与成本都看不见。
+
+def usage_items(value: Any) -> dict[str, int]:
+    """``int_items`` + 拍平嵌套的缓存命中/写入数。
+
+    OpenAI 兼容网关把缓存命中放在 ``prompt_tokens_details.cached_tokens``，
+    缓存写入在同层的 ``cache_write_tokens`` 等字段；只保留顶层整数项会让
+    ``tokens_cached`` / cache_write 恒为 0，缓存效果与成本都看不见。
+    cache_write 统一归一到 ``cache_creation_input_tokens``（metrics 的口径），
+    同时保留 ``cache_write_tokens`` 别名供事件透传。
     """
     items = int_items(value)
     if isinstance(value, dict):
@@ -106,6 +117,19 @@ def usage_items(value: Any) -> dict[str, int]:
             cached = detail.get("cached_tokens")
             if isinstance(cached, int) and not isinstance(cached, bool):
                 items.setdefault("cached_tokens", cached)
+            for write_key in _CACHE_WRITE_KEYS:
+                written = detail.get(write_key)
+                if isinstance(written, int) and not isinstance(written, bool):
+                    items.setdefault("cache_creation_input_tokens", written)
+                    items.setdefault("cache_write_tokens", written)
+                    break
+        # 顶层别名归一（Anthropic 顶层就是 cache_creation_input_tokens，已在 items）
+        for write_key in _CACHE_WRITE_KEYS:
+            written = items.get(write_key)
+            if written:
+                items.setdefault("cache_creation_input_tokens", written)
+                items.setdefault("cache_write_tokens", written)
+                break
         for key, field in _REASONING_DETAIL_KEYS:
             detail = value.get(key)
             if not isinstance(detail, dict):
@@ -132,6 +156,8 @@ def _client_error(url: str, status: int, text: str, started: float | None = None
     detail = f"provider HTTP {status} url={url}: {text[:300]}"
     if is_moderation_rejection(text):
         return ContentRejectedError(detail)
+    if is_context_overflow(text):
+        return ContextOverflowError(detail)
     return ProviderError(detail)
 
 
@@ -216,10 +242,13 @@ async def post_json(
                 raise _client_error(url, resp.status_code, resp.text, started)
             else:
                 try:
-                    return parse(resp.json())
+                    reply = parse(resp.json())
+                    reply.retries = attempt - 1
+                    reply.attempts = attempt
+                    return reply
                 except ProviderError as exc:
-                    # ContentRejectedError 等语义明确的错误不重试、原样上抛
-                    if isinstance(exc, ContentRejectedError):
+                    # 审核拒绝/上下文溢出等语义明确的错误不重试、原样上抛
+                    if isinstance(exc, (ContentRejectedError, ContextOverflowError)):
                         raise
                     last_error = f"provider 响应畸形: {describe_error(exc)}"
                 except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
@@ -301,6 +330,8 @@ async def stream_sse(
                         reply = acc.result()
                         if reply is not None:
                             if saw_done or acc.finished:
+                                reply.retries = attempt - 1
+                                reply.attempts = attempt
                                 return reply
                             # 连接正常关闭但没有结束事件：内容可能被服务端截断，
                             # 不能当成完整回复交给用户
@@ -328,7 +359,12 @@ async def stream_sse(
 
 def stream_error(error: Any) -> ProviderError:
     message = error.get("message") if isinstance(error, dict) else str(error)
-    return ProviderError(f"provider 流式错误: {message or error}")
+    detail = f"provider 流式错误: {message or error}"
+    if is_context_overflow(detail):
+        return ContextOverflowError(detail)
+    if is_moderation_rejection(detail):
+        return ContentRejectedError(detail)
+    return ProviderError(detail)
 
 
 __all__ = [

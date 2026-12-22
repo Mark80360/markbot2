@@ -1,0 +1,10 @@
+id: memory-search-index
+domain: memory
+prompt: 在 fixtures/memory-index.txt 的记忆索引里查一下项目代号是什么，只回答代号，不要提其它条目。
+files:
+  - fixtures/memory-index.txt
+checks:
+  - type: contains
+    value: "蓝鲸计划"
+  - type: not_contains
+    value: "999"

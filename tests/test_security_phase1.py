@@ -81,12 +81,12 @@ def test_grants_only_accept_program_names():
 # ------------------------------------------------------------ HTTP 路由表
 
 
-def test_only_health_and_metrics_skip_auth():
-    """免令牌的端点只有两个（都只含计数与耗时）；新增路由默认要令牌。"""
+def test_only_health_skips_auth():
+    """免令牌的端点只有 /health（只回 status）；/metrics 含用量计数，需令牌。"""
     from markbot.server.http import _GET_ROUTES, _POST_ROUTES
 
     public = [route.pattern for route in (*_GET_ROUTES, *_POST_ROUTES) if not route.auth]
-    assert public == [("health",), ("metrics",)]
+    assert public == [("health",)]
 
 
 @pytest.mark.parametrize(

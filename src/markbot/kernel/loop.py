@@ -20,15 +20,20 @@ from markbot.api.events import EventName
 from markbot.api.execution import ExecutionEnvironment
 from markbot.api.tool import ToolResult
 from markbot.api.ui import UI, NullUI
-from markbot.kernel.compaction import Compactor, estimate_chars, spill_tool_result
+from markbot.kernel.compaction import Compactor, spill_tool_result
 from markbot.kernel.context import ContextBuilder
 from markbot.kernel.daily_log import DailyLog
 from markbot.kernel.efficiency import (
     ReadonlyCache,
     StagnationTracker,
+    ToolLearning,
+    budget_exceeded,
+    budget_stop_text,
     decide_verification,
     dedupe_results,
+    invalidation_scope,
     is_cacheable,
+    is_context_overflow_error,
     path_hints,
     tool_may_mutate,
     workspace_fingerprint,
@@ -48,10 +53,21 @@ from markbot.kernel.providers.base import (
     ModelReply,
     Provider,
     describe_error,
+    provider_event_fields,
 )
-from markbot.kernel.routing import apply_decision, route
+from markbot.kernel.routing import (
+    apply_decision,
+    assess_complexity,
+    count_history_failures,
+    route,
+)
 from markbot.kernel.session import redact_known
-from markbot.kernel.tools import KernelToolContext, SessionToolCatalog, ToolRegistry
+from markbot.kernel.tools import (
+    KernelToolContext,
+    SessionToolCatalog,
+    ToolRegistry,
+    tool_subset_for_category,
+)
 from markbot.kernel.turn import turn_ui
 
 _TURN_USAGE_KEYS = (
@@ -66,6 +82,10 @@ _TURN_USAGE_KEYS = (
 
 _TURN_PROVIDER: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "markbot_turn_provider", default=None
+)
+# 本回合 routing category（工具子集按它选）；子代理回合各自设置/恢复
+_TURN_CATEGORY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "markbot_turn_category", default=""
 )
 
 
@@ -227,7 +247,11 @@ class LoopConfig:
     dev_checks: tuple[str, ...] = ()
     efficiency: Any = None
     routing: Any = None
+    # [agent.roles] 角色能力声明；路由时据此做 context_window / vision 硬约束
+    role_capabilities: Any = None
     # guided = 保留面向弱模型的教学规则与反复提醒；minimal = 只靠系统契约与硬预算
+    # 单回合 token 硬上限（输入总+输出，含旁路调用）；0 = 不限
+    turn_token_budget: int = 0
     prompt_style: str = "guided"
     # 是否向模型暴露 echo 等测试/诊断工具（离线/测试环境保留）
     expose_debug_tools: bool = True
@@ -325,6 +349,43 @@ def _needs_verification(session: Any, since: float | None = None, root: Path | N
     return False
 
 
+def _has_test_config(root: Path | None) -> bool:
+    """工作区里能否检测到测试/检查配置。
+
+    与 extensions._tracking.has_test_config 同口径；kernel 不能 import
+    extensions，这里保留最小判定（E 线接线）。检测不到时 enforce 降为
+    remind 一次：没有测试可跑的项目双催只会让模型编造验证。
+    """
+    if root is None or not Path(root).is_dir():
+        return False
+    base = Path(root)
+    try:
+        pyproject = (base / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pyproject = ""
+    if "[tool.pytest" in pyproject or "[tool.ruff" in pyproject:
+        return True
+    if any((base / name).exists() for name in (
+        "pytest.ini", "tox.ini", "noxfile.py", "conftest.py", "go.mod",
+        "Cargo.toml", "ruff.toml", ".ruff.toml", "mypy.ini",
+        "pyrightconfig.json", "tsconfig.json",
+    )):
+        return True
+    if (base / "tests").is_dir() and (pyproject or (base / "setup.py").exists()):
+        return True
+    package = base / "package.json"
+    if package.is_file():
+        try:
+            import json as _json
+
+            data = _json.loads(package.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and (data.get("scripts") or {}).get("test"):
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 def _changed_files(session: Any, limit: int = 5) -> str:
     names = [Path(path).name for path in (getattr(session, "file_changes", None) or {})]
     shown = "、".join(names[:limit])
@@ -382,6 +443,12 @@ class AgentLoop:
         ui: UI | None = None,
         compact_budget: int | None = None,
         compact_trigger_ratio: float = 0.8,
+        compact_fixed_overhead_chars: int = 0,
+        compact_min_budget_multiplier: float = 2.0,
+        compact_context_window_configured: bool | None = None,
+        compact_summary_input_max_chars: int = 0,
+        compact_summary_output_max_chars: int = 0,
+        compact_summary_tool_result_max_chars: int = 0,
         logs: DailyLog | None = None,
         files_root: Path | None = None,
         env: ExecutionEnvironment | None = None,
@@ -391,6 +458,8 @@ class AgentLoop:
         token_budget: int = 0,
         vision: Any = None,
         role_providers: dict[str, Any] | None = None,
+        shared_cache: ReadonlyCache | None = None,
+        tool_learning: ToolLearning | None = None,
     ) -> None:
         self._provider = provider
         self._role_providers = dict(role_providers or {})
@@ -423,17 +492,35 @@ class AgentLoop:
                 compact_provider or provider,
                 budget_chars=compact_budget,
                 trigger_ratio=compact_trigger_ratio or 0.8,
+                fixed_overhead_chars=compact_fixed_overhead_chars,
+                min_budget_multiplier=compact_min_budget_multiplier,
+                context_window_configured=compact_context_window_configured,
+                **{
+                    key: value
+                    for key, value in (
+                        ("summary_input_max_chars", compact_summary_input_max_chars),
+                        ("summary_output_max_chars", compact_summary_output_max_chars),
+                        ("summary_tool_result_max_chars",
+                         compact_summary_tool_result_max_chars),
+                    )
+                    if value
+                },
             )
             if compact_budget and compact_budget > 0
             else None
         )
 
         eff = getattr(self._cfg, "efficiency", None)
-        self._cache = (
+        # Kernel 级共享只读缓存：父子代理共用同一实例，失效一致
+        # （子代理写文件后父的缓存条目同步失效，反之亦然）。
+        self._cache = shared_cache if shared_cache is not None else (
             ReadonlyCache.from_config(eff)
             if getattr(eff, "enabled", True) and getattr(eff, "cache_enabled", True)
             else None
         )
+        # 工具选择学习同样 Kernel 级共享（父子历史合并排序）
+        self._tool_learning = tool_learning if tool_learning is not None else ToolLearning()
+        self._tools_chars_cache: dict[tuple[int, ...], int] = {}
 
     def _turn_provider(self) -> Any:
         return _TURN_PROVIDER.get() or self._provider
@@ -469,25 +556,71 @@ class AgentLoop:
         if self._logs:
             request = session.messages[-1].content if session.messages else session.request
             self._logs.begin_turn(session.id, request)
-        # 模型分级路由：每回合决策一次（中途换模型破坏 thinking 连续性）
+        # 模型分级路由：每回合决策一次（中途换模型破坏 thinking 连续性）。
+        # category 同时决定工具子集（simple_qa 降档）；路由关闭时仍做
+        # 一次确定性复杂度评估拿 category，子集开关见 [efficiency]
+        # tool_subsets_enabled（[efficiency]，默认开）。
         provider_token = None
         routing_cfg = getattr(self._cfg, "routing", None)
+        last_msg = session.messages[-1] if session.messages else None
+        prompt_text = str(getattr(last_msg, "content", "") or session.request or "")
+        images = getattr(last_msg, "images", None) or []
+        meta_in = getattr(session, "metadata", None) or {}
+        # 历史失败按 stopped_reason 序列数有效失败（取消/预算不算，见
+        # routing.count_history_failures）；旧会话只有 consecutive_failures
+        # 计数时回退用它。previous_category 是上轮路由类别（本轮覆写前读），
+        # history_chars 是本轮之前历史的字符数（不含当前 prompt）。
+        failure_reasons = meta_in.get("failure_reasons")
+        if not isinstance(failure_reasons, list):
+            failure_reasons = None
+        failures = (
+            count_history_failures(failure_reasons)
+            if failure_reasons is not None
+            else int(meta_in.get("consecutive_failures", 0) or 0)
+        )
+        previous_category = str(meta_in.get("_routing_category", "") or "")
+        history_chars = sum(
+            len(str(getattr(msg, "content", "") or ""))
+            for msg in (session.messages[:-1] if session.messages else [])
+        )
+        category = ""
         if routing_cfg is not None and getattr(routing_cfg, "enabled", True):
-            last_msg = session.messages[-1] if session.messages else None
-            prompt_text = str(getattr(last_msg, "content", "") or session.request or "")
-            images = getattr(last_msg, "images", None) or []
-            failures = int((getattr(session, "metadata", None) or {}).get(
-                "consecutive_failures", 0) or 0)
             decision = route(
                 prompt_text, routing=routing_cfg,
                 available_roles=list(self._role_providers),
                 has_attachments=bool(images), attachment_count=len(images),
-                history_failures=failures,
+                history_failures=failures, failure_reasons=failure_reasons,
+                history_chars=history_chars,
+                previous_category=previous_category,
+                role_capabilities=getattr(self._cfg, "role_capabilities", None),
+                fixed_overhead_chars=int(
+                    getattr(self._compactor, "fixed_overhead_chars", 0) or 0
+                ),
             )
+            category = str(getattr(decision, "category", "") or "")
             target = self._role_providers.get(decision.role) or self._provider
             provider_token = _TURN_PROVIDER.set(apply_decision(target, decision))
             if self._logs:
                 self._logs.event("routing", session=session.id, **decision.event_fields())
+        else:
+            try:
+                category = assess_complexity(
+                    prompt_text, has_attachments=bool(images),
+                    attachment_count=len(images), history_failures=failures,
+                    failure_reasons=failure_reasons,
+                    history_chars=history_chars,
+                    previous_category=previous_category,
+                    routing=routing_cfg,
+                ).category
+            except Exception:  # noqa: BLE001 - 评估失败给全集，不挡回合
+                category = ""
+        category_token = _TURN_CATEGORY.set(category)
+        try:
+            meta = getattr(session, "metadata", None)
+            if isinstance(meta, dict):
+                meta["_routing_category"] = category
+        except Exception:  # noqa: BLE001
+            pass
         steps = 0
         tool_calls_made = 0
         notes: list[str] = []
@@ -579,6 +712,45 @@ class AgentLoop:
                 )
                 payload = await self._maybe_compact(session, payload)
                 self._observe_context(session, payload)
+                budget = int(getattr(self._cfg, "turn_token_budget", 0) or 0)
+                if budget > 0:
+                    # 累计用量含旁路调用（压缩/探测/视觉经 add_turn_usage 入账）
+                    used = session_usage.get("tokens_input_total", 0) \
+                        + session_usage.get("tokens_out", 0)
+                    next_estimate = int(
+                        self._payload_chars(payload) / max(1.0, self._chars_per_token)
+                    )
+                    if budget_exceeded(
+                        used_tokens=used, next_estimate_tokens=next_estimate,
+                        budget_tokens=budget,
+                    ):
+                        todos = getattr(session, "todos", None) or []
+                        completed = [
+                            str(t.get("content", "")) for t in todos
+                            if isinstance(t, dict) and t.get("status") == "completed"
+                        ]
+                        unfinished = [
+                            str(t.get("content", "")) for t in todos
+                            if isinstance(t, dict) and t.get("status") != "completed"
+                        ]
+                        changed = sorted(getattr(session, "file_changes", None) or {})
+                        if changed:
+                            completed.append("已改动文件：" + "、".join(changed[:10]))
+                        text = budget_stop_text(
+                            used_tokens=used, budget_tokens=budget,
+                            completed=completed, unfinished=unfinished,
+                            delivered_text=self._stream_text(delivered),
+                        )
+                        result = TurnResult(
+                            text=text, tool_calls=tool_calls_made,
+                            stopped_reason="budget",
+                            error=f"本回合 token 用量达上限（{used}/{budget}）",
+                            session_id=session.id, usage=last_usage,
+                        )
+                        self._log("WARN", "turn token budget exhausted",
+                                  session=session.id, used=used, budget=budget)
+                        self._status("本回合 token 预算已达上限，已收尾")
+                        break
                 outcome = await self._events.emit(
                     EventName.BEFORE_PROVIDER_REQUEST, session=session, payload=payload
                 )
@@ -657,6 +829,14 @@ class AgentLoop:
                         "enforce" if self._cfg.verify_reminder else "off"
                     )
                     root = self._scope_root()
+                    if (
+                        mode == "enforce"
+                        and not str(getattr(self._cfg, "dev_test_command", "") or "").strip()
+                        and not tuple(getattr(self._cfg, "dev_checks", ()) or ())
+                        and not _has_test_config(root)
+                    ):
+                        # 无测试项目不双催：检测不到测试配置时降为提醒一次
+                        mode = "remind"
                     changes = getattr(session, "file_changes", None) or {}
                     changed = [
                         path for path, entry in changes.items()
@@ -902,13 +1082,23 @@ class AgentLoop:
             _TURN_USAGE.reset(usage_token)
             if provider_token is not None:
                 _TURN_PROVIDER.reset(provider_token)
+            _TURN_CATEGORY.reset(category_token)
             try:
                 meta = getattr(session, "metadata", None)
                 if isinstance(meta, dict):
-                    meta["consecutive_failures"] = (
-                        0 if result.stopped_reason == "completed"
-                        else int(meta.get("consecutive_failures", 0) or 0) + 1
-                    )
+                    reasons = meta.get("failure_reasons")
+                    if not isinstance(reasons, list):
+                        reasons = []
+                    reasons = [*reasons, result.stopped_reason][-20:]
+                    meta["failure_reasons"] = reasons
+                    # 自上次 completed 以来的有效失败数（取消/预算不计数，
+                    # 也不清零——它们不说明档位已恢复）
+                    tail = reasons
+                    for index in range(len(reasons) - 1, -1, -1):
+                        if reasons[index] == "completed":
+                            tail = reasons[index + 1:]
+                            break
+                    meta["consecutive_failures"] = count_history_failures(tail)
             except Exception:  # noqa: BLE001
                 pass
             result.total_usage = dict(session_usage)
@@ -1013,15 +1203,46 @@ class AgentLoop:
         except Exception:
             _logger.debug("进度回调失败", exc_info=True)
 
+    def _tool_subset(self) -> Any:
+        """本回合工具子集：simple_qa 降档，其余全集；配置可关。"""
+        eff = getattr(self._cfg, "efficiency", None)
+        if not getattr(eff, "tool_subsets_enabled", True):
+            return None
+        return tool_subset_for_category(_TURN_CATEGORY.get())
+
     def _tool_schemas(self, session: Any) -> list[dict[str, Any]]:
         metadata = getattr(session, "metadata", None)
         active = ()
         if isinstance(metadata, dict):
             active = metadata.get(SessionToolCatalog.ACTIVE_KEY) or ()
-        schemas = self._tools.schemas(active=active)
+        schemas = self._tools.schemas(active=active, only=self._tool_subset())
         if not self._cfg.expose_debug_tools:
             schemas = [schema for schema in schemas if schema.get("name") != "echo"]
         return schemas
+
+    def _payload_chars(self, payload: dict[str, Any]) -> int:
+        """payload 字符估算；工具 schema 部分按 dict 身份缓存（注册表
+        schema 缓存保证同一工具同一 dict 对象），避免每步 json 序列化
+        全部 schema。消息/系统部分是 len 求和，本就便宜。"""
+        total = len(payload.get("system") or "")
+        for message in payload.get("messages") or []:
+            if isinstance(message, dict):
+                total += len(str(message.get("content") or ""))
+                for call in message.get("tool_calls") or []:
+                    if isinstance(call, dict):
+                        total += len(json.dumps(
+                            call.get("arguments") or {}, ensure_ascii=False)) + 32
+                if message.get("native_blocks"):
+                    total += len(json.dumps(message["native_blocks"], ensure_ascii=False))
+        tools = payload.get("tools") or []
+        key = tuple(id(tool) for tool in tools)
+        cached = self._tools_chars_cache.get(key)
+        if cached is None:
+            cached = len(json.dumps(tools, ensure_ascii=False))
+            if len(self._tools_chars_cache) > 32:
+                self._tools_chars_cache.clear()
+            self._tools_chars_cache[key] = cached
+        return total + cached
 
     def _apply_injections(self, session: Any, injections: Any) -> int:
         """安全点消费插话：返回本次写入会话的条数。"""
@@ -1046,7 +1267,7 @@ class AgentLoop:
         outcome = await self._events.emit(
             EventName.BEFORE_COMPACTION,
             session=session,
-            chars=estimate_chars(payload),
+            chars=self._payload_chars(payload),
             messages=len(session.messages),
         )
         if outcome.blocked:
@@ -1070,7 +1291,7 @@ class AgentLoop:
 
     def _observe_context(self, session: Any, payload: dict[str, Any]) -> None:
         """上下文用量观测：只记字符数与比例，不记正文。"""
-        chars = estimate_chars(payload)
+        chars = self._payload_chars(payload)
         budget = getattr(self._context, "budget_chars", 0) or 0
         _logger.debug("context usage session=%s chars=%d budget=%d", session.id, chars, budget)
         trigger = (
@@ -1174,10 +1395,40 @@ class AgentLoop:
         最多两轮，避免漏掉的触发源需要再次人工干预。
         """
         rounds = 2 if self._cfg.moderation_recovery else 1
+        overflow_retried = False
         for round_no in range(1, rounds + 1):
             try:
                 return await self._complete(payload, session.id, on_delta), payload
-            except ContentRejectedError as exc:
+            except Exception as exc:
+                # 上下文溢出：压缩后重发一次（识别见 efficiency.
+                # is_context_overflow_error，待 A 线 is_context_overflow 对接）。
+                if (
+                    not overflow_retried
+                    and not isinstance(exc, ContentRejectedError)
+                    and is_context_overflow_error(exc)
+                    and self._compactor is not None
+                ):
+                    overflow_retried = True
+                    self._log("WARN", "上下文溢出，压缩后重发一次",
+                              session=session.id, error=describe_error(exc)[:200])
+                    try:
+                        compacted = await self._compactor.compact(
+                            session, on_usage=self._record_aux_usage, force=True
+                        )
+                    except TypeError:  # 旧 Compactor 无 force 参数
+                        compacted = await self._compactor.compact(
+                            session, on_usage=self._record_aux_usage
+                        )
+                    if compacted is None:
+                        raise
+                    notes.append("（提示：上下文超出模型窗口，已压缩后重试，早期细节可能不完整。）")
+                    payload = await self._context.build(
+                        session, self._tool_schemas(session)
+                    )
+                    return await self._complete(payload, session.id, on_delta), payload
+                if not isinstance(exc, ContentRejectedError):
+                    raise
+                # 以下为内容审核恢复（原逻辑）
                 if round_no >= rounds:
                     raise
                 self._log(
@@ -1324,16 +1575,18 @@ class AgentLoop:
             return
         # 缓存命中也占用输入窗口；Anthropic 的 input_tokens 不含缓存读，必须用总输入
         tokens = usage_extras(getattr(reply, "usage", None))["tokens_input_total"]
-        chars = estimate_chars(payload)
+        chars = self._payload_chars(payload)
         if tokens < 200 or chars < 500:
             return
         ratio = max(1.0, min(6.0, chars / tokens))
         self._chars_per_token = 0.7 * self._chars_per_token + 0.3 * ratio
         budget = int(self._token_budget * self._chars_per_token)
-        if self._compactor is not None and abs(budget - self._compactor.budget_chars) > 1000:
-            self._compactor.resize(budget)
+        if self._compactor is not None:
+            if abs(budget - self._compactor.budget_chars) > 1000:
+                self._compactor.resize(budget)
             if hasattr(self._context, "budget_chars"):
-                self._context.budget_chars = budget
+                # 与压缩器解析后的预算保持同口径（含固定开销下限）
+                self._context.budget_chars = self._compactor.budget_chars
 
     def _scoped(self) -> tuple[Any, Any]:
         if self._scope is not None:
@@ -1353,29 +1606,31 @@ class AgentLoop:
             return
         add_turn_usage(usage)
         if self._logs:
-            merged = {**normalize_usage(usage), **usage_extras(usage)}
-            self._logs.event(
-                "provider",
-                model=str(getattr(self._turn_provider(), "last_used", "") or getattr(self._turn_provider(), "name", "-")),
-                ok=True,
-                latency_ms=0,
-                error_class=None,
-                **merged,
+            # provider_event_fields 记真实模型名/retries/cache_write；
+            # 归一化 usage 字段（tokens_in 等）一并展开，metrics 口径不变
+            fields = provider_event_fields(
+                ModelReply(usage=dict(usage)), self._turn_provider(), ok=True
             )
+            fields.pop("usage", None)
+            merged = {**fields, **normalize_usage(usage), **usage_extras(usage)}
+            self._logs.event("provider", **merged)
 
     def _provider_event(self, started: float, reply: Any, exc: BaseException | None) -> None:
         if not self._logs:
             return
         raw_usage = getattr(reply, "usage", None) if reply is not None else None
-        usage = {**normalize_usage(raw_usage), **usage_extras(raw_usage)}
-        self._logs.event(
-            "provider",
-            model=str(getattr(self._turn_provider(), "last_used", "") or getattr(self._turn_provider(), "name", "-")),
+        fields = provider_event_fields(
+            reply if isinstance(reply, ModelReply) else None,
+            self._turn_provider(),
             ok=exc is None,
             latency_ms=int((time.monotonic() - started) * 1000),
             error_class=classify_provider_error(exc) or None,
-            **usage,
         )
+        fields.pop("usage", None)
+        # tokens_cache_write 以 usage_extras 口径为准（与 fields 同源），
+        # 归一化字段覆盖同名键，保证 metrics 聚合口径不变
+        usage = {**normalize_usage(raw_usage), **usage_extras(raw_usage)}
+        self._logs.event("provider", **{**fields, **usage})
 
     async def _execute_tools(
         self,
@@ -1428,6 +1683,11 @@ class AgentLoop:
     async def _execute_one(self, session, call, signatures: dict[tuple[str, str], int]) -> ToolResult:
         started = time.monotonic()
         result = await self._execute_one_inner(session, call, signatures)
+        # 工具选择学习：成功/失败/延迟入账（deferred 排序与推荐据此加权）
+        self._tool_learning.record(
+            call.name, ok=not result.is_error,
+            latency_ms=(time.monotonic() - started) * 1000,
+        )
         if self._logs:
             self._logs.event(
                 "tool",
@@ -1525,7 +1785,10 @@ class AgentLoop:
             env=env,
             subagent=self._subagent,
             vision=self._vision,
-            tool_catalog=SessionToolCatalog(self._tools, session),
+            tool_catalog=SessionToolCatalog(
+                self._tools, session, only=self._tool_subset(),
+                ranker=self._tool_learning.rank,
+            ),
         )
         ctx.main_vision = bool(getattr(self._context, "vision", False))
         if decision.requires_confirmation:
@@ -1597,8 +1860,19 @@ class AgentLoop:
         if self._cache is not None:
             if is_cacheable(tool) and not result.is_error:
                 self._cache.put(tool, cache_key_args, result, fingerprint=fingerprint)
-            elif tool_may_mutate(tool) and not result.is_error:
-                self._cache.invalidate(path_hints(tool, checked_args) or None)
+            else:
+                # 写失败/超时也失效：部分写入可能已落盘。范围按
+                # invalidation_scope：只读/ui 不失效，有路径只失效相关
+                # 路径，定位不了（命令执行）才全清。
+                scope = invalidation_scope(
+                    tool, checked_args, self._scope_root() or policy.root
+                )
+                if scope is None:
+                    self._cache.invalidate(None)
+                elif scope:
+                    self._cache.invalidate(
+                        scope, root=self._scope_root() or policy.root
+                    )
 
         await self._events.emit(
             EventName.TOOL_RESULT, session=session, call=call, result=result

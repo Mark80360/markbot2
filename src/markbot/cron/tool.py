@@ -48,6 +48,10 @@ class CronIn(BaseModel):
         description="结果投递：auto 有渠道就发回聊天，否则只归档；none 只归档+日志；"
         "channel 必须发回创建任务的聊天",
     )
+    priority: Literal["", "low", "normal", "urgent"] = Field(
+        default="",
+        description="结果投递优先级；urgent 穿透免打扰时段，normal/low 在免打扰时延迟",
+    )
     include_disabled: bool = Field(default=False, description="list 时是否包含已停用任务")
     limit: int = Field(default=5, ge=1, le=20, description="history 返回的条数")
     tips: str = Field(
@@ -181,6 +185,7 @@ def _add(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
         session_id=session_id,
         delivery=delivery,
         notify=notify if delivery == "channel" else {},
+        priority=args.priority or "normal",
     )
     warnings = preflight(ctx, args.message)
     text = (
@@ -292,6 +297,7 @@ def _update(service: CronService, ctx: ToolContext, args: CronIn) -> ToolResult:
         schedule=schedule,
         delivery=delivery,
         notify=notify,
+        priority=args.priority or None,
     )
     return ToolResult(
         f"已更新定时任务 {job.id}（{job.name}）\n{_format_job(job)}"

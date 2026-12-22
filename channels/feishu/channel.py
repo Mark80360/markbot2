@@ -203,6 +203,8 @@ def make_handler(gateway: Gateway, settings: Settings):
                 str(payload.get("text") or ""),
                 reply_to=str(payload.get("reply_to") or "") or None,
                 reply_in_thread=_truthy(payload.get("reply_in_thread")),
+                # priority 随 payload 消费（urgent 穿透免打扰，见 _shared 门控）
+                priority=str(payload.get("priority") or "normal"),
             )
             # ok=已落库（将重试送达）；delivered 区分本次是否已送达
             ok = bool(result["stored"] or result["delivered"])

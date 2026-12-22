@@ -1,0 +1,10 @@
+id: log-warn
+domain: code
+prompt: 读取 fixtures/app.log，WARN 级别的日志说了什么？
+files:
+  - fixtures/app.log
+checks:
+  - type: regex
+    value: "retrying|重试"
+  - type: contains
+    value: "WARN"

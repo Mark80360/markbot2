@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from typing import Any
 
 from markbot.kernel.config import Config, resolve_provider_kind, resolve_secret_ref
 from markbot.kernel.model_profile import resolve_model_profile
 from markbot.kernel.providers.anthropic import AnthropicProvider
 from markbot.kernel.providers.base import (
     ContentRejectedError,
+    ContextOverflowError,
     ModelReply,
     Provider,
     ProviderError,
     ToolCall,
+    TurnCostEstimate,
+    estimate_turn_cost,
+    is_context_overflow,
+    provider_event_fields,
     register_moderation_markers,
+    reserve_turn_budget,
 )
 from markbot.kernel.providers.echo import EchoProvider, ScriptedProvider
 from markbot.kernel.providers.fallback import FallbackProvider
@@ -57,7 +65,12 @@ def _provider_alias(kind: str) -> str:
     return "openai_compat" if kind in {"openai", "openai_compat"} else kind
 
 
-def build_role_providers(cfg: Config, secrets: dict[str, str] | None = None) -> dict[str, Provider]:
+def build_role_providers(
+    cfg: Config,
+    secrets: dict[str, str] | None = None,
+    *,
+    primary: Provider | None = None,
+) -> dict[str, Provider]:
     """``[agent.roles.<role>]`` -> provider（ADR 0011）。配置无效的角色记警告并跳过（回退主模型）。
 
     只写 ``model`` 时沿用主模型的 provider / base_url / api_key。一旦角色
@@ -65,6 +78,12 @@ def build_role_providers(cfg: Config, secrets: dict[str, str] | None = None) -> 
     密钥发给别的端点等于泄漏；此时必须显式写 ``api_key`` /
     ``api_key_secret``，否则该角色跳过并回退主模型。改 provider 时
     base_url 也不沿用主模型的（那是另一个协议的端点）。
+
+    primary 给出时，fast/coder 等路由角色用 FallbackProvider 包裹：
+    角色调用失败才回退 primary（事件记在 fallback_events / on_fallback），
+    路由选中的便宜模型挂掉不再整回合失败。vision 不包裹——主模型未必能看图，
+    静默回退会把图片任务变成无图回答。primary 缺省不包裹（旧行为），
+    接线层应传 build_provider 的结果。
     """
     secrets = secrets or cfg.secrets
     out: dict[str, Provider] = {}
@@ -104,8 +123,69 @@ def build_role_providers(cfg: Config, secrets: dict[str, str] | None = None) -> 
         except ProviderError as exc:
             logging.getLogger("markbot.provider").warning("模型角色 %s 配置无效，回退主模型: %s", role, exc)
             continue
+        if primary is not None and str(role) != "vision":
+            provider = wrap_role_provider(str(role), provider, primary, cfg=cfg)
         out[str(role)] = provider
     return out
+
+
+def _label(provider: Provider) -> str:
+    name = str(getattr(provider, "name", "") or "provider")
+    model = str(getattr(provider, "model", "") or "")
+    return f"{name}:{model}" if model else name
+
+
+def wrap_role_provider(
+    role: str,
+    provider: Provider,
+    primary: Provider,
+    *,
+    cfg: Config | None = None,
+    failure_threshold: int | None = None,
+    cooldown_s: float | None = None,
+) -> Provider:
+    """把路由角色 provider 包成「角色失败 -> 回退 primary」的 FallbackProvider。
+
+    已是 FallbackProvider 且链里已有 primary 时原样返回（不重复包裹）。
+    回退事件在返回对象的 fallback_events 里，也可挂 on_fallback 回调写日志。
+    """
+    if provider is primary:
+        return provider
+    chain = getattr(provider, "_providers", None)
+    if isinstance(chain, list) and any(child is primary for _, child in chain):
+        return provider
+    agent = getattr(cfg, "agent", None)
+    threshold = failure_threshold or int(
+        getattr(agent, "circuit_failures", 3) or 3)
+    cooldown = cooldown_s if cooldown_s is not None else float(
+        getattr(agent, "circuit_cooldown_s", 300) or 300)
+    return FallbackProvider(
+        [(f"role:{role}:{_label(provider)}", provider),
+         (f"primary:{_label(primary)}", primary)],
+        failure_threshold=threshold,
+        cooldown_s=cooldown,
+    )
+
+
+def select_routed_provider(
+    decision: Any,
+    role_providers: Mapping[str, Provider],
+    primary: Provider,
+    *,
+    cfg: Config | None = None,
+) -> Provider:
+    """按路由决策选 provider：角色命中则包裹回退 primary，未命中用 primary。
+
+    loop 接线一行：``provider = select_routed_provider(decision,
+    self._role_providers, self._provider, cfg=...)``，再 apply_decision。
+    注意每回合新建 FallbackProvider 会丢熔断状态；长驻接线优先在
+    build_role_providers(primary=...) 时包裹一次，本函数适合临时/测试路径。
+    """
+    role = getattr(decision, "role", None)
+    provider = role_providers.get(role) if role else None
+    if provider is None:
+        return primary
+    return wrap_role_provider(str(role), provider, primary, cfg=cfg)
 
 
 def _build_fallback(
@@ -132,13 +212,48 @@ def _build_fallback(
     )
     if not key:
         raise ProviderError(f"备用模型 {model} 缺少 api_key（api_key = \"env:NAME\" 或 api_key_secret）")
+    # 与 primary 同口径注入 model_profile 参数（prompt_cache/thinking/
+    # reasoning/parallel）：此前 role/fallback 构造不传这些，路由升降档
+    # 对角色模型不生效、缓存也白白丢掉。raw 里显式写的同名字段优先于 profile。
+    profile = resolve_model_profile(cfg)
+    parallel = raw.get("parallel_tool_calls", raw.get("parallel_tools"))
+    parallel = profile.parallel_tool_calls if parallel is None else bool(parallel)
     if kind == "anthropic":
+        base_url = str(raw.get("base_url") or "https://api.anthropic.com")
+        cache_raw = raw.get("prompt_cache", getattr(agent, "prompt_cache", "auto"))
+        if isinstance(cache_raw, bool):
+            prompt_cache = cache_raw
+        else:
+            cache = str(cache_raw or "auto").strip().lower()
+            prompt_cache = cache in {"true", "1", "yes", "on"} or (
+                cache == "auto" and "api.anthropic.com" in base_url
+            )
+        thinking = str(raw.get("thinking") or profile.thinking or "off").strip().lower()
+        budget = int(raw.get("thinking_budget_tokens")
+                     or profile.thinking_budget_tokens or 0)
+        max_tokens = int(common["max_tokens"])
+        if thinking == "enabled":
+            # 角色 max_tokens 可能比主模型小：预算装不下时钳制/关闭，
+            # 不让整个角色因 profile 继承被跳过
+            if max_tokens <= 1024:
+                thinking = "off"
+            elif budget >= max_tokens or (budget and budget < 1024):
+                budget = max(1024, max_tokens // 2)
         provider: Provider = AnthropicProvider(
-            base_url=str(raw.get("base_url") or "https://api.anthropic.com"), **common
+            base_url=base_url,
+            prompt_cache=prompt_cache,
+            thinking=thinking,
+            thinking_budget_tokens=budget,
+            parallel_tool_calls=parallel,
+            **common,
         )
     elif kind in {"openai", "openai_compat"}:
         provider = OpenAICompatProvider(
-            base_url=str(raw.get("base_url") or "https://api.openai.com/v1"), **common
+            base_url=str(raw.get("base_url") or "https://api.openai.com/v1"),
+            reasoning_effort=str(
+                raw.get("reasoning_effort") or profile.reasoning_effort or ""),
+            parallel_tool_calls=parallel,
+            **common,
         )
     else:
         raise ProviderError(f"未知 provider: {kind}")
@@ -207,6 +322,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
 __all__ = [
     "AnthropicProvider",
     "ContentRejectedError",
+    "ContextOverflowError",
     "EchoProvider",
     "FallbackProvider",
     "ModelReply",
@@ -215,6 +331,13 @@ __all__ = [
     "ProviderError",
     "ScriptedProvider",
     "ToolCall",
+    "TurnCostEstimate",
     "build_provider",
     "build_role_providers",
+    "estimate_turn_cost",
+    "is_context_overflow",
+    "provider_event_fields",
+    "reserve_turn_budget",
+    "select_routed_provider",
+    "wrap_role_provider",
 ]

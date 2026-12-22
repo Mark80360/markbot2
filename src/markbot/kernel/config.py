@@ -44,6 +44,20 @@ class RoutingConfig:
     simple_thinking: str = "off"
     complex_reasoning_effort: str = "high"
     complex_thinking: str = "adaptive"
+    # ---- v2 路由质量阈值 ----
+    # 历史（不含本轮 prompt）达到该字符数时，短追问不再降档到 fast：
+    # fast 角色要重读整段长历史，省下的单价抵不过质量/窗口风险，至少用主模型。0 = 关闭
+    long_history_chars: int = 20_000
+    # 轻任务（总结/改写/起草/翻译）降档到 fast 的 prompt 上限；超过仍降推理档位，
+    # 但改用主模型（输入太长时 fast 的窗口/质量不可靠）。0 = 轻任务不走 fast
+    light_task_max_chars: int = 12_000
+    # 轻任务的推理档位（与 simple_* 分开调；留空 = 不覆盖）
+    light_reasoning_effort: str = "low"
+    light_thinking: str = "off"
+    # 历史有效失败（不含取消/预算类，见 routing.count_history_failures）达到该次数升到高档
+    failure_high_threshold: int = 2
+    # 估算角色 context_window 是否装得下历史+本轮时用的字符/token 比（与压缩预算同口径）
+    chars_per_token: float = 3.0
 
 
 @dataclass
@@ -86,6 +100,11 @@ class AgentConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     # 每日 token 上限（输入+输出，所有回合合计）；超过后拒绝新回合直到次日。0 表示不限
     daily_token_budget: int = 0
+    # 单回合 token / 成本预算与每日成本预算（成本按 [stats] 单价估算，见
+    # providers.estimate_turn_cost）；0 表示不限。硬停由 loop 执行，本层只声明配置
+    turn_token_budget: int = 0
+    turn_cost_budget: float = 0.0
+    daily_cost_budget: float = 0.0
     # 额外的内容审核拒绝特征（追加到内置列表，按子串匹配，不区分大小写）
     moderation_markers: list[str] = field(default_factory=list)
     # 审核拒绝且无法定位触发内容时，自动换一个带摘要的新会话，避免该会话永久不可用
@@ -206,6 +225,9 @@ class EfficiencyConfig:
     cache_max_entry_chars: int = 200_000
     # 相同工具结果去重（保留第一份，后续引用标记）
     dedupe_enabled: bool = True
+    # 按路由类别下发工具子集（simple_qa 降档）；关掉则每轮下发全集。
+    # 本节不在项目 settings 白名单内，项目文件不能改（见 _PROJECT_ALLOWED）
+    tool_subsets_enabled: bool = True
     dedupe_min_chars: int = 500
     dedupe_max_seen: int = 256
 
@@ -278,7 +300,19 @@ class LoggingConfig:
 @dataclass
 class OptimizerConfig:
     enabled: bool = True
+    # k = 重复采样次数：基线与候选各评 k 轮（配对采样，候选须多数胜场、
+    # 中位领先），k=1 不增加评测次数、抗噪声靠 margin_checks 地板。
+    # margin = 相对基线的最小通过率提升（0-1），与 margin_checks 同时满足
+    # 才晋升；margin=0 表示只看 margin_checks 地板与门禁
     k: int = 1
+    margin: float = 0.0
+    # 晋升须领先的 check 数地板（与 margin 同时满足）；副本保留上限（0 = 不限）
+    margin_checks: int = 2
+    retention_max_runs: int = 20
+    retention_max_rejected: int = 20
+    retention_max_pending: int = 20
+    retention_days: int = 30
+    retention_pending_days: int = 90
     max_rollouts_per_task: int = 4
     max_sessions_per_task: int = 3
     max_tasks_per_run: int = 5
@@ -309,6 +343,153 @@ class CronConfig:
 
 
 @dataclass
+class EmbeddingConfig:
+    """[memory.embedding] 向量检索的 embedding 服务（默认关闭，纯关键词检索行为不变）。
+
+    ``api_key`` 只接受 ``env:NAME`` 引用或写在 secrets.toml 的同名字段；明文写进
+    config.toml 会被 plaintext_secret_fields 检出（键名 api_key）。endpoint 指向
+    OpenAI 兼容的 /embeddings 服务。weight 是向量分在混合检索中的权重（与
+    [memory.retrieval] 的 vector_weight 二选一，后者优先，见 MemoryConfig）。
+    项目 settings 不能改本节（endpoint 会把记忆文本发往别处）。
+    """
+
+    enabled: bool = False
+    endpoint: str = "https://api.openai.com/v1"
+    model: str = "text-embedding-3-small"
+    api_key: str = ""
+    # [secrets] 里的密钥名（与 api_key 二选一，api_key 优先）
+    api_key_secret: str = ""
+    weight: float = 1.0
+    timeout_s: float = 30.0
+    batch_size: int = 32
+
+    @property
+    def base_url(self) -> str:
+        return self.endpoint
+
+
+@dataclass
+class RetrievalWeightsConfig:
+    """[memory.retrieval] 混合检索各信号权重（相对值，检索层归一化；0 = 关闭该信号）。"""
+
+    keyword_weight: float = 1.0
+    vector_weight: float = 1.0
+    recency_weight: float = 0.2
+    importance_weight: float = 0.2
+
+
+@dataclass
+class NotifyConfig:
+    """[notify] 主动通知的免打扰与去重（只由用户配置决定，项目 settings 不可改）。
+
+    quiet_hours_start/end 为本地时间 "HH:MM"，可跨午夜（如 23:00-08:00）；
+    两者相等或 quiet_hours_enabled=false 表示不免打扰。dedupe_window_s 内
+    相同通知（同 key）只发一次；0 = 不去重。urgent 通知是否穿透免打扰由
+    urgent_bypasses_quiet_hours 控制。
+    """
+
+    enabled: bool = True
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str = "23:00"
+    quiet_hours_end: str = "08:00"
+    timezone: str = ""
+    dedupe_window_s: float = 3600.0
+    urgent_bypasses_quiet_hours: bool = True
+    max_per_hour: int = 0  # 0 = 不限
+
+    @property
+    def quiet_start(self) -> str:
+        return self.quiet_hours_start if self.quiet_hours_enabled else ""
+
+    @quiet_start.setter
+    def quiet_start(self, value: str) -> None:
+        self.quiet_hours_start = str(value or "").strip()
+        self.quiet_hours_enabled = bool(self.quiet_hours_start)
+
+    @property
+    def quiet_end(self) -> str:
+        return self.quiet_hours_end if self.quiet_hours_enabled else ""
+
+    @quiet_end.setter
+    def quiet_end(self, value: str) -> None:
+        self.quiet_hours_end = str(value or "").strip()
+
+
+@dataclass
+class StatsConfig:
+    """[stats] 成本估算单价（每 1k token）。-1 = 未配置（不编造价格，成本为 None）。
+
+    全局单价：input_per_1k / output_per_1k / cached_input_per_1k /
+    cache_write_per_1k。按模型覆盖写 [stats.models."<model>"] 同名字段，
+    未写的字段回退全局。currency 只是展示单位。
+    项目 settings 不能改本节（单价影响预算硬停的估算）。
+    """
+
+    currency: str = ""
+    input_per_1k: float = -1.0
+    output_per_1k: float = -1.0
+    cached_input_per_1k: float = -1.0
+    cache_write_per_1k: float = -1.0
+    models: dict[str, Any] = field(default_factory=dict)
+
+    def price_for(self, model: str = "") -> dict[str, Any] | None:
+        """某模型的生效单价 dict（只含已配置项）；完全未配置返回 None。"""
+        merged: dict[str, Any] = {}
+        for key in ("input_per_1k", "output_per_1k",
+                    "cached_input_per_1k", "cache_write_per_1k"):
+            value = getattr(self, key)
+            if isinstance(value, (int, float)) and value >= 0:
+                merged[key] = float(value)
+        per_model = self.models.get(str(model or "")) if model else None
+        if isinstance(per_model, dict):
+            for key, value in per_model.items():
+                if key in ("input_per_1k", "output_per_1k",
+                           "cached_input_per_1k", "cache_write_per_1k") \
+                        and isinstance(value, (int, float)) \
+                        and not isinstance(value, bool) and value >= 0:
+                    merged[key] = float(value)
+                elif key == "currency" and isinstance(value, str) and value:
+                    merged["currency"] = value
+        if not merged:
+            return None
+        if self.currency and "currency" not in merged:
+            merged["currency"] = self.currency
+        return merged
+
+
+@dataclass
+class CommitmentsConfig:
+    """[commitments] 承诺/待办跟进开关（提取、到期提醒、逾期提醒）。项目 settings 不可改。"""
+
+    enabled: bool = True
+    extract_enabled: bool = True
+    reminder_enabled: bool = True
+    overdue_reminder_enabled: bool = True
+    reminder_lead_minutes: int = 60
+    max_reminders_per_item: int = 3  # 0 = 不限
+    dedupe_window_s: float = 3600.0
+
+
+@dataclass
+class CompactionConfig:
+    """[compaction] 上下文压缩预算（kernel.compaction）。
+
+    fixed_overhead_chars 是系统提示+工具定义等每轮固定开销的字符数；
+    0 = 未声明，由接线层按实际 payload 测量（compaction.fixed_overhead_chars），
+    测不到时用 compaction.DEFAULT_FIXED_OVERHEAD_CHARS。预算下限为固定开销的
+    min_budget_multiplier 倍，trigger 先扣固定开销再按比例算历史额度，
+    避免未配 context_window 时固定开销本身就超过 trigger 而恒压缩。
+    项目 settings 不能改本节。
+    """
+
+    fixed_overhead_chars: int = 0
+    min_budget_multiplier: float = 2.0
+    summary_input_max_chars: int = 60_000
+    summary_output_max_chars: int = 8_000
+    summary_tool_result_max_chars: int = 2_000
+
+
+@dataclass
 class MemoryConfig:
     enabled: bool = True
     auto_consolidate: bool = True
@@ -327,6 +508,38 @@ class MemoryConfig:
     budget: dict[str, Any] = field(default_factory=dict)
     # 时效天数（[memory.lifespan] durable_days / ephemeral_days），保留配置形状
     lifespan: dict[str, Any] = field(default_factory=dict)
+    # [memory.embedding] / [memory.retrieval]（见对应 dataclass）；
+    # 项目 settings 的 memory 白名单不含这两节，endpoint/权重只能由用户配置
+    embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    retrieval: RetrievalWeightsConfig = field(default_factory=RetrievalWeightsConfig)
+
+    # 扁平别名：检索层可直接读 cfg.memory.embedding_enabled 等，不必钻嵌套表
+    @property
+    def embedding_enabled(self) -> bool:
+        return self.embedding.enabled
+
+    @property
+    def embedding_endpoint(self) -> str:
+        return self.embedding.endpoint
+
+    @property
+    def embedding_model(self) -> str:
+        return self.embedding.model
+
+    @property
+    def embedding_api_key(self) -> str:
+        return self.embedding.api_key
+
+    @property
+    def embedding_timeout_s(self) -> float:
+        return self.embedding.timeout_s
+
+    @property
+    def embedding_weight(self) -> float:
+        # [memory.retrieval].vector_weight 显式改过时以它为准，否则用 embedding.weight
+        if self.retrieval.vector_weight != RetrievalWeightsConfig().vector_weight:
+            return self.retrieval.vector_weight
+        return self.embedding.weight
 
 
 @dataclass
@@ -348,6 +561,10 @@ class Config:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     sessions: SessionsConfig = field(default_factory=SessionsConfig)
     shell: ShellConfig = field(default_factory=ShellConfig)
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
+    stats: StatsConfig = field(default_factory=StatsConfig)
+    commitments: CommitmentsConfig = field(default_factory=CommitmentsConfig)
+    compaction: CompactionConfig = field(default_factory=CompactionConfig)
     dev: DevConfig = field(default_factory=DevConfig)
     efficiency: EfficiencyConfig = field(default_factory=EfficiencyConfig)
     subagents: SubagentConfig = field(default_factory=SubagentConfig)
@@ -640,7 +857,23 @@ def _validate_routing(routing: RoutingConfig) -> None:
         raise ValueError(
             f"配置项 [agent.routing].long_prompt_chars 不能为负数，收到 {routing.long_prompt_chars!r}"
         )
-    for key in ("simple_reasoning_effort", "complex_reasoning_effort"):
+    for key in ("long_history_chars", "light_task_max_chars"):
+        if getattr(routing, key) < 0:
+            raise ValueError(
+                f"配置项 [agent.routing].{key} 不能为负数，收到 {getattr(routing, key)!r}"
+            )
+    if routing.failure_high_threshold < 1:
+        raise ValueError(
+            "配置项 [agent.routing].failure_high_threshold 必须 >= 1，"
+            f"收到 {routing.failure_high_threshold!r}"
+        )
+    if not 0.5 <= routing.chars_per_token <= 10:
+        raise ValueError(
+            "配置项 [agent.routing].chars_per_token 必须在 0.5-10 之间，"
+            f"收到 {routing.chars_per_token!r}"
+        )
+    for key in ("simple_reasoning_effort", "complex_reasoning_effort",
+                "light_reasoning_effort"):
         value = str(getattr(routing, key) or "").strip().lower()
         if value not in _ROUTING_EFFORTS:
             raise ValueError(
@@ -648,7 +881,7 @@ def _validate_routing(routing: RoutingConfig) -> None:
                 "（可选 minimal | low | medium | high | xhigh，留空表示不覆盖）"
             )
         setattr(routing, key, value)
-    for key in ("simple_thinking", "complex_thinking"):
+    for key in ("simple_thinking", "complex_thinking", "light_thinking"):
         value = str(getattr(routing, key) or "").strip().lower()
         if value not in _ROUTING_THINKING:
             raise ValueError(
@@ -658,6 +891,113 @@ def _validate_routing(routing: RoutingConfig) -> None:
         setattr(routing, key, value)
     for key in ("fast_role", "coder_role"):
         setattr(routing, key, str(getattr(routing, key) or "").strip())
+
+
+_CLOCK = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_PRICE_KEYS = ("input_per_1k", "output_per_1k",
+               "cached_input_per_1k", "cache_write_per_1k")
+
+
+def _validate_v2_sections(cfg: Config) -> None:
+    """v2 新增配置段的取值校验：类型已由 _apply 按默认值核对，这里查范围/形状。"""
+    emb = cfg.memory.embedding
+    if emb.weight < 0 or emb.timeout_s <= 0 or emb.batch_size < 1:
+        raise ValueError(
+            "配置项 [memory.embedding] 要求 weight >= 0、timeout_s > 0、batch_size >= 1，"
+            f"收到 weight={emb.weight!r} timeout_s={emb.timeout_s!r} "
+            f"batch_size={emb.batch_size!r}"
+        )
+    if emb.enabled:
+        if not emb.endpoint.startswith(("http://", "https://")):
+            raise ValueError(
+                f"配置项 [memory.embedding].endpoint 必须是 http(s) URL，收到 {emb.endpoint!r}"
+            )
+        if not emb.model.strip():
+            raise ValueError("配置项 [memory.embedding].model 不能为空（embedding 已启用）")
+    weights = cfg.memory.retrieval
+    for key in ("keyword_weight", "vector_weight", "recency_weight", "importance_weight"):
+        if getattr(weights, key) < 0:
+            raise ValueError(f"配置项 [memory.retrieval].{key} 不能为负数")
+    if not any(getattr(weights, key) > 0 for key in
+               ("keyword_weight", "vector_weight", "recency_weight", "importance_weight")):
+        raise ValueError("配置项 [memory.retrieval] 权重不能全为 0")
+    notify = cfg.notify
+    for key, default in (("quiet_hours_start", "23:00"), ("quiet_hours_end", "08:00")):
+        if not str(getattr(notify, key) or "").strip():
+            setattr(notify, key, default)
+            continue
+        if not _CLOCK.match(str(getattr(notify, key) or "").strip()):
+            raise ValueError(
+                f"配置项 [notify].{key} 必须是 HH:MM（24 小时制），收到 {getattr(notify, key)!r}"
+            )
+        setattr(notify, key, str(getattr(notify, key)).strip())
+    if notify.dedupe_window_s < 0 or notify.max_per_hour < 0:
+        raise ValueError("配置项 [notify].dedupe_window_s / max_per_hour 不能为负数")
+    stats = cfg.stats
+    for key in _PRICE_KEYS:
+        value = getattr(stats, key)
+        if value < 0 and value != -1:
+            raise ValueError(
+                f"配置项 [stats].{key} 必须是 >= 0 的单价（-1 表示未配置），收到 {value!r}"
+            )
+    for model, item in stats.models.items():
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"配置项 [stats.models] {model!r} 类型错误：期望表，收到{_type_name(item)}"
+            )
+        for key, value in item.items():
+            if key in _PRICE_KEYS:
+                if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+                    raise ValueError(
+                        f"配置项 [stats.models.{model}].{key} 必须是 >= 0 的数字，收到 {value!r}"
+                    )
+            elif key != "currency":
+                cfg.warnings.append(
+                    f"未知配置项 [stats.models.{model}].{key} 已忽略（请检查拼写或版本）"
+                )
+    commit = cfg.commitments
+    if commit.reminder_lead_minutes < 0 or commit.max_reminders_per_item < 0 \
+            or commit.dedupe_window_s < 0:
+        raise ValueError("配置项 [commitments] 的分钟数/次数/去重窗口不能为负数")
+    comp = cfg.compaction
+    if comp.fixed_overhead_chars < 0 or comp.min_budget_multiplier < 1 \
+            or comp.summary_input_max_chars < 1000 \
+            or comp.summary_output_max_chars < 500 \
+            or comp.summary_tool_result_max_chars < 100:
+        raise ValueError(
+            "配置项 [compaction] 要求 fixed_overhead_chars >= 0、"
+            "min_budget_multiplier >= 1、summary_input_max_chars >= 1000、"
+            "summary_output_max_chars >= 500、summary_tool_result_max_chars >= 100"
+        )
+    opt = cfg.optimizer
+    if opt.k < 1 or not 0 <= opt.margin <= 1 or opt.margin_checks < 1 or any(
+        getattr(opt, name) < 0 for name in (
+            "retention_max_runs", "retention_max_rejected",
+            "retention_max_pending", "retention_days", "retention_pending_days")
+    ):
+        raise ValueError(
+            f"配置项 [optimizer] 要求 k >= 1、margin 在 0-1 之间、"
+            f"margin_checks >= 1、retention_* >= 0，收到 k={opt.k!r} "
+            f"margin={opt.margin!r} margin_checks={opt.margin_checks!r}"
+        )
+    agent = cfg.agent
+    if agent.turn_token_budget < 0 or agent.turn_cost_budget < 0 \
+            or agent.daily_cost_budget < 0 or agent.daily_token_budget < 0:
+        raise ValueError("配置项 [agent] 的 token/成本预算不能为负数（0 表示不限）")
+    # 角色硬约束字段（routing 用）：写了就必须是合法类型，写错不静默忽略
+    for role, item in (agent.roles or {}).items():
+        if not isinstance(item, dict):
+            continue
+        window = item.get("context_window")
+        if window is not None and (
+            not isinstance(window, int) or isinstance(window, bool) or window < 0
+        ):
+            raise ValueError(
+                f"配置项 [agent.roles.{role}].context_window 必须是非负整数（token）"
+            )
+        for key in ("vision", "supports_vision"):
+            if key in item and not isinstance(item[key], bool):
+                raise ValueError(f"配置项 [agent.roles.{role}].{key} 必须是布尔")
 
 
 def load_config(
@@ -711,6 +1051,28 @@ def load_config(
     if isinstance(agent_section, dict) and "routing" in agent_section:
         agent_section = dict(agent_section)
         routing_section = agent_section.pop("routing")
+    # [memory.embedding] / [memory.retrieval] 同理是嵌套表；也接受扁平别名
+    # embedding_enabled / embedding_endpoint / embedding_model / embedding_weight
+    memory_section = merged.get("memory", {})
+    embedding_section: Any = {}
+    retrieval_section: Any = {}
+    if isinstance(memory_section, dict):
+        memory_section = dict(memory_section)
+        embedding_section = memory_section.pop("embedding", {})
+        retrieval_section = memory_section.pop("retrieval", {})
+        if isinstance(embedding_section, dict):
+            embedding_section = dict(embedding_section)
+        if isinstance(retrieval_section, dict):
+            retrieval_section = dict(retrieval_section)
+        for flat, nested in (
+            ("embedding_enabled", "enabled"),
+            ("embedding_endpoint", "endpoint"),
+            ("embedding_model", "model"),
+            ("embedding_api_key", "api_key"),
+            ("embedding_weight", "weight"),
+        ):
+            if flat in memory_section and isinstance(embedding_section, dict):
+                embedding_section.setdefault(nested, memory_section.pop(flat))
     for section_name, target in (
         ("agent", cfg.agent),
         ("permissions", cfg.permissions),
@@ -722,19 +1084,30 @@ def load_config(
         ("memory", cfg.memory),
         ("sessions", cfg.sessions),
         ("shell", cfg.shell),
+        ("notify", cfg.notify),
+        ("stats", cfg.stats),
+        ("commitments", cfg.commitments),
+        ("compaction", cfg.compaction),
         ("dev", cfg.dev),
         ("efficiency", cfg.efficiency),
         ("subagents", cfg.subagents),
         ("security", cfg.security),
     ):
         _apply(
-            agent_section if section_name == "agent" else merged.get(section_name, {}),
+            agent_section if section_name == "agent"
+            else memory_section if section_name == "memory"
+            else merged.get(section_name, {}),
             target,
             name=section_name,
             warnings=cfg.warnings,
         )
     _apply(routing_section, cfg.agent.routing, name="agent.routing", warnings=cfg.warnings)
+    _apply(embedding_section, cfg.memory.embedding,
+           name="memory.embedding", warnings=cfg.warnings)
+    _apply(retrieval_section, cfg.memory.retrieval,
+           name="memory.retrieval", warnings=cfg.warnings)
     _validate_routing(cfg.agent.routing)
+    _validate_v2_sections(cfg)
     _validate_dev_efficiency(cfg, merged)
     for index, item in enumerate(cfg.agent.fallbacks):
         if not isinstance(item, dict):
@@ -754,11 +1127,14 @@ def load_config(
     tools = merged.get("tools") if isinstance(merged.get("tools"), dict) else {}
     _apply(tools.get("web", {}), cfg.web, name="tools.web", warnings=cfg.warnings)
     cfg.agent.api_key = resolve_secret_ref(cfg.agent.api_key)
-    if not cfg.agent.context_window and cfg.agent.max_tokens > 16384:
-        # max_tokens 是单次回复的输出上限，被当成上下文窗口会让压缩触发得太早
+    if not cfg.agent.context_window:
+        # 未配 context_window 时只能按输出上限 max_tokens 估算窗口：固定开销
+        # （系统提示+工具定义）可能本身就超过压缩 trigger，导致恒压缩。
+        # 压缩预算已有固定开销下限兜底（kernel.compaction），但仍应补上真实窗口
         cfg.warnings.append(
-            f"[agent] max_tokens = {cfg.agent.max_tokens} 是输出上限，不影响上下文容量；"
-            "请补上 context_window（模型上下文窗口，例如 200000），否则按 max_tokens 估算压缩时机"
+            "[agent] context_window 未配置：压缩预算按 max_tokens="
+            f"{cfg.agent.max_tokens}（输出上限）估算并以固定开销下限兜底；"
+            "请补上 context_window（模型上下文窗口，例如 200000）"
         )
     raw_secrets = merged.get("secrets") or {}
     if not isinstance(raw_secrets, dict):
@@ -773,6 +1149,10 @@ def load_config(
     cfg.secrets = {
         str(key): resolve_secret_ref(value) for key, value in raw_secrets.items()
     }
+    emb = cfg.memory.embedding
+    emb.api_key = resolve_secret_ref(emb.api_key)
+    if not emb.api_key and emb.api_key_secret:
+        emb.api_key = cfg.secrets.get(emb.api_key_secret, "")
     cfg.raw = merged
     return cfg
 
@@ -969,16 +1349,23 @@ __all__ = [
     "ALLOW_PLAINTEXT_ENV",
     "SECRETS_FILE",
     "AgentConfig",
+    "CommitmentsConfig",
+    "CompactionConfig",
     "Config",
     "CronConfig",
     "DevConfig",
+    "EfficiencyConfig",
+    "EmbeddingConfig",
     "MemoryConfig",
+    "NotifyConfig",
     "OptimizerConfig",
     "PackagesConfig",
     "PermissionConfig",
     "PlaintextSecretsError",
+    "RetrievalWeightsConfig",
     "RoutingConfig",
     "SecurityConfig",
+    "StatsConfig",
     "SessionsConfig",
     "ShellConfig",
     "SubagentConfig",

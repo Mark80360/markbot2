@@ -79,16 +79,19 @@ class EmptyIn(BaseModel):
     pass
 
 
-def _store(ctx) -> MemoryStore | None:
+def _store(ctx, memory_config=None) -> MemoryStore | None:
     runtime = getattr(ctx.session, "runtime", None)
     learned = getattr(runtime, "learned_dir", None)
-    return MemoryStore(learned) if learned is not None else None
+    # memory 配置节传入：容量/检索/embedding 等阈值按用户配置生效
+    return MemoryStore(learned, config=memory_config) if learned is not None else None
 
 
-def _journal(ctx) -> Journal | None:
+def _journal(ctx, memory_config=None) -> Journal | None:
     """``sessions/`` 与 ``learned/`` 同级（都在 markbot home 下）。"""
-    store = _store(ctx)
-    return Journal(store.root.parent) if store is not None else None
+    store = _store(ctx, memory_config)
+    if store is None:
+        return None
+    return Journal(store.root.parent, config=memory_config)
 
 
 def _strict(ctx) -> bool:
@@ -162,6 +165,7 @@ def setup(api: ExtensionAPI) -> None:
     config = getattr(api, "config", None)
     api.append_entry(CONTEXT_PROVIDERS, _context_factory(config))
     search_max_chars = _search_limit(config)
+    memory_section = (config or {}).get("memory") if isinstance(config, dict) else None
 
     async def remember(ctx, args: RememberIn) -> ToolResult:
         if _strict(ctx):
@@ -169,7 +173,7 @@ def setup(api: ExtensionAPI) -> None:
         if _memory_off(ctx):
             _logger.info("记忆写入被拒绝 reason=session_off session=%s", _session_id(ctx))
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
-        store = _store(ctx)
+        store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/），无法写入")
         if args.replaces or (args.target == "skill" and args.topic
@@ -204,7 +208,9 @@ def setup(api: ExtensionAPI) -> None:
                     replaces=args.replaces,
                     lifespan=args.lifespan,
                     key=args.key,
-                    verified_by="user",
+                    # handler 是 agent 代写：provenance 记 agent，不冒充 user
+                    # （用户显式确认的替换也只是确认动作，内容仍由 agent 组织）
+                    verified_by="agent",
                     sources=(_session_id(ctx),),
                     project_rev=_project_rev(ctx),
                     session_id=_session_id(ctx),
@@ -243,13 +249,14 @@ def setup(api: ExtensionAPI) -> None:
     async def search(ctx, args: SearchIn) -> ToolResult:
         if _memory_off(ctx):
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
-        store = _store(ctx)
+        store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/）")
-        hits = store.search(args.query, limit=args.limit, scope=args.scope)
-        journal = _journal(ctx)
+        # 异步入口：索引/向量检索与归档扫描放线程池，不阻塞事件循环
+        hits = await store.search_async(args.query, limit=args.limit, scope=args.scope)
+        journal = _journal(ctx, memory_section)
         if args.scope in {"all", "sessions"} and journal is not None:
-            for hit in journal.search(args.query, limit=args.limit):
+            for hit in await journal.search_async(args.query, limit=args.limit):
                 hits.append(
                     {
                         "source": "sessions",
@@ -278,7 +285,7 @@ def setup(api: ExtensionAPI) -> None:
     async def read(ctx, args: ReadIn) -> ToolResult:
         if _memory_off(ctx):
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
-        store = _store(ctx)
+        store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/）")
         topic = args.topic.strip()
@@ -296,7 +303,7 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.error("strict 模式下长期记忆只读，禁止删除", denied=True)
         if _memory_off(ctx):
             return ToolResult.error("本会话已关闭记忆读写（metadata.memory = off）")
-        store = _store(ctx)
+        store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/），无法删除")
         if args.topic:
@@ -338,7 +345,7 @@ def setup(api: ExtensionAPI) -> None:
         )
 
     async def status(ctx, args: EmptyIn) -> ToolResult:
-        store = _store(ctx)
+        store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/）")
         info = store.status()

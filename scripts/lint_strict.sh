@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 严格检查（棘轮）：不阻断提交，只报告存量并和基线比较，数量只许减少。
+# 严格检查（棘轮）：报告存量并和基线比较，数量只许减少；CI 中阻断
+# （lint-strict job 无 continue-on-error），本地运行只报告不改基线。
 #
 #   bash scripts/lint_strict.sh            # 报告
 #   bash scripts/lint_strict.sh --update   # 清理后更新基线

@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from markbot.api.redaction import redact_secrets
+from markbot.cron.notify import NotifyGate, is_no_reply
 from markbot.kernel import local_auth
 
 logger = logging.getLogger("markbot.tasks")
@@ -145,8 +146,13 @@ class TaskManager:
         cancel: Callable[[str], bool] | None = None,
         deliver: Callable[[dict[str, str], str], bool] | None = None,
         show_progress: bool = True,
+        notify_config: Any = None,
     ) -> None:
         self.dir = Path(home) / "tasks"
+        self._home = Path(home)
+        self._notify_config = notify_config
+        self._gate: NotifyGate | None = None
+        self._gate_lock = threading.Lock()
         self._runner = runner
         self._token = token
         self._cancel_session = cancel
@@ -621,12 +627,49 @@ class TaskManager:
             self._delivery_attempts[task_id] = attempts
         self._schedule_delivery_check(task_id)
 
-    def _post_notify(self, notify: dict[str, str], text: str) -> bool:
+    def _notify_gate(self) -> NotifyGate | None:
+        with self._gate_lock:
+            if self._gate is None:
+                try:
+                    self._gate = NotifyGate.for_home(self._home, self._notify_config)
+                except Exception:  # 门控故障不能挡住推送
+                    logger.exception("通知门控初始化失败，本次直投")
+                    return None
+            return self._gate
+
+    def _post_notify(
+        self, notify: dict[str, str], text: str, *, priority: str = "normal"
+    ) -> bool:
+        """主动推送过通知门控：NO_REPLY 不投递、去重、免打扰延迟。
+
+        抑制/延迟返回 True（已受理），避免任务被标未送达反复补投。
+        """
         url = str(notify.get("url") or "")
         chat_id = str(notify.get("chat_id") or "")
+        if is_no_reply(text):
+            logger.info("主动推送为 NO_REPLY，不投递 chat=%s", chat_id)
+            return True
         if not url or not chat_id or not local_auth.is_local_url(url):
             return False
+        gate = self._notify_gate()
+        decision = None
+        if gate is not None:
+            decision = gate.admit(chat_id=chat_id, text=text, priority=priority)
+            if decision.action == "suppress":
+                logger.info("主动推送被门控抑制（%s）chat=%s", decision.reason, chat_id)
+                return True
+            if decision.action == "defer" and decision.until:
+                gate.enqueue_delayed(
+                    url=url, chat_id=chat_id, text=text, until=decision.until,
+                    priority=priority,
+                    reply_to=str(notify.get("reply_to") or ""),
+                    reply_in_thread=bool(notify.get("reply_in_thread")),
+                )
+                logger.info("主动推送延迟到免打扰结束 chat=%s", chat_id)
+                return True
         body_data: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if priority != "normal":
+            body_data["priority"] = priority
         # 回到发起任务的话题：渠道侧据此在话题内回复，而不是把结果丢到群里
         for key in ("reply_to", "reply_in_thread"):
             if notify.get(key):
@@ -646,6 +689,8 @@ class TaskManager:
                 last = exc
                 time.sleep(2 * (attempt + 1))
         logger.warning("任务结果推送失败 chat=%s: %s", chat_id, last)
+        if gate is not None and decision is not None:
+            gate.release(decision)
         return False
 
     # ------------------------------------------------------------------ 持久化

@@ -1,0 +1,10 @@
+id: csv-max-region
+domain: office
+prompt: 读取 fixtures/sales.csv，amount 最高的是哪个 region、金额多少？
+files:
+  - fixtures/sales.csv
+checks:
+  - type: contains
+    value: "east"
+  - type: regex
+    value: "\\b250\\b"

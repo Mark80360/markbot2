@@ -137,7 +137,9 @@ def make_handler(gateway: Gateway):
                 _json_response(self, 200 if ok else 400, {"ok": ok})
                 return
             result = gateway.notify_result(
-                str(payload.get("chat_id") or ""), str(payload.get("text") or "")
+                str(payload.get("chat_id") or ""), str(payload.get("text") or ""),
+                # priority 随 payload 消费（urgent 穿透免打扰，见 _shared 门控）
+                priority=str(payload.get("priority") or "normal"),
             )
             ok = bool(result["stored"] or result["delivered"])
             _json_response(self, 200 if ok else 400, {"ok": ok, **result})

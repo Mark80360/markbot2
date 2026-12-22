@@ -398,13 +398,18 @@ def test_todos_and_rules_injected_into_context(make_kernel):
 
     async def capture(payload, on_delta=None):
         seen["system"] = payload["system"]
+        seen["messages"] = payload["messages"]
         return ModelReply(text="ok")
 
     kernel.provider.complete = capture  # type: ignore[method-assign]
     asyncio.run(kernel.run("修复代码里的 bug", archive=False))
     kernel.session.todos = [{"content": "跑测试", "status": "pending"}]
     asyncio.run(kernel.run("继续", archive=False))
-    assert "当前任务清单" in seen["system"] and "跑测试" in seen["system"]
+    # 新位置：todos 挂消息尾部（用户侧），system 前缀保持稳定可缓存；
+    # 仍验证注入内容，且 system 里不再出现任务清单
+    tail = seen["messages"][-1]["content"]
+    assert "当前任务清单" in tail and "跑测试" in tail
+    assert "当前任务清单" not in seen["system"]
     assert "编码任务的工作方式" in seen["system"]
 
 
@@ -419,6 +424,9 @@ def _trusted_kernel(make_kernel, home, project, replies):
 
 def test_verify_reminder_once(make_kernel, home, project):
     (project / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    # 无测试配置时 enforce 降为 remind 一次（新语义，防双催编造验证）；
+    # 本测试验证 enforce 本身，故给项目补上测试配置
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     edit_call = ModelReply(
         tool_calls=[ToolCall(id="c1", name="edit_file", args={
             "path": "calc.py", "old_string": "return a - b", "new_string": "return a + b"})]

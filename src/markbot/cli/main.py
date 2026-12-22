@@ -18,6 +18,7 @@ from markbot.api import style
 from markbot.api.ui import ConsoleUI, NullUI
 from markbot.cli.eval_cmd import eval_command
 from markbot.cli.gateway import gateway_command
+from markbot.cli.ops import backup_command, ensure_version_stamp, restore_command
 from markbot.cli.secrets_cmd import _atomic_write_private, dump_secrets, secrets_command
 from markbot.cli.service import service_command
 from markbot.cli.sessions_cmd import sessions_command
@@ -76,8 +77,11 @@ HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kerne
   markbot selftest              自检（含依赖方向与故障注入）
   markbot doctor [--validate] [--learned-paths]
   markbot skills                列出可用技能
+  markbot skills import <目录|SKILL.md> [--force] [--source S] [--slug S] [--version V]
+                                导入技能到 learned 并记录 provenance（来源/版本/hash）
   markbot packages              列出分发包与信任状态
-  markbot trust <name> [--project] [--revoke]
+  markbot trust <name> [--project] [--revoke] [--diff]
+                                --diff 只展示与已批准版本的文件级变更清单，不批准
   markbot reload                重新合成运行时视图
   markbot cron list|add|run|history
                                 管理定时任务（调度器在 serve/gateway 进程里运行）
@@ -104,6 +108,10 @@ HELP = """MarkBot —— 跑在本机的自托管个人 AI 助手（极薄 Kerne
   markbot sessions status|migrate [--dry-run]
                                 会话归档存储统计；清理可从 events.jsonl 重建的派生文件
   markbot secrets status|migrate [--dry-run]
+  markbot backup [--out FILE] [--home DIR] [--include-secrets]
+                                打包 home 关键目录（默认不含密钥，含 manifest 校验）
+  markbot restore <备份文件> [--home DIR] [--force]
+                                校验 manifest 后恢复；serve 运行中默认拒绝
                                 检查 / 迁移 config.toml 里的明文密钥到 secrets.toml（0600）
   --allow-plaintext-secrets     全局选项：config.toml 含明文密钥时仍允许启动（临时放行）
 
@@ -671,6 +679,7 @@ def cmd_init(argv: list[str]) -> int:
     if not trust.exists():
         trust.write_text("{}\n", encoding="utf-8")
         print(f"已创建信任表: {trust}")
+    ensure_version_stamp(home)
 
     print(f"MarkBot Home 已就绪: {home}")
     if base_url:
@@ -950,7 +959,7 @@ def _validate_packages(kernel: Kernel) -> list[str]:
 
 def cmd_trust(argv: list[str]) -> int:
     if not argv:
-        print("用法: markbot trust <name> [--project] [--revoke]", file=sys.stderr)
+        print("用法: markbot trust <name> [--project] [--revoke] [--diff]", file=sys.stderr)
         return 2
     name = argv[0]
     scope = "project" if "--project" in argv else "user"
@@ -960,6 +969,7 @@ def cmd_trust(argv: list[str]) -> int:
     if "--revoke" in argv:
         print("已撤销" if trust.revoke(name) else "信任表中没有该包")
         return 0
+    show_diff = "--diff" in argv
     roots = [
         (home / "packages", "user"),
         (project / "capabilities", "repo"),
@@ -974,11 +984,36 @@ def cmd_trust(argv: list[str]) -> int:
         is_project = path.resolve() == (project / ".markbot").resolve()
         package_id = "project" if is_project else manifest.name
         if name in {package_id, manifest.name, path.name}:
+            if show_diff:
+                return _print_trust_diff(trust, package_id, path)
             digest = trust.approve(package_id, path, scope=scope)
             print(f"已信任 {package_id} -> {digest}（{scope}）")
             return 0
     print(f"找不到包: {name}", file=sys.stderr)
     return 2
+
+
+def _print_trust_diff(trust: TrustStore, package_id: str, path: Path) -> int:
+    """展示包与已批准版本的文件级变更；无变更返回 0，有变更/未批准返回 1。"""
+    result = trust.diff(package_id, path)
+    if not result["approved_hash"]:
+        print(f"{package_id}: 尚未批准（当前 hash {result['current_hash']}）")
+        print(f"审查后运行 markbot trust {package_id} 批准")
+        return 1
+    if result["trusted"]:
+        print(f"{package_id}: 与已批准版本一致（{result['approved_at']} 批准）")
+        return 0
+    print(f"{package_id}: 内容已变更，未重新批准前不会加载")
+    print(f"  已批准: {result['approved_hash']}（{result['approved_at']}）")
+    print(f"  当前:   {result['current_hash']}")
+    if not result["has_manifest"]:
+        print("  旧信任表没有逐文件清单，无法列出变更文件；重新 approve 后可 diff")
+        return 1
+    for label, key in (("新增", "added"), ("删除", "removed"), ("修改", "changed")):
+        for rel in result[key]:
+            print(f"  {label}: {rel}")
+    print(f"审查后运行 markbot trust {package_id} 重新批准")
+    return 1
 
 
 def cmd_skills(argv: list[str]) -> int:
@@ -1007,9 +1042,26 @@ def cmd_skills_import(argv: list[str]) -> int:
     导入前用与运行时相同的 ``parse_skill`` 校验 frontmatter，坏技能当场拒绝。
     """
     force = "--force" in argv
-    targets = [item for item in argv if item != "--force"]
+    provenance: dict[str, str] = {}
+    rest: list[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item in ("--source", "--slug", "--version") and index + 1 < len(argv):
+            provenance[item[2:]] = argv[index + 1][:200]
+            index += 2
+        elif item == "--force":
+            index += 1
+        else:
+            rest.append(item)
+            index += 1
+    targets = rest
     if len(targets) != 1:
-        print("用法: markbot skills import <技能目录|SKILL.md> [--force]", file=sys.stderr)
+        print(
+            "用法: markbot skills import <技能目录|SKILL.md> [--force] "
+            "[--source S] [--slug S] [--version V]",
+            file=sys.stderr,
+        )
         return 2
     source = Path(targets[0]).expanduser()
     source_dir = source.parent if source.is_file() else source
@@ -1052,6 +1104,29 @@ def cmd_skills_import(argv: list[str]) -> int:
             if checked is None:
                 print(f"error: 导入后校验失败（{problem}），已回滚", file=sys.stderr)
                 return 1
+            # provenance 由代码记录（不靠提示词自觉）：来源/ slug / 版本 +
+            # 导入内容的整树 hash。hash 在写 provenance 文件之前计算，
+            # 校验时排除该文件本身即可复算。
+            from markbot.schema.hashing import tree_hash as _tree_hash
+
+            digest = _tree_hash(staged)
+            record = {
+                "name": meta.name,
+                "source": provenance.get("source") or "local-import",
+                "slug": provenance.get("slug") or meta.name,
+                "version": provenance.get("version") or "",
+                "hash": digest,
+                "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "files": sorted(
+                    str(path.relative_to(source_dir)) for path in files
+                ),
+            }
+            import json as _json
+
+            (staged / ".markbot-provenance.json").write_text(
+                _json.dumps(record, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
             # 覆盖时先把旧技能挪开再换入：换入失败还能挪回来，不会两头都丢
             if dest.exists():
                 backup = staging_parent / ".previous"
@@ -1068,6 +1143,10 @@ def cmd_skills_import(argv: list[str]) -> int:
         finally:
             shutil.rmtree(staging_parent, ignore_errors=True)
     print(f"已导入技能 {meta.name} -> {dest}（{len(files)} 个文件）")
+    print(
+        f"provenance: source={record['source']} slug={record['slug']} "
+        f"version={record['version'] or '-'} hash={record['hash']}"
+    )
     return 0
 
 
@@ -1171,11 +1250,15 @@ def cmd_optimize(argv: list[str]) -> int:
     if cfg is None:
         return 2
     dry_run = "--dry-run" in argv
-    try:
-        k, argv = _take_int(argv, "--k", 1)
-    except _UsageError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    # --k 只在显式给出时覆盖配置；k = 重复采样次数（见 [optimizer] k）
+    k_override: dict[str, int] = {}
+    if "--k" in argv:
+        try:
+            k_value, argv = _take_int(argv, "--k", 1)
+        except _UsageError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        k_override["k"] = k_value
     try:
         provider = build_provider(cfg, cfg.secrets)
     except ProviderError as exc:
@@ -1185,18 +1268,14 @@ def cmd_optimize(argv: list[str]) -> int:
         print(f"warning: 未配置 Provider，dry-run 使用 echo（{exc}）", file=sys.stderr)
         provider = EchoProvider()
 
-    settings = OptimizerSettings(
-        enabled=cfg.optimizer.enabled,
-        k=k,
-        max_rollouts_per_task=cfg.optimizer.max_rollouts_per_task,
-        max_sessions_per_task=cfg.optimizer.max_sessions_per_task,
-        max_tasks_per_run=cfg.optimizer.max_tasks_per_run,
-        idle_minutes=cfg.optimizer.idle_minutes,
-        min_eval_cases=cfg.optimizer.min_eval_cases,
+    # from_config 统一读 [optimizer]（含 margin/margin_checks/retention_*），
+    # CLI 只注入 judge/extra_suites/approve_skills 与显式 --k 覆盖
+    settings = OptimizerSettings.from_config(
+        cfg.optimizer,
         approve_skills="--approve-skills" in argv,
         judge=_make_judge(provider) if cfg.optimizer.llm_judge else None,
         extra_suites=_gate_suites(cfg, provider, argv),
-        gate_tolerance=float(getattr(cfg.optimizer, "gate_tolerance", 0.0) or 0.0),
+        **k_override,
     )
     if settings.extra_suites:
         print("晋升门禁评测集：" + "、".join(settings.extra_suites), file=sys.stderr)
@@ -1458,7 +1537,11 @@ def cmd_serve(argv: list[str]) -> int:
         )
         return 2
     auth_token = local_auth.load_or_create_token(markbot_home())
+    ensure_version_stamp(markbot_home())
     log_file = gateway_log.install(markbot_home())
+    from markbot.cron.logctx import install_log_context
+
+    install_log_context()
     logger = logging.getLogger("markbot.serve")
     logger.info("HTTP 入口启动 %s:%d，日志: %s", host, port, log_file)
     kernel = _build(ui=NullUI(), gateway_logs=True, enforce_secrets=True)
@@ -1490,6 +1573,8 @@ COMMANDS = {
     "eval": eval_command,
     "stats": cmd_stats,
     "sessions": sessions_command,
+    "backup": backup_command,
+    "restore": restore_command,
 }
 
 

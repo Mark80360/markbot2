@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 from typing import Any
@@ -279,8 +280,23 @@ class EmptyIn(BaseModel):
     pass
 
 
+# 并行上限用信号量排队而非报错：超限的 spawn 等前面的完成再跑
+# （旧实现直接返回错误，模型还得自己重试）。按 (会话, 事件循环) 建
+# 信号量；上限变化时重建。_ACTIVE 保留计数供观测/测试。
 _ACTIVE: dict[str, int] = {}
+_SEMAPHORES: dict[tuple[str, int], tuple[int, asyncio.Semaphore]] = {}
 _LOCK = threading.Lock()
+
+
+def _semaphore_for(key: str, limit: int) -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    with _LOCK:
+        existing = _SEMAPHORES.get((key, loop_id))
+        if existing is None or existing[0] != limit:
+            semaphore = asyncio.Semaphore(limit)
+            _SEMAPHORES[(key, loop_id)] = (limit, semaphore)
+            return semaphore
+        return existing[1]
 
 
 def _settings(config: Any) -> dict[str, Any]:
@@ -324,22 +340,32 @@ def setup(api: ExtensionAPI) -> None:
         if not tools:
             return ToolResult.error("子代理没有可用工具：检查 tools 参数或角色定义")
         key = str(getattr(session, "id", ""))
-        with _LOCK:
-            if _ACTIVE.get(key, 0) >= max_parallel:
-                return ToolResult.error(f"同时运行的子代理已达上限 {max_parallel}，请等前面的完成")
-            _ACTIVE[key] = _ACTIVE.get(key, 0) + 1
         prompt = (
             f"{spec['prompt']}\n\n## 任务\n{args.task.strip()}"
             + (f"\n\n## 背景\n{args.context.strip()}" if args.context.strip() else "")
             + f"\n\n完成后直接给出结果（不要寒暄）。{RESULT_FORMAT_INSTRUCTION}"
         )
-        try:
-            outcome = await runner(
-                prompt, tools=tools, max_steps=args.max_steps or default_steps, label=args.role
-            )
-        finally:
+        semaphore = _semaphore_for(key, max_parallel)
+        async with semaphore:  # 超限排队等待，不报错
             with _LOCK:
-                _ACTIVE[key] = max(0, _ACTIVE.get(key, 1) - 1)
+                _ACTIVE[key] = _ACTIVE.get(key, 0) + 1
+            try:
+                try:
+                    outcome = await runner(
+                        prompt, tools=tools,
+                        max_steps=args.max_steps or default_steps,
+                        label=args.role, role=args.role,
+                    )
+                except TypeError:
+                    # 旧 runner 不接受 role：签名探测在 KernelToolContext
+                    # 层已做，这里兜底直连 runner 的情况
+                    outcome = await runner(
+                        prompt, tools=tools,
+                        max_steps=args.max_steps or default_steps, label=args.role,
+                    )
+            finally:
+                with _LOCK:
+                    _ACTIVE[key] = max(0, _ACTIVE.get(key, 1) - 1)
         text = str(outcome.get("text") or "").strip()
         reason = outcome.get("stopped_reason")
         head = (

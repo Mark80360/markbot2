@@ -1,0 +1,8 @@
+id: routing-translate-not-summarize
+domain: routing
+prompt: 把这句话翻译成英文，不要总结、不要解释：明天的会议改到下午三点。
+checks:
+  - type: regex
+    value: "meeting"
+  - type: not_contains
+    value: "总结如下"

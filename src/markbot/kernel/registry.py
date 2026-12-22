@@ -161,6 +161,17 @@ class StagedExtensionAPI:
             root = _inside(self._package_dir, root)
             if self._package_digest:
                 self._skill_guards[str(root)] = (self._package_dir, self._package_digest)
+        # workspace 是模型可写区，绝不能成为技能根：否则模型（或被注入的
+        # 内容）把技能写进 workspace/skills 就能让下一会话加载未审查的
+        # 第三方指令。外部技能只能经 `markbot skills import` 进 learned
+        # 并记录 provenance（见 capabilities/clawhub）。
+        parts = root.resolve().parts if root.is_absolute() else root.parts
+        if parts and (parts[-1] == "workspace" or parts[-2:] == ("workspace", "skills")):
+            self._source.warnings.append(
+                f"拒绝把 workspace 注册为技能根: {root}；"
+                "外部技能请用 markbot skills import 导入 learned"
+            )
+            return
         self._skill_roots.append(root)
 
     def append_entry(self, key: str, value: Any) -> None:

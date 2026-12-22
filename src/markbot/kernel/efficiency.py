@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -380,10 +381,14 @@ class StagnationTracker:
 
 
 # ------------------------------------------------------------------ 只读缓存
-# 只有声明 safe_readonly 且能力全部落在只读范围内的工具可缓存（fail-closed）：
+# 只有声明 safe_readonly 且能力全部落在文件只读范围内的工具可缓存（fail-closed）：
 # browser_snapshot / process_list / git status 等虽标 safe_readonly，但状态
-# 由外部世界决定，写失效覆盖不到，默认不缓存。
-_CACHEABLE_CAP_PREFIXES = ("fs.read", "ui")
+# 由外部世界决定，写失效覆盖不到，默认不缓存。ui 能力工具（todo_read /
+# list_agents 等）读的是会话级状态，跨会话共享缓存会串话（A 会话的任务清单
+# 被 B 会话读到），因此 ui 一律移出 cacheable——这是二选一里选的方案，
+# 不给缓存键加 session 维度（那样同会话内 todo_write 后仍可能读到旧清单，
+# 且 ui 工具结果本就便宜，缓存收益为零）。
+_CACHEABLE_CAP_PREFIXES = ("fs.read",)
 
 
 def is_cacheable(tool: Tool | None) -> bool:
@@ -397,21 +402,57 @@ def is_cacheable(tool: Tool | None) -> bool:
 
 
 def tool_may_mutate(tool: Tool | None) -> bool:
-    """该工具成功执行后是否可能改变世界状态（协调者据此失效缓存）。"""
+    """该工具执行后是否可能改变世界状态（协调者据此失效缓存）。
+
+    safe_readonly 是工具作者的无副作用声明：这类工具永不触发失效——旧实现
+    把 safe_readonly 但能力不在 cacheable 范围的工具（browser_snapshot 等）
+    也算作会改状态，于是每次只读调用都把整个缓存清掉，缓存形同虚设。
+    """
     if tool is None:
         return True
-    if not getattr(tool, "safe_readonly", False):
-        return True
-    return any(
-        not str(cap).startswith(_CACHEABLE_CAP_PREFIXES) for cap in (tool.capabilities or ())
-    )
+    return not getattr(tool, "safe_readonly", False)
 
 
 _PATH_ARG_KEYS = ("path", "paths", "file", "files", "dir", "directory", "root", "cwd")
 
 
+_GLOB_MAGIC = ("*", "?", "[")
+
+
+def glob_static_prefix(pattern: str) -> str:
+    """glob 模式的静态前缀目录：``src/**/*.py`` -> ``src``，``**/*.py`` -> ``.``。
+
+    缓存依赖/失效只能按真实路径比对，模式本身与被写文件永远不重叠，
+    旧实现因此让 glob_files 的缓存条目在写文件后不失效（陈旧读）。
+    取第一个含通配符的路径段之前的部分作为依赖目录。
+    """
+    text = str(pattern or "").strip()
+    if not any(magic in text for magic in _GLOB_MAGIC):
+        return text
+    parts = text.replace("\\", "/").split("/")
+    static: list[str] = []
+    for part in parts:
+        if any(magic in part for magic in _GLOB_MAGIC):
+            break
+        static.append(part)
+    prefix = "/".join(static).strip()
+    if prefix in ("", "~"):
+        return prefix or "."
+    return prefix
+
+
+def _hint_value(value: str) -> str:
+    text = value.strip()
+    if any(magic in text for magic in _GLOB_MAGIC):
+        return glob_static_prefix(text)
+    return text
+
+
 def path_hints(tool: Tool | None, args: Any) -> tuple[str, ...]:
-    """从参数里提取路径依赖：优先 arg_roles 声明的 path 角色，其次常见键名。"""
+    """从参数里提取路径依赖：优先 arg_roles 声明的 path 角色，其次常见键名。
+
+    glob 模式参数（角色同为 path）收敛为静态前缀目录，见 glob_static_prefix。
+    """
     if not isinstance(args, Mapping):
         return ()
     keys: list[str] = []
@@ -427,26 +468,79 @@ def path_hints(tool: Tool | None, args: Any) -> tuple[str, ...]:
         values = value if isinstance(value, (list, tuple)) else [value]
         for item in values:
             if isinstance(item, str) and item.strip():
-                hints.append(item.strip())
+                hints.append(_hint_value(item))
     return tuple(dict.fromkeys(hints))
+
+
+def normalize_path(raw: str | Path, root: str | Path | None = None) -> str:
+    """失效比对用的绝对路径规范化：展开 ~、相对路径按 root 拼、消掉 ./ ../。
+
+    不要求路径存在（被删文件也要能失效），因此不用 resolve() 的严格语义；
+    abspath 只做词法规范化。相对 hint 与绝对写路径旧实现互不重叠，
+    写 ``/proj/a.py`` 失效不了读 ``a.py`` 的缓存条目。
+    """
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        base = Path(root).expanduser() if root is not None else Path.cwd()
+        path = base / path
+    return os.path.abspath(str(path))
+
+
+def invalidation_scope(
+    tool: Tool | None, args: Any, root: str | Path | None = None
+) -> tuple[str, ...] | None:
+    """一次工具执行后应失效的缓存范围。
+
+    返回 ``None`` = 全部失效（命令执行等无法定位改动范围的写操作）；
+    ``()`` = 不失效（safe_readonly，或 todo_write 这类纯会话 ui 状态——
+    ui 结果本就不进缓存，清缓存纯属误伤）；非空元组 = 只失效与这些
+    绝对路径重叠的条目。写失败/超时也应按此失效：部分写入可能已落盘。
+    """
+    if tool is not None and getattr(tool, "safe_readonly", False):
+        return ()
+    caps = tuple(str(cap) for cap in (getattr(tool, "capabilities", None) or ()))
+    if caps and all(cap == "ui" or cap.startswith("ui:") or cap.startswith("ui.") for cap in caps):
+        return ()
+    hints = path_hints(tool, args)
+    if hints:
+        return tuple(normalize_path(hint, root) for hint in hints)
+    return None
 
 
 def workspace_fingerprint(root: str | Path, paths: Iterable[str | Path] = ()) -> str:
     """工作区指纹：根目录 + 给定路径的 (mtime_ns, size)。只 stat，不读内容。
 
-    paths 为空时指纹只区分工作区，状态变化靠 ReadonlyCache.invalidate 兜底；
-    协调者也可直接传自己的版本串（如会话改动计数）当 fingerprint。
+    路径是目录时额外纳入目录项的 (名称, mtime_ns, size, 是否目录)：只 stat
+    目录本身时，外部编辑器改目录内文件不改变目录 mtime，list_dir/glob 的
+    缓存会陈旧读到旧大小/旧清单。目录项上限 512，超出时纳入总数兜底。
+    paths 为空时指纹只区分工作区，状态变化靠 ReadonlyCache.invalidate 兜底。
     """
     parts = [str(Path(root).expanduser())]
     for raw in paths:
-        path = Path(raw).expanduser()
+        path = Path(_hint_value(str(raw))).expanduser()
         if not path.is_absolute():
             path = Path(root) / path
         try:
             stat = path.stat()
-            parts.append(f"{path}:{stat.st_mtime_ns}:{stat.st_size}")
         except OSError:
             parts.append(f"{path}:missing")
+            continue
+        parts.append(f"{path}:{stat.st_mtime_ns}:{stat.st_size}")
+        if path.is_dir():
+            try:
+                children = sorted(path.iterdir(), key=lambda child: child.name)
+            except OSError:
+                children = []
+            parts.append(f"entries:{len(children)}")
+            for child in children[:512]:
+                try:
+                    child_stat = child.stat()
+                    parts.append(
+                        f"{child.name}:{child_stat.st_mtime_ns}:{child_stat.st_size}"
+                        f":{int(child.is_dir())}"
+                    )
+                except OSError:
+                    parts.append(f"{child.name}:missing")
     return _sha("\0".join(parts))[:32]
 
 
@@ -584,20 +678,25 @@ class ReadonlyCache:
         paths: Iterable[str | Path] | None = None,
         *,
         tool: str | None = None,
+        root: str | Path | None = None,
     ) -> int:
         """写操作后失效，返回清除条数。
 
         无参数清全部；给 paths 只清路径依赖相交的条目（无依赖信息的条目
         保守一并清除）；给 tool 只清该工具的条目；两者可叠加。
+        paths 与条目 hint 都先规范化为绝对路径（相对按 root）再比对，
+        相对读 / 绝对写（或反之）也能正确失效。
         """
-        targets = [str(p) for p in paths] if paths is not None else None
+        targets = (
+            [normalize_path(p, root) for p in paths] if paths is not None else None
+        )
         with self._lock:
             removed = 0
             for key, entry in list(self._entries.items()):
                 if tool is not None and entry.tool != tool:
                     continue
                 if targets is not None and entry.hints and not any(
-                    _paths_overlap(hint, target)
+                    _paths_overlap(normalize_path(hint, root), target)
                     for hint in entry.hints
                     for target in targets
                 ):
@@ -897,22 +996,244 @@ def decide_verification(
     )
 
 
+
+# ------------------------------------------------------------------ 工具选择学习
+@dataclass
+class _ToolStat:
+    calls: int = 0
+    successes: int = 0
+    failures: int = 0
+    total_latency_ms: float = 0.0
+
+
+class ToolLearning:
+    """轻量工具选择学习：按历史成功率 + 延迟给 deferred 工具排序/推荐。
+
+    确定性、可解释（不是黑盒模型）：score = 0.7 * 成功率 + 0.3 * 延迟分，
+    成功率用 Laplace 平滑 (成功+1)/(调用+2)（无历史 = 0.5，不奖不罚），
+    延迟分 = 1 / (1 + 平均延迟秒)（无历史 = 0.5）。同分按工具名排序，
+    同一历史永远得到同一顺序。只影响目录排序与推荐顺序，不隐藏任何工具。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stats: dict[str, _ToolStat] = {}
+
+    def record(self, tool: str, *, ok: bool, latency_ms: float = 0.0) -> None:
+        name = str(tool or "").strip()
+        if not name:
+            return
+        with self._lock:
+            stat = self._stats.setdefault(name, _ToolStat())
+            stat.calls += 1
+            if ok:
+                stat.successes += 1
+            else:
+                stat.failures += 1
+            if latency_ms and latency_ms > 0:
+                stat.total_latency_ms += float(latency_ms)
+
+    def score(self, tool: str) -> float:
+        with self._lock:
+            stat = self._stats.get(str(tool))
+            if stat is None or stat.calls == 0:
+                return 0.5
+            success_rate = (stat.successes + 1) / (stat.calls + 2)
+            avg_s = (stat.total_latency_ms / stat.calls) / 1000.0
+            latency_score = 1.0 / (1.0 + avg_s) if stat.total_latency_ms > 0 else 0.5
+            return round(0.7 * success_rate + 0.3 * latency_score, 6)
+
+    def rank(self, names: Iterable[str]) -> list[str]:
+        """按 score 降序、同分按名升序的确定性排序。"""
+        return sorted((str(n) for n in names), key=lambda n: (-self.score(n), n))
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            items = sorted(self._stats.items())
+            return {
+                name: {
+                    "calls": stat.calls,
+                    "successes": stat.successes,
+                    "failures": stat.failures,
+                    "success_rate": round(stat.successes / stat.calls, 4) if stat.calls else 0.0,
+                    "avg_latency_ms": round(stat.total_latency_ms / stat.calls, 1)
+                    if stat.calls else 0.0,
+                    "score": self.score(name),
+                }
+                for name, stat in items
+            }
+
+
+# ------------------------------------------------------------------ 预算
+def estimate_reservation_tokens(
+    *,
+    request_chars: int = 0,
+    history_chars: int = 0,
+    tool_schema_chars: int = 0,
+    fixed_overhead_chars: int = 0,
+    max_output_tokens: int = 0,
+    chars_per_token: float = 3.0,
+) -> int:
+    """回合开始的预算预留估算：请求 + 历史 + 工具 schema + 固定开销 + 输出上限。
+
+    旧估算只算 请求/3 + max_tokens，长历史/31 个工具 schema/系统提示
+    全部漏算，并发回合能一起冲过每日预算。chars_per_token 非法时退回 3。
+    """
+    ratio = chars_per_token if chars_per_token and chars_per_token > 0 else 3.0
+    chars = max(0, request_chars) + max(0, history_chars) + max(0, tool_schema_chars) \
+        + max(0, fixed_overhead_chars)
+    return int(chars / ratio) + max(0, int(max_output_tokens or 0))
+
+
+def budget_exceeded(*, used_tokens: int, next_estimate_tokens: int = 0, budget_tokens: int) -> bool:
+    """预算硬停判定：已用达到上限，或（已用>0 且 已用+下一步预估超限）。
+
+    第一步 used=0 时不因预估超限直接拒绝——预估可能高估，先真跑一步
+    拿到真实 usage 再判；之后每步都把下一步的预留算进去，避免刚好
+    卡在上限前再发一次大请求把预算冲爆。
+    """
+    if budget_tokens <= 0:
+        return False
+    if used_tokens >= budget_tokens:
+        return True
+    return used_tokens > 0 and used_tokens + max(0, next_estimate_tokens) > budget_tokens
+
+
+def budget_stop_text(
+    *,
+    used_tokens: int,
+    budget_tokens: int,
+    completed: Sequence[str] = (),
+    unfinished: Sequence[str] = (),
+    delivered_text: str = "",
+) -> str:
+    """预算硬停的优雅收尾文本：说明已完成/未完成，而不是硬崩或静默截断。"""
+    lines = []
+    if delivered_text.strip():
+        lines.append(delivered_text.strip())
+    lines.append(
+        f"[预算上限] 本回合 token 用量已达上限（已用 {used_tokens} / 上限 {budget_tokens}），"
+        "已停止继续调用模型。"
+    )
+    done = [str(item) for item in completed if str(item).strip()]
+    pending = [str(item) for item in unfinished if str(item).strip()]
+    lines.append("已完成：" + ("；".join(done) if done else "（无已确认完成的事项）"))
+    lines.append("未完成：" + ("；".join(pending) if pending else "（无记录的未完成事项）"))
+    lines.append("如需继续，请调大预算或把任务拆小后重新发送。")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ 上下文溢出识别
+_OVERFLOW_MARKERS = (
+    "context_length_exceeded",
+    "context length exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "context too long",
+    "too many tokens",
+    "input is too long",
+    "request too large for model",
+    "上下文过长",
+    "上下文超出",
+    "超出上下文",
+)
+
+
+def is_context_overflow_error(exc: BaseException | None) -> bool:
+    """provider 上下文溢出错误识别（loop 压缩后重发一次的触发条件）。
+
+    对接点：优先委托 A 线 ``providers.base.is_context_overflow``
+    （compaction 同名亦可）；尚不存在时用本地字符串/状态码识别（413，或
+    400 且文案含 context/token 溢出标记）。限流/鉴权错误不误判。
+    """
+    if exc is None:
+        return False
+    is_context_overflow = None
+    for module_name in ("markbot.kernel.providers.base", "markbot.kernel.compaction"):
+        try:
+            module = __import__(module_name, fromlist=["is_context_overflow"])
+            is_context_overflow = getattr(module, "is_context_overflow", None)
+        except Exception:  # noqa: BLE001 - 接口未落地时走本地识别
+            is_context_overflow = None
+        if callable(is_context_overflow):
+            break
+    if callable(is_context_overflow):
+        try:
+            return bool(is_context_overflow(exc))
+        except Exception:  # noqa: BLE001 - 委托失败退回本地识别
+            pass
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    text = str(exc).lower()
+    if status == 413 or "http 413" in text:
+        return True
+    if any(marker in text for marker in _OVERFLOW_MARKERS):
+        return True
+    return bool(
+        (status == 400 or "http 400" in text)
+        and "context" in text
+        and ("token" in text or "length" in text or "long" in text)
+    )
+
+
+# ------------------------------------------------------------------ 子代理黑板
+def build_blackboard(parent: Any, *, max_facts: int = 20) -> str:
+    """父会话已确认事实的只读黑板（spawn 时注入子代理 prompt）。
+
+    来源（只取已确认、不取猜测）：``metadata['confirmed_facts']``
+    （字符串或 {fact/text} dict 列表）、已完成 todo、父会话已改动文件。
+    无内容返回空串。子代理只读这份黑板，结果经五段结构汇总回父。
+    """
+    facts: list[str] = []
+    metadata = getattr(parent, "metadata", None) or {}
+    raw_facts = metadata.get("confirmed_facts") if isinstance(metadata, dict) else None
+    for item in raw_facts or []:
+        if isinstance(item, Mapping):
+            text = str(item.get("fact") or item.get("text") or "").strip()
+        else:
+            text = str(item or "").strip()
+        if text and text not in facts:
+            facts.append(text)
+    for todo in getattr(parent, "todos", None) or []:
+        if isinstance(todo, Mapping) and todo.get("status") == "completed":
+            text = f"已完成：{todo.get('content', '')}".strip()
+            if text not in facts:
+                facts.append(text)
+    changed = sorted((getattr(parent, "file_changes", None) or {}).keys())
+    lines: list[str] = []
+    if facts:
+        lines.append("父会话已确认事实（只读黑板，不要重复验证、不要推翻；与实测冲突时在【风险】里指出）：")
+        lines.extend(f"- {fact}" for fact in facts[:max_facts])
+    if changed:
+        lines.append("父会话已改动文件：" + "、".join(changed[:20]))
+    return "\n".join(lines)
+
+
+
 __all__ = [
     "NON_CODE_SUFFIXES",
     "VERIFY_MODES",
     "DedupeOutcome",
     "ReadonlyCache",
+    "ToolLearning",
     "StagnationSignal",
     "StagnationTracker",
     "VerificationDecision",
+    "budget_exceeded",
+    "budget_stop_text",
+    "build_blackboard",
     "canonical_args",
     "claims_completion",
     "classify_changed_files",
     "decide_verification",
     "dedupe_results",
+    "estimate_reservation_tokens",
+    "glob_static_prefix",
+    "invalidation_scope",
     "is_cacheable",
+    "is_context_overflow_error",
     "is_code_file",
     "is_test_file",
+    "normalize_path",
     "path_hints",
     "resolve_verify_mode",
     "result_hash",

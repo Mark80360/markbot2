@@ -21,6 +21,7 @@ from typing import Any
 
 from markbot.kernel.providers.base import (
     ContentRejectedError,
+    ContextOverflowError,
     DeltaCallback,
     ModelReply,
     Provider,
@@ -49,8 +50,17 @@ class FallbackProvider:
         self._open_until: dict[str, float] = {}
         self.last_used: str = providers[0][0]
         self.name = getattr(providers[0][1], "name", "fallback")
+        # 最近一次成功调用的真实模型名/provider 名（事件与成本统计按模型聚合）
+        self.last_model: str = str(getattr(providers[0][1], "model", "") or "")
+        self.last_provider: str = self.name
+        self.model = self.last_model
         # 熔断打开时的回调 (label, 连续失败次数)：serve 用它向聊天发告警（ADR 0011）
         self.on_circuit_open: Any = None
+        # 发生回退（非首选 provider 完成或首选失败切换）时的回调 (event dict)，
+        # 接线层可据此写 DailyLog.event("provider_fallback", **event)；同时保留
+        # 最近若干条在 fallback_events 里供事后复盘（不含 prompt 正文）
+        self.on_fallback: Any = None
+        self.fallback_events: list[dict[str, Any]] = []
 
     @property
     def primary(self) -> Provider:
@@ -134,11 +144,39 @@ class FallbackProvider:
                     )
                 continue
             self._record(label, True)
+            self.last_used = label
+            reply.model = reply.model or str(getattr(provider, "model", "") or "")
+            reply.provider = reply.provider or str(getattr(provider, "name", "") or "")
+            self.last_model = reply.model
+            self.last_provider = reply.provider
+            self.model = reply.model
+            if index:
+                # 切换次数计入真实重试：首选失败后换模型也是一次重发
+                reply.retries += index
+                reply.attempts += index
             if label != self._providers[0][0]:
                 logger.warning("本次请求由备用模型 %s 完成", label)
-            self.last_used = label
+                event = {
+                    "from_label": self._providers[0][0],
+                    "to_label": label,
+                    "model": reply.model,
+                    "provider": reply.provider,
+                    "failures": [
+                        {"label": err_label, "error": describe_error(err)[:200]}
+                        for err_label, err in errors
+                    ],
+                }
+                self.fallback_events = [*self.fallback_events[-19:], event]
+                if callable(self.on_fallback):
+                    try:
+                        self.on_fallback(event)
+                    except Exception:
+                        logger.exception("provider 回退回调失败")
             return reply
         if errors and all(isinstance(exc, ContentRejectedError) for _, exc in errors):
+            raise errors[0][1]
+        if errors and all(isinstance(exc, ContextOverflowError) for _, exc in errors):
+            # 全部溢出：抛原溢出错误，loop 才能触发压缩重发而不是判整回合失败
             raise errors[0][1]
         detail = "；".join(f"{label}: {describe_error(exc)[:200]}" for label, exc in errors)
         raise ProviderError(f"所有模型都调用失败（{detail}）")

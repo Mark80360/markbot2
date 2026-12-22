@@ -6,12 +6,20 @@
   退到回合内的 assistant 边界——切在 assistant 前面不会拆散 tool call 与 tool result；
 - 被移除的部分只剩上一次的摘要锚点时不压缩：那只是重新摘要一遍摘要，白花一次模型调用；
 - 优先用模型生成结构化摘要，失败时退化为确定性摘要。
+
+预算口径（v2）：每轮 payload 含固定开销（系统提示+工具定义，实测约 16,831
+字符）。未配 context_window 时按 max_tokens=4096 估算的 trigger 只有 9,830，
+小于固定开销本身，会恒压缩。因此预算下限 = 固定开销 x2，trigger 先扣固定
+开销再按比例算历史额度；摘要输入/输出都有封顶。context-too-long 的识别与
+压缩重发接口：is_context_overflow(exc) + Compactor.compact(force=True) /
+compact_for_overflow()，供 loop 在 provider 溢出时压缩后重发一次。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -21,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from markbot.api.redaction import redact_secrets
-from markbot.kernel.providers.base import Provider
+from markbot.kernel.providers.base import Provider, is_context_overflow
 from markbot.kernel.session import COMPACTION_PREFIX, COMPACTION_SUFFIX, Session
 from markbot.schema.models import Message
 
@@ -32,6 +40,14 @@ KEEP_RATIO = 0.4
 MAX_KEEP_RATIO = 0.6
 MIN_KEEP_CHARS = 4000
 CURRENT_REQUEST_MAX_CHARS = 2000
+# 固定开销（系统提示+工具定义）的实测默认值；接线层能测 payload 时应传实测值
+# （fixed_overhead_chars(payload) 或 [compaction].fixed_overhead_chars）
+DEFAULT_FIXED_OVERHEAD_CHARS = 16_831
+# 摘要输入/输出封顶：输入超长时采样（保头保尾），输出超长时按段截断
+SUMMARY_INPUT_MAX_CHARS = 60_000
+SUMMARY_OUTPUT_MAX_CHARS = 8_000
+_logger = logging.getLogger("markbot.compaction")
+_warned_unconfigured = False
 _ARTIFACT_INDEX = "index.txt"
 _ARTIFACT_INDEX_HEADER = "# 本会话工具结果索引（按需读取对应文件，不要整份回读）\n"
 _ARTIFACT_NAME = re.compile(r"[^A-Za-z0-9_-]+")
@@ -576,7 +592,23 @@ def _truncate(text: str, limit: int) -> str:
     return f"{text[:limit]}\n[... 已截断 {len(text) - limit} 字符]"
 
 
-def serialize_messages(messages: list[Message]) -> str:
+def _sample_cap(text: str, max_chars: int) -> str:
+    """超长文本采样封顶：保头 40% + 保尾 60%（尾部离当前任务最近），中间标注省略量。"""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    marker = f"\n\n[... 摘要输入过长，中间省略 {len(text) - max_chars} 字符 ...]\n\n"
+    room = max(0, max_chars - len(marker))
+    head = room * 2 // 5
+    return text[:head] + marker + text[-(room - head):] if room else marker.strip()
+
+
+def serialize_messages(
+    messages: list[Message],
+    *,
+    max_chars: int = SUMMARY_INPUT_MAX_CHARS,
+    tool_result_max_chars: int = TOOL_RESULT_MAX_CHARS,
+) -> str:
+    """把待压缩消息序列化为摘要输入；工具结果单条截断，整体再采样封顶。"""
     parts: list[str] = []
     for message in messages:
         if message.role == "user":
@@ -594,12 +626,33 @@ def serialize_messages(messages: list[Message]) -> str:
         elif message.role == "tool":
             if message.content.strip():
                 parts.append(
-                    f"[Tool result]: {_truncate(message.content, TOOL_RESULT_MAX_CHARS)}"
+                    f"[Tool result]: {_truncate(message.content, tool_result_max_chars)}"
                 )
-    return "\n\n".join(parts)
+    return _sample_cap("\n\n".join(parts), max_chars)
 
 
-def fallback_summary(messages: list[Message]) -> str:
+def cap_summary_text(text: str, max_chars: int = SUMMARY_OUTPUT_MAX_CHARS) -> str:
+    """摘要输出封顶：按结构段等比截断，保留六段骨架与标识符段的头部。"""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    summary = parse_structured_summary(text)
+    fields = ("goal", "decisions", "changed_files", "pending",
+              "acceptance", "risks_and_identifiers", "extra")
+    # 每段至少留 200 字符骨架，其余按原长比例分配
+    total = sum(len(getattr(summary, name)) for name in fields) or 1
+    room = max(0, max_chars - 600)  # 段标题与省略标记的开销
+    for name in fields:
+        value = getattr(summary, name)
+        allowance = max(200, room * len(value) // total)
+        if len(value) > allowance:
+            setattr(summary, name, _truncate(value, allowance))
+    rendered = summary.render()
+    return rendered if len(rendered) <= max_chars else _sample_cap(rendered, max_chars)
+
+
+def fallback_summary(
+    messages: list[Message], *, output_max_chars: int = SUMMARY_OUTPUT_MAX_CHARS
+) -> str:
     """模型摘要不可用时的确定性摘要，同样输出结构化六段。
 
     摘录进 ``extra``（背景），首条用户请求作目标，原文标识符逐字补进
@@ -624,7 +677,7 @@ def fallback_summary(messages: list[Message]) -> str:
         structured=False,
     )
     _append_missing_identifiers(summary, _identifier_source(messages))
-    return summary.render()
+    return cap_summary_text(summary.render(), output_max_chars)
 
 
 async def summarize(
@@ -632,8 +685,14 @@ async def summarize(
     messages: list[Message],
     *,
     on_usage: Callable[[dict[str, Any]], None] | None = None,
+    input_max_chars: int = SUMMARY_INPUT_MAX_CHARS,
+    output_max_chars: int = SUMMARY_OUTPUT_MAX_CHARS,
+    tool_result_max_chars: int = TOOL_RESULT_MAX_CHARS,
 ) -> str:
-    conversation = serialize_messages(messages)
+    conversation = serialize_messages(
+        messages, max_chars=input_max_chars,
+        tool_result_max_chars=tool_result_max_chars,
+    )
     prompt = (
         f"<conversation>\n{conversation}\n</conversation>\n\n{SUMMARIZATION_PROMPT}"
     )
@@ -653,10 +712,10 @@ async def summarize(
             # 模型漏抄的标识符从原文逐字补回「风险与关键标识符」段
             summary = parse_structured_summary(text)
             _append_missing_identifiers(summary, _identifier_source(messages))
-            return summary.render()
+            return cap_summary_text(summary.render(), output_max_chars)
     except Exception:  # noqa: BLE001 - 摘要失败不能让主循环失败
         pass
-    return fallback_summary(messages)
+    return fallback_summary(messages, output_max_chars=output_max_chars)
 
 
 @dataclass
@@ -667,6 +726,79 @@ class CompactionOutcome:
     summary_chars: int
 
 
+def fixed_overhead_chars(payload: dict[str, Any]) -> int:
+    """测量 payload 的固定开销：系统提示 + 工具定义（不含历史消息）。"""
+    total = len(payload.get("system") or "")
+    for tool in payload.get("tools") or []:
+        total += len(json.dumps(tool, ensure_ascii=False))
+    return total
+
+
+@dataclass(frozen=True)
+class CompactionBudget:
+    """解析后的压缩预算（字符口径）。"""
+
+    budget_chars: int
+    trigger_chars: int
+    fixed_overhead_chars: int
+    context_window_configured: bool
+    warning: str = ""
+
+
+def resolve_compaction_budget(
+    *,
+    context_window_tokens: int = 0,
+    max_tokens: int = 4096,
+    chars_per_token: float = 3.0,
+    trigger_ratio: float = TRIGGER_RATIO,
+    fixed_overhead: int = 0,
+    min_budget_multiplier: float = 2.0,
+) -> CompactionBudget:
+    """由配置解析压缩预算：下限 = 固定开销 x min_budget_multiplier。
+
+    context_window_tokens=0（未配）时按 max_tokens 估算并给出 warning
+    （接线层启动时记日志）；固定开销未声明时用实测默认值。
+    trigger = 固定开销 + (budget - 固定开销) x trigger_ratio，
+    即先扣固定开销再算历史额度，固定开销本身不会触发压缩。
+    """
+    overhead = int(fixed_overhead or 0) or DEFAULT_FIXED_OVERHEAD_CHARS
+    configured = bool(context_window_tokens and context_window_tokens > 0)
+    window_tokens = context_window_tokens if configured else max(1, int(max_tokens or 4096))
+    budget = int(window_tokens * max(0.5, float(chars_per_token or 3.0)))
+    budget = max(budget, int(overhead * max(1.0, float(min_budget_multiplier or 2.0))))
+    ratio = min(0.95, max(0.1, float(trigger_ratio or TRIGGER_RATIO)))
+    trigger = overhead + int((budget - overhead) * ratio)
+    warning = "" if configured else (
+        "context_window 未配置：压缩预算按 max_tokens 估算并以固定开销下限兜底"
+        f"（budget={budget} 字符，trigger={trigger}，固定开销={overhead}）；"
+        "请在 [agent] 补上 context_window"
+    )
+    return CompactionBudget(
+        budget_chars=budget, trigger_chars=trigger,
+        fixed_overhead_chars=overhead,
+        context_window_configured=configured, warning=warning,
+    )
+
+
+def compaction_budget_from_config(
+    cfg: Any, *, fixed_overhead: int = 0, chars_per_token: float = 3.0
+) -> CompactionBudget:
+    """从完整 Config 解析压缩预算（[agent] + [compaction] 两节）。"""
+    agent = getattr(cfg, "agent", None)
+    comp = getattr(cfg, "compaction", None)
+    overhead = fixed_overhead or int(getattr(comp, "fixed_overhead_chars", 0) or 0)
+    return resolve_compaction_budget(
+        context_window_tokens=int(getattr(agent, "context_window", 0) or 0),
+        max_tokens=int(getattr(agent, "max_tokens", 4096) or 4096),
+        chars_per_token=chars_per_token,
+        trigger_ratio=float(getattr(agent, "context_budget_ratio", TRIGGER_RATIO)
+                            or TRIGGER_RATIO),
+        fixed_overhead=overhead,
+        min_budget_multiplier=float(
+            getattr(comp, "min_budget_multiplier", 2.0) or 2.0),
+    )
+
+
 class Compactor:
     def __init__(
         self,
@@ -674,18 +806,93 @@ class Compactor:
         *,
         budget_chars: int = 60_000,
         trigger_ratio: float = TRIGGER_RATIO,
+        fixed_overhead_chars: int = 0,
+        min_budget_multiplier: float = 2.0,
+        context_window_configured: bool | None = None,
+        summary_input_max_chars: int = SUMMARY_INPUT_MAX_CHARS,
+        summary_output_max_chars: int = SUMMARY_OUTPUT_MAX_CHARS,
+        summary_tool_result_max_chars: int = TOOL_RESULT_MAX_CHARS,
     ) -> None:
         self.provider = provider
-        # 触发比例：预算的多少算「该压缩了」。context_budget_ratio 直接以此为触发点
+        # 触发比例：历史额度（扣固定开销后）的多少算「该压缩了」
         self.trigger_ratio = min(0.95, max(0.1, float(trigger_ratio or TRIGGER_RATIO)))
+        # 0 = 未声明固定开销，保持旧口径（trigger = budget x ratio）；
+        # 接线层应传实测值或 resolve_compaction_budget 的结果
+        self.fixed_overhead_chars = max(0, int(fixed_overhead_chars or 0))
+        self.min_budget_multiplier = max(1.0, float(min_budget_multiplier or 2.0))
+        self.summary_input_max_chars = int(summary_input_max_chars)
+        self.summary_output_max_chars = int(summary_output_max_chars)
+        self.summary_tool_result_max_chars = int(summary_tool_result_max_chars)
+        if context_window_configured is False:
+            global _warned_unconfigured
+            if not _warned_unconfigured:
+                _warned_unconfigured = True
+                _logger.warning(
+                    "context_window 未配置：压缩预算以固定开销下限兜底"
+                    "（固定开销 %d 字符，预算下限 %d）；请在 [agent] 补上 "
+                    "context_window（模型上下文窗口，例如 200000）",
+                    self.fixed_overhead_chars or DEFAULT_FIXED_OVERHEAD_CHARS,
+                    int((self.fixed_overhead_chars or DEFAULT_FIXED_OVERHEAD_CHARS)
+                        * self.min_budget_multiplier),
+                )
         self.resize(budget_chars)
 
+    @classmethod
+    def from_config(
+        cls, provider: Provider, cfg: Any, *, fixed_overhead: int = 0
+    ) -> Compactor:
+        """按 Config 构造：预算/trigger/封顶全部取 [agent]+[compaction]。"""
+        budget = compaction_budget_from_config(cfg, fixed_overhead=fixed_overhead)
+        comp = getattr(cfg, "compaction", None)
+        return cls(
+            provider,
+            budget_chars=budget.budget_chars,
+            trigger_ratio=float(getattr(getattr(cfg, "agent", None),
+                                        "context_budget_ratio", TRIGGER_RATIO)
+                                or TRIGGER_RATIO),
+            fixed_overhead_chars=budget.fixed_overhead_chars,
+            min_budget_multiplier=float(
+                getattr(comp, "min_budget_multiplier", 2.0) or 2.0),
+            context_window_configured=budget.context_window_configured,
+            summary_input_max_chars=int(
+                getattr(comp, "summary_input_max_chars", SUMMARY_INPUT_MAX_CHARS)
+                or SUMMARY_INPUT_MAX_CHARS),
+            summary_output_max_chars=int(
+                getattr(comp, "summary_output_max_chars", SUMMARY_OUTPUT_MAX_CHARS)
+                or SUMMARY_OUTPUT_MAX_CHARS),
+            summary_tool_result_max_chars=int(
+                getattr(comp, "summary_tool_result_max_chars", TOOL_RESULT_MAX_CHARS)
+                or TOOL_RESULT_MAX_CHARS),
+        )
+
     def resize(self, budget_chars: int) -> None:
-        """按新的字符预算重算阈值（token 预算校准后调用；ADR 0013）。"""
-        self.budget_chars = max(2000, int(budget_chars))
-        self.trigger_chars = int(self.budget_chars * self.trigger_ratio)
-        self.keep_chars = max(MIN_KEEP_CHARS, int(self.budget_chars * KEEP_RATIO))
-        self.max_keep_chars = max(self.keep_chars, int(self.budget_chars * MAX_KEEP_RATIO))
+        """按新的字符预算重算阈值（token 预算校准后调用；ADR 0013）。
+
+        声明了固定开销时预算下限 = 固定开销 x min_budget_multiplier，
+        trigger 先扣固定开销：trigger = overhead + (budget-overhead) x ratio，
+        历史额度 = trigger - overhead。未声明时保持旧口径。
+        """
+        budget = max(2000, int(budget_chars))
+        if self.fixed_overhead_chars:
+            budget = max(
+                budget,
+                int(self.fixed_overhead_chars * self.min_budget_multiplier),
+            )
+            self.trigger_chars = self.fixed_overhead_chars + int(
+                (budget - self.fixed_overhead_chars) * self.trigger_ratio
+            )
+        else:
+            self.trigger_chars = int(budget * self.trigger_ratio)
+        self.budget_chars = budget
+        history_budget = max(0, budget - self.fixed_overhead_chars)
+        self.keep_chars = max(MIN_KEEP_CHARS, int(history_budget * KEEP_RATIO))
+        self.max_keep_chars = max(
+            self.keep_chars, int(history_budget * MAX_KEEP_RATIO))
+
+    @property
+    def history_trigger_chars(self) -> int:
+        """扣掉固定开销后的历史触发额度（trigger 扣固定开销的口径）。"""
+        return max(0, self.trigger_chars - self.fixed_overhead_chars)
 
     def should_compact(self, payload: dict[str, Any]) -> bool:
         return estimate_chars(payload) > self.trigger_chars
@@ -695,13 +902,24 @@ class Compactor:
         session: Session,
         *,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
+        force: bool = False,
     ) -> CompactionOutcome | None:
+        """压缩较早历史。force=True 时即使保留区很大也切（溢出重发用）：
+        常规切点找不到时逐步缩小保留区再试，直到只剩锚点为止。"""
         before = len(session.messages)
         cut = select_cut(session.messages, self.keep_chars, self.max_keep_chars)
+        if cut is None and force:
+            keep = self.keep_chars
+            while cut is None and keep > 500:
+                keep //= 2
+                cut = select_cut(session.messages, keep, max(keep, self.max_keep_chars))
         if cut is None:
             return None
         raw_summary = await summarize(
-            self.provider, session.messages[:cut], on_usage=on_usage
+            self.provider, session.messages[:cut], on_usage=on_usage,
+            input_max_chars=self.summary_input_max_chars,
+            output_max_chars=self.summary_output_max_chars,
+            tool_result_max_chars=self.summary_tool_result_max_chars,
         )
         # 当前请求原文与任务清单并入对应结构段（目标/未完成），摘要保持规范六段，
         # 下一次压缩解析时不会变成段外文本
@@ -718,7 +936,8 @@ class Compactor:
             rows = "\n".join(f"- [{item.get('status')}] {item.get('content')}" for item in todos)
             block = f"【任务清单】\n{rows}"
             summary.pending = f"{summary.pending.strip()}\n\n{block}".strip()
-        summary_text = summary.render()
+        summary_text = cap_summary_text(
+            summary.render(), self.summary_output_max_chars)
         session.apply_compaction(summary_text, cut)
         return CompactionOutcome(
             before=before,
@@ -728,21 +947,55 @@ class Compactor:
         )
 
 
+async def compact_for_overflow(
+    compactor: Compactor,
+    session: Session,
+    *,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
+) -> CompactionOutcome | None:
+    """context-too-long 后的强制压缩（loop 压缩重发接口）。
+
+    loop 接法：
+        try:
+            reply = await provider.complete(payload)
+        except ProviderError as exc:
+            if not is_context_overflow(exc) or compactor is None:
+                raise
+            outcome = await compact_for_overflow(compactor, session,
+                                                 on_usage=record_usage)
+            if outcome is None:
+                raise
+            payload = rebuild_payload(session)  # 重新 build，不能复用旧 payload
+            reply = await provider.complete(payload)  # 只重发一次
+    返回 None 表示没有可压缩内容（只剩锚点/当前回合），调用方应原样抛错。
+    """
+    return await compactor.compact(session, on_usage=on_usage, force=True)
+
 __all__ = [
     "COMPACTION_PREFIX",
     "COMPACTION_SUFFIX",
+    "DEFAULT_FIXED_OVERHEAD_CHARS",
     "SPILL_MAX_TOTAL_BYTES",
     "SUMMARIZATION_PROMPT",
     "SUMMARIZATION_SYSTEM_PROMPT",
+    "SUMMARY_INPUT_MAX_CHARS",
+    "SUMMARY_OUTPUT_MAX_CHARS",
+    "CompactionBudget",
     "CompactionOutcome",
     "Compactor",
     "StructuredSummary",
+    "cap_summary_text",
+    "compact_for_overflow",
+    "compaction_budget_from_config",
     "estimate_chars",
     "extract_identifiers",
     "fallback_summary",
+    "fixed_overhead_chars",
     "is_compaction_marker",
+    "is_context_overflow",
     "parse_structured_summary",
     "render_structured_summary",
+    "resolve_compaction_budget",
     "select_cut",
     "serialize_messages",
     "spill_tool_result",

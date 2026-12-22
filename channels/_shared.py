@@ -87,6 +87,72 @@ def is_allowed(allow_from: Sequence[str], *ids: str) -> bool:
     return any(bool(item) and item in allow_from for item in ids)
 
 
+# ---------------------------------------------------------------- 通知门控
+# 与 markbot.cron.notify 同口径（渠道是独立进程、不能 import markbot）：
+# NO_REPLY 不投递、内容指纹去重、免打扰时段延迟（outbox next_at）、
+# urgent 穿透免打扰。发送侧（cron/server）已先过一道门控，这里是
+# 渠道侧第二道防线；普通回复（proactive=False）只受 NO_REPLY 约定，
+# 不被去重/免打扰误伤。
+_NO_REPLY_TOKENS = frozenset(
+    {"NO_REPLY", "NO_REPLY.", "<NO_REPLY>", "[NO_REPLY]", "[[NO_REPLY]]"}
+)
+
+
+def is_no_reply(text: str) -> bool:
+    stripped = str(text or "").strip()
+    return not stripped or stripped.upper() in _NO_REPLY_TOKENS
+
+
+def notify_fingerprint(chat_id: str, text: str) -> str:
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    return hashlib.sha256(f"{chat_id}\0{normalized}".encode()).hexdigest()
+
+
+def _parse_hhmm(value: str) -> tuple[int, int] | None:
+    match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(value or "").strip())
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def quiet_until_ts(
+    quiet_start: str, quiet_end: str, now: float | None = None
+) -> float | None:
+    """当前在免打扰时段内时返回时段结束的 epoch 秒，否则 None（可跨夜）。"""
+    start, end = _parse_hhmm(quiet_start), _parse_hhmm(quiet_end)
+    if start is None or end is None or start == end:
+        return None
+    current = datetime.fromtimestamp(time.time() if now is None else now).astimezone()
+    minutes = current.hour * 60 + current.minute
+    start_m, end_m = start[0] * 60 + start[1], end[0] * 60 + end[1]
+    inside = (
+        start_m <= minutes < end_m
+        if start_m < end_m
+        else minutes >= start_m or minutes < end_m
+    )
+    if not inside:
+        return None
+    until = current.replace(hour=end[0], minute=end[1], second=0, microsecond=0)
+    if until <= current:
+        until += timedelta(days=1)
+    return until.timestamp()
+
+
+def notify_gate_settings() -> tuple[str, str, float]:
+    """渠道侧门控配置经环境变量注入（gateway 启动时从 [notify] 透传）。
+
+    MARKBOT_NOTIFY_QUIET_START / _QUIET_END（HH:MM）、
+    MARKBOT_NOTIFY_DEDUPE_WINDOW_S（秒，默认 3600，0 关闭）。
+    """
+    try:
+        window = float(os.environ.get("MARKBOT_NOTIFY_DEDUPE_WINDOW_S") or 3600)
+    except ValueError:
+        window = 3600.0
+    return (
+        os.environ.get("MARKBOT_NOTIFY_QUIET_START", "").strip(),
+        os.environ.get("MARKBOT_NOTIFY_QUIET_END", "").strip(),
+        max(0.0, window),
+    )
+
+
 # ---------------------------------------------------------------- 日志预览
 def log_content_enabled() -> bool:
     return os.environ.get("MARKBOT_LOG_CONTENT_PREVIEW", "").strip().lower() in {
@@ -621,6 +687,8 @@ class ChannelStore:
             ("reply_in_thread",
              "ALTER TABLE outbox ADD COLUMN reply_in_thread INTEGER NOT NULL DEFAULT 0"),
             ("progress", "ALTER TABLE outbox ADD COLUMN progress INTEGER NOT NULL DEFAULT 0"),
+            ("priority", "ALTER TABLE outbox ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"),
+            ("fingerprint", "ALTER TABLE outbox ADD COLUMN fingerprint TEXT"),
         ):
             if column not in columns:
                 self._conn.execute(ddl)
@@ -783,14 +851,58 @@ class ChannelStore:
         reply_to: str | None = None,
         reply_in_thread: bool = False,
         lease_s: float = 60,
+        proactive: bool = False,
+        priority: str = "normal",
+        quiet_start: str | None = None,
+        quiet_end: str | None = None,
+        dedupe_window_s: float | None = None,
+        now: float | None = None,
     ) -> int:
-        """登记一条待发送消息，状态 sending（带租约：调用方马上尝试发送）。"""
-        now = time.time()
+        """登记一条待发送消息；返回 outbox id，0 表示被通知门控抑制。
+
+        普通回复（proactive=False）状态 sending（带租约：调用方马上尝试
+        发送），只受 NO_REPLY 约定。主动消息（proactive=True）额外过
+        门控：窗口内相同内容指纹去重（返回 0）、免打扰时段延迟
+        （state=pending，next_at=时段结束，outbox_worker 到点刷出），
+        priority=urgent 穿透免打扰。调用方拿到 0 或 pending 时不应
+        立即直发（见模块头门控说明）。
+        """
+        if is_no_reply(text):
+            return 0
+        moment = time.time() if now is None else now
+        priority = priority if priority in ("low", "normal", "urgent") else "normal"
+        digest = notify_fingerprint(chat_id, text)
+        state, next_at = "sending", moment + lease_s
+        if proactive:
+            env_start, env_end, env_window = notify_gate_settings()
+            window = env_window if dedupe_window_s is None else dedupe_window_s
+            with self._lock:
+                if window > 0:
+                    row = self._conn.execute(
+                        "SELECT created_at FROM outbox WHERE fingerprint = ? "
+                        "AND state IN ('pending', 'sending', 'sent') "
+                        "ORDER BY created_at DESC LIMIT 1",
+                        (digest,),
+                    ).fetchone()
+                    if row and moment - float(row[0]) < window:
+                        return 0
+            if priority != "urgent":
+                until = quiet_until_ts(
+                    env_start if quiet_start is None else quiet_start,
+                    env_end if quiet_end is None else quiet_end,
+                    moment,
+                )
+                if until is not None:
+                    state, next_at = "pending", until
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO outbox(chat_id, text, state, attempts, next_at, created_at, "
-                "reply_to, reply_in_thread, progress) VALUES (?, ?, 'sending', 0, ?, ?, ?, ?, 0)",
-                (chat_id, text, now + lease_s, now, reply_to, int(reply_in_thread)),
+                "reply_to, reply_in_thread, progress, priority, fingerprint) "
+                "VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    chat_id, text, state, next_at, moment, reply_to,
+                    int(reply_in_thread), priority, digest,
+                ),
             )
             self._conn.commit()
             return int(cursor.lastrowid or 0)

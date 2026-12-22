@@ -141,7 +141,7 @@ markbot init --force --profile unrestricted # 显式换到最宽松档位（不�
 ```
 
 生成的 `config.toml` 默认是 **`standard` 档位**（`profile = "standard"`：写文件、执行命令
-逐次确认），并预置了常用命令的 `allow_exec`。确认自己完全信任这台机器与模型时，
+逐次确认），并预置了只读类命令的 `allow_exec`。确认自己完全信任这台机器与模型时，
 再用 `--profile trusted` / `--profile unrestricted` 放宽；受保护目录与能力上限这类
 硬性拒绝在任何档位都生效。
 
@@ -163,8 +163,9 @@ markbot packages               # 查看分发包与信任状态
 | `markbot selftest [--inject-failure <pkg>]` | 自检与故障注入隔离验证 |
 | `markbot doctor [--validate] [--learned-paths]` | 诊断、manifest/能力校验、学习层越界检查 |
 | `markbot skills` | 列出技能索引 |
+| `markbot skills import <目录\|SKILL.md> [--force] [--source S] [--slug S] [--version V]` | 导入外部技能到 `learned/` 并记录来源/版本/hash |
 | `markbot packages` | 列出分发包与信任状态 |
-| `markbot trust <name> [--project] [--revoke]` | 信任 / 撤销信任一个包 |
+| `markbot trust <name> [--project] [--revoke] [--diff]` | 信任 / 撤销信任一个包；`--diff` 只查看文件级变更不批准 |
 | `markbot reload` | 重新合成运行时视图 |
 | `markbot optimize [--dry-run] [--k N] [--approve-skills] [--gate-suites coding,browser]` | 运行离线优化器（技能改动需 `--approve-skills`） |
 | `markbot rollback [--list] [--to HASH]` | 回滚学习层快照 |
@@ -177,6 +178,8 @@ markbot packages               # 查看分发包与信任状态
 | `markbot gateway {start,run,stop,restart,status}` | 后台托管 HTTP 入口与已配置的渠道（飞书 / 微信），日志写入 `~/.markbot/gateway/YYYY-MM-DD.log`；`run` 为前台守护模式 |
 | `markbot sessions {status,migrate [--dry-run]}` | 会话归档存储统计；清理可从 `events.jsonl` 重建的旧派生文件 |
 | `markbot secrets {status,migrate [--dry-run]}` | 检查 / 迁移 `config.toml` 里的明文密钥到 `secrets.toml` |
+| `markbot backup [--out FILE] [--home DIR] [--include-secrets]` | 打包 home 关键数据（默认不含 `secrets.toml`/`auth.token`，内含逐文件 sha256 manifest） |
+| `markbot restore <备份文件> [--home DIR] [--force]` | 校验 manifest 后恢复；目标非空或 `serve` 运行中需 `--force` |
 | `markbot cron {list,add,run,history}` | 管理定时任务；调度器随 `serve`/`gateway` 启动，聊天内使用需先 `markbot trust cron` |
 
 > cron 表达式（`--cron "0 9 * * *"`）需要额外安装：`pip install -e ".[cron]"`；固定间隔与一次性任务不依赖 croniter。
@@ -194,11 +197,12 @@ model = "claude-sonnet-4-5"
 base_url = ""                  # 覆盖默认接口地址
 api_key = ""                   # 模型服务密钥
 max_tokens = 4096
+context_window = 131072        # 模型上下文窗口（token），与输出上限 max_tokens 是两回事
 max_steps = 30
 tool_timeout_s = 60
 parallel_tools = true
 max_concurrent_turns = 4       # serve/gateway 同时执行的回合数；同一会话始终串行
-context_budget_ratio = 0.8     # 用量达到 max_tokens 的 80% 时触发上下文压缩
+context_budget_ratio = 0.8     # 用量达到 context_window 的 80% 时触发上下文压缩
 
 [permissions]
 # init 生成的配置默认就是 standard（写/执行逐次确认）；完全可信任时再改 unrestricted。
@@ -267,6 +271,7 @@ idle_minutes = 30
 - 密钥放 `~/.markbot/secrets.toml`（0600）或写成 `env:NAME` 引用，**不要**写进 `config.toml`
   （`chat` / `serve` / `gateway` 启动时会拒绝）；其他环境变量见「运行环境、网络与启动检查」。
 - `config.toml` 语法错误会**直接报错退出**，避免带着错误配置运行。
+- 未配置 `context_window` 时启动会给出警告：压缩预算暂按 `max_tokens` 估算并以固定开销下限兜底，建议填写模型的真实上下文窗口。
 - 其它所有加载失败（扩展、技能、包）只降级并记录警告。
 
 ### 项目级覆盖
@@ -482,6 +487,10 @@ alert_after_failures = 2    # 连续失败几次通知聊天；0 关闭
 
 注意：崩溃恢复是「至少一次」语义，执行到一半崩溃的任务重启后会再跑一次，有副作用的任务请写成幂等。
 
+`commitments` 工具（默认 deferred，随 cron 扩展加载）记录与管理用户的承诺/待办：`add` / `list` /
+`complete` / `cancel`。它只做到期提醒（复用定时任务 tick 与上面的通知门控），不像 cron 那样在到点
+驱动 Agent 执行任务；`[commitments]` 可调整提取、提前量与提醒开关（默认开启）。
+
 ### 备用模型
 
 ```toml
@@ -505,26 +514,44 @@ circuit_cooldown_s = 300
 飞书与微信渠道的收件箱/发件箱分别存在 `~/.markbot/channels/feishu/feishu.db` 与
 `~/.markbot/channels/weixin/weixin.db`：收到的消息先落库再处理，渠道重启后
 没处理完的消息会重新处理（已提交为后台任务的不会重复提交，结果由服务端推送）；主动通知（定时任务结果、
-后台任务结果、告警）发送失败会退避重试，最多 8 次。
+后台任务结果、告警、承诺到期）发送失败会退避重试，最多 8 次。
+
+主动通知统一经过门控：回复为 `NO_REPLY` 时不投递、相同内容在窗口内去重、免打扰时段
+延迟（urgent 穿透）、按小时限流：
+
+```toml
+[notify]
+enabled = true
+# quiet_hours_enabled = true
+# quiet_hours_start = "23:00"
+# quiet_hours_end = "08:00"
+# dedupe_window_s = 3600       # 0 关闭去重
+# urgent_bypasses_quiet_hours = true
+# max_per_hour = 0             # 每聊天每小时上限，0 不限（urgent 豁免）
+```
 
 ### 用量、统计与监控（ADR 0011）
 
 ```bash
 markbot stats --days 7          # 按天：回合、失败、工具失败率、token、定时任务
 markbot stats --days 1 --json
-curl -s http://127.0.0.1:8787/metrics    # Prometheus 文本格式（只有计数，不需要令牌）
+curl -s -H "X-MarkBot-Token: $(cat ~/.markbot/gateway/auth.token)" \
+  http://127.0.0.1:8787/metrics    # Prometheus 文本格式（只有计数；/metrics 与其它接口一样需要令牌）
 ```
 
 - 结构化事件写在 `~/.markbot/logs/events/YYYY-MM-DD.jsonl`（回合 / 工具 / 模型调用的耗时、结果、token），
   不含对话正文，可以用 `jq` / `duckdb` 分析；保留期同 `[logging] retention_days`。
-- 每日 token 上限：`[agent] daily_token_budget = 2000000`（0 不限），超过后拒绝新回合直到次日。
+- 每日 token 上限：`[agent] daily_token_budget = 2000000`（0 不限），超过后拒绝新回合直到次日；
+  单回合/每日成本预算可用 `[agent] turn_token_budget` / `turn_cost_budget` / `daily_cost_budget`（0 不限）。
 
 ### 模型分工与内容审核（ADR 0011）
 
 ```toml
-[agent.roles.fast]          # 上下文压缩与记忆整理用更便宜的模型
+[agent.roles.fast]          # 上下文压缩、记忆整理与路由 fast 档用更便宜的模型
 model = "<同一网关上更便宜的模型名>"   # 只写 model 时沿用主模型的网关与密钥
 # provider / base_url / api_key = "env:NAME" / api_key_secret（[secrets] 里的名字） 也可以单独指定
+# context_window = 32000  # 可选：装不下当前历史+本轮的请求不会路由到该角色
+# vision = false          # 可选：带图片的请求不会路由到该角色
 
 [agent]
 moderation_markers = ["risk control"]   # 追加网关特有的审核拒绝文案
@@ -533,17 +560,20 @@ moderation_new_session = true           # 审核拒绝且无法恢复时自动�
 
 ### 智能与效率（路由 / 验证 / 记忆检索 / 度量）
 
-模型分级路由按任务复杂度确定性选已配置的角色模型（不额外调模型）：简单问答走
-`fast`、编码/审查走 `coder`、长/复杂任务走主模型并提高推理档位；没配对应角色时
-行为不变。注意 fast 现在也会承接简单问答的完整工具循环，若 fast 是不支持工具
-调用的小模型，把 `fast_role` 设为 `""` 关闭该档。项目 `.markbot/settings.toml`
-不能改本节。
+模型分级路由按任务复杂度确定性选已配置的角色模型（不额外调模型）：简单问答与
+总结/改写/起草/翻译等轻任务走 `fast`、编码/审查走 `coder`、长/复杂任务走主模型并
+提高推理档位；没配对应角色时行为不变。长历史里的短追问不会降到 `fast`；角色下
+声明了 `context_window` / `vision` 时，装不下当前上下文或带图片的请求不会路由到
+该角色。注意 fast 现在也会承接简单问答的完整工具循环，若 fast 是不支持工具调用
+的小模型，把 `fast_role` 设为 `""` 关闭该档。项目 `.markbot/settings.toml` 不能改本节。
 
 ```toml
 [agent.routing]
 enabled = true
 simple_max_score = 20
 complex_min_score = 60
+long_history_chars = 20000     # 历史达到该字符数时短追问不降 fast；0 关闭
+light_task_max_chars = 12000   # 轻任务降 fast 的 prompt 上限；0 关闭
 # fast_role = "fast"   # "" 禁用该档
 # coder_role = "coder"
 ```
@@ -559,9 +589,25 @@ verify_max_attempts = 2
 ```
 
 停滞检测（同工具同参数重复、连续失败、无进展）、只读工具短 TTL 缓存、相同
-工具结果去重在 `[efficiency]` 配置（默认开，阈值 0 关闭对应检测，`enabled =
-false` 全关）。记忆检索为 FTS5 BM25 + 中文二元组 + 标题/时效/重要性加权的
-统一排序（常驻与 wiki 同池），索引内存现建、不落盘，`forget` 后立即可见。
+工具结果去重、按路由类别裁剪工具子集（简单问答默认只带核心工具，被挡工具可用
+`load_tools` 激活）都在 `[efficiency]` 配置（默认开，阈值 0 或
+`tool_subsets_enabled = false` 关闭对应项，`enabled = false` 全关）。
+
+记忆检索为 FTS5 BM25 + 中文二元组 + 标题/时效/重要性加权的统一排序（常驻与 wiki
+同池），索引内存现建、不落盘，`forget` 后立即可见。可选开启向量混合检索（默认关闭）：
+
+```toml
+[memory.embedding]
+enabled = true
+endpoint = "https://api.openai.com/v1"   # OpenAI 兼容 /embeddings 服务
+model = "text-embedding-3-small"
+api_key = "env:EMBEDDING_API_KEY"        # 或 api_key_secret / secrets.toml
+# weight = 1.0
+```
+
+开启后记忆正文与查询文本会发往该 endpoint（项目配置不能改本节），只应在信任该服务
+时启用；索引只存向量与哈希，`forget` 会同步删除。
+
 上下文压缩摘要为六段结构（目标/已做决定/改动文件/未完成/验收标准/风险与
 关键标识符），标识符确定性补回不丢失。
 
@@ -573,7 +619,12 @@ false` 全关）。记忆检索为 FTS5 BM25 + 中文二元组 + 标题/时效/�
 input_per_1k = 0.0
 output_per_1k = 0.0
 # cached_input_per_1k = 0.0
+# cache_write_per_1k = 0.0
 # currency = "CNY"
+
+# [stats.models."deepseek-chat"]   # 按模型覆盖单价，未写字段回退全局
+# input_per_1k = 0.5
+# output_per_1k = 2.0
 ```
 
 ### 定时任务的权限提示
@@ -710,6 +761,7 @@ markbot trust office --revoke
 ```
 
 包内容变化（hash 变化）会重新变为未信任，需要再次确认。`learned/` 由门禁自动信任，但会写入审计日志。
+`markbot trust <name> --diff` 只展示与已批准版本的文件级变更清单，不批准。
 
 ## 目录布局
 
@@ -718,6 +770,9 @@ markbot trust office --revoke
 ├── config.toml        # 用户配置
 ├── secrets.toml       # 密钥（0600）
 ├── trust.json         # 信任表
+├── VERSION            # 数据目录版本戳（markbot / schema 版本）
+├── commitments.db     # 承诺/待办
+├── notify.db          # 通知去重与延迟队列（免打扰时段）
 ├── workspace/         # 默认可读写工作区
 ├── media/             # 渠道收到的图片/文件（工具只读）
 ├── channels/          # 渠道收件箱/发件箱（feishu/feishu.db、weixin/weixin.db）
@@ -764,6 +819,17 @@ legacy_views = true
 
 升级后运行 `markbot sessions status` 查看占用，`markbot sessions migrate --dry-run` 预览清理。
 迁移会逐条比对事件投影与旧文件，一致才删除；老归档里只存在于 `compacted.jsonl` 的压缩原文会保留。
+
+### 备份与恢复
+
+```bash
+markbot backup --out ~/markbot-backup.tar.gz   # 默认不含 secrets.toml / auth.token
+markbot restore ~/markbot-backup.tar.gz        # 校验 manifest 后恢复；目标非空或 serve 运行中需 --force
+```
+
+备份包含配置、信任表、学习层、记忆、会话、定时任务、承诺/通知库等关键数据，内含逐文件 sha256
+清单；`logs/`、`cache/`、`gateway/` 等可再生目录不打包。需要连密钥一起备份时显式加
+`--include-secrets` 并自行保管。
 
 ## 日志与排查
 
@@ -854,6 +920,8 @@ allowed-tools: [read_file, xlsx_read]
 ```
 
 启动时只加载索引，正文由 `read_skill` 按需读取；技能脚本执行需要双重授权。
+`markbot skills import <目录|SKILL.md> [--source S] [--slug S] [--version V]` 可把外部技能导入
+`learned/skills/` 并记录来源/版本/hash（同名需 `--force`）。
 
 ### C. 分发包
 
@@ -907,12 +975,13 @@ markbot rollback               # 回滚到最新快照
 
 门禁条件（任一不满足即拒绝）：
 
-1. 回归集至少 `min_eval_cases` 条（默认 10，`evals/cases/` 现有 14 条）；
+1. 回归集至少 `min_eval_cases` 条（默认 10，`evals/cases/` 现有 31 条）；
 2. 候选必须真的发生变化；
 3. 只允许写 `learned/` 白名单路径；
 4. 不得引入新的能力声明；
-5. 回归集不得掉分（`contains` / `not_contains` / `regex`；`[optimizer] llm_judge = true` 时
-   `llm_judge` 检查由当前模型按 rubric 判 PASS/FAIL）；
+5. 回归集不得掉分，且通过的 check 数须至少领先基线 `margin_checks` 个（默认 2，
+   `[optimizer] margin_checks` 可调，避免单 check 噪声误晋升）；检查用 `contains` /
+   `not_contains` / `regex`，`[optimizer] llm_judge = true` 时 `llm_judge` 检查由当前模型按 rubric 判 PASS/FAIL；
 6. 新增或修改技能（`skills/**`）的候选不自动晋升，保存到 `~/.markbot/optimizer/pending/`，
    确认后用 `markbot optimize --approve-skills`；
 7. 评估期间 `learned/` 被其它写入方修改过则放弃晋升（ADR 0005）。
@@ -929,7 +998,7 @@ markbot rollback               # 回滚到最新快照
 markbot serve --host 127.0.0.1 --port 8787
 ```
 
-所有 `POST` 必须带 `X-MarkBot-Token` 头，令牌在 `~/.markbot/gateway/auth.token`（0600，首次启动生成，
+除 `GET /health` 外，所有接口（含所有 `POST` 与 `GET /metrics` 等）都必须带 `X-MarkBot-Token` 头，令牌在 `~/.markbot/gateway/auth.token`（0600，首次启动生成，
 渠道与定时任务自动读取）。`confirm_hook` / `notify_hook` 只接受回环地址；`grants` 只接受程序名。
 监听非回环地址需要显式加 `--allow-remote`（请放在反向代理/防火墙之后）。
 

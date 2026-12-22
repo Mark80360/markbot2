@@ -29,7 +29,7 @@ htmlcov/
 logs/
 *.log
 output/
-docs/
+docs/decisions/
 .screenshots/
 *.tmp
 *.bak

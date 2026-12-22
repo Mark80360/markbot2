@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from markbot.api.media import image_block
@@ -12,8 +13,17 @@ from markbot.kernel.providers.base import (
     ToolCall,
     make_tool_call,
     normalize_finish_reason,
+    unsupported_param,
 )
-from markbot.kernel.providers.http import int_items, post_json, sse_event, stream_error, stream_sse
+from markbot.kernel.providers.http import (
+    post_json,
+    sse_event,
+    stream_error,
+    stream_sse,
+    usage_items,
+)
+
+logger = logging.getLogger("markbot.provider")
 
 
 class AnthropicProvider:
@@ -63,10 +73,17 @@ class AnthropicProvider:
                 raise ProviderError("启用 thinking 需要 max_tokens > 1024（为思考预算留空间）")
         self.thinking_budget_tokens = budget
         self.parallel_tool_calls = bool(parallel_tool_calls)
+        # 网关不支持的参数（400 点名后剥离并记住）：set 经浅拷贝共享，
+        # 路由 apply_decision 拷贝 provider 后学到的禁用项仍回写到共享实例
+        self._disabled_params: set[str] = set()
 
-    async def complete(
-        self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
-    ) -> ModelReply:
+    @property
+    def _cache_on(self) -> bool:
+        return self.prompt_cache and not (
+            {"cache_control", "prompt_cache"} & self._disabled_params
+        )
+
+    def _build_body(self, payload: dict[str, Any]) -> dict[str, Any]:
         max_tokens = int(payload.get("max_tokens") or self.max_tokens)
         body: dict[str, Any] = {
             "model": self.model,
@@ -74,14 +91,15 @@ class AnthropicProvider:
             "max_tokens": max_tokens,
             "messages": _messages(payload.get("messages", [])),
         }
-        thinking = self._thinking_field(max_tokens)
-        if thinking is not None:
-            body["thinking"] = thinking
+        if "thinking" not in self._disabled_params:
+            thinking = self._thinking_field(max_tokens)
+            if thinking is not None:
+                body["thinking"] = thinking
         if payload.get("system"):
             blocks = payload.get("system_blocks")
-            if self.prompt_cache and blocks:
+            if self._cache_on and blocks:
                 body["system"] = _system_blocks(blocks)
-            elif self.prompt_cache:
+            elif self._cache_on:
                 body["system"] = [
                     {
                         "type": "text",
@@ -101,41 +119,73 @@ class AnthropicProvider:
                 }
                 for tool in tools
             ]
-            if self.prompt_cache:
+            if self._cache_on:
                 # 工具定义在请求最前面且很少变化：缓存断点放在最后一个工具上
-                body["tools"][-1] = {**body["tools"][-1], "cache_control": {"type": "ephemeral"}}
-            if not self.parallel_tool_calls:
+                body["tools"][-1] = {**body["tools"][-1],
+                                     "cache_control": {"type": "ephemeral"}}
+            if not self.parallel_tool_calls and not (
+                {"parallel_tool_calls", "tool_choice"} & self._disabled_params
+            ):
                 body["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
-        if self.prompt_cache and body["messages"]:
+        if self._cache_on and body["messages"]:
             # 把缓存断点推进到最近一条消息，长工具循环的下一轮可直接复用整个前缀
             _mark_last_message_cache(body["messages"])
+        return body
+
+    async def complete(
+        self, payload: dict[str, Any], on_delta: DeltaCallback | None = None
+    ) -> ModelReply:
         headers = {
             "x-api-key": self.api_key,
             "anthropic-version": self.version,
             "Content-Type": "application/json",
         }
         url = self.base_url + "/v1/messages"
-        if on_delta is None:
-            return await post_json(
-                url,
-                body,
-                headers,
-                parse=_parse,
-                timeout_s=self.timeout_s,
-                max_retries=self.max_retries,
-                backoff_s=self.retry_backoff_s,
-            )
-        body["stream"] = True
-        return await stream_sse(
-            url,
-            body,
-            headers,
-            new_accumulator=_AnthropicStream,
-            on_delta=on_delta,
-            timeout_s=self.timeout_s,
-            max_retries=self.max_retries,
-            backoff_s=self.retry_backoff_s,
-        )
+        emitted = False
+
+        def tracking(chunk: str) -> None:
+            nonlocal emitted
+            if chunk:
+                emitted = True
+            if on_delta is not None:
+                on_delta(chunk)
+
+        # 参数类 400（网关不支持 thinking/cache_control/tool_choice）：
+        # 剥离被点名的参数重试一次，并记住禁用项，后续请求不再带它
+        for attempt in range(2):
+            body = self._build_body(payload)
+            try:
+                if on_delta is None:
+                    reply = await post_json(
+                        url, body, headers, parse=_parse,
+                        timeout_s=self.timeout_s, max_retries=self.max_retries,
+                        backoff_s=self.retry_backoff_s,
+                    )
+                else:
+                    body["stream"] = True
+                    reply = await stream_sse(
+                        url, body, headers, new_accumulator=_AnthropicStream,
+                        on_delta=tracking, timeout_s=self.timeout_s,
+                        max_retries=self.max_retries,
+                        backoff_s=self.retry_backoff_s,
+                    )
+            except ProviderError as exc:
+                param = unsupported_param(exc)
+                if attempt or emitted or not param or param in self._disabled_params:
+                    raise
+                self._disabled_params.add(param)
+                logger.warning(
+                    "provider %s 不支持参数 %s，剥离后重试一次: %s",
+                    self.name, param, str(exc)[:200],
+                )
+                continue
+            reply.model = reply.model or self.model
+            reply.provider = reply.provider or self.name
+            if attempt:
+                reply.retries += 1
+                reply.attempts += 1
+            return reply
+        raise ProviderError("provider 调用失败")  # pragma: no cover - 循环必返回或抛出
 
     def _thinking_field(self, max_tokens: int) -> dict[str, Any] | None:
         if self.thinking == "off":
@@ -287,7 +337,9 @@ def _parse(data: dict[str, Any]) -> ModelReply:
     return ModelReply(
         text="".join(text_parts),
         tool_calls=calls,
-        usage=int_items(usage),
+        usage=usage_items(usage),
+        model=str(data.get("model") or ""),
+        provider="anthropic",
         finish_reason=normalize_finish_reason(data.get("stop_reason")),
         native_blocks=native,
         raw=data,
@@ -303,6 +355,7 @@ class _AnthropicStream:
         self.native: dict[int, dict[str, Any]] = {}
         self.usage: dict[str, int] = {}
         self.stop_reason: str = ""
+        self.model: str = ""
         # 收到 message_stop 才说明这是一条完整的流；连接提前关闭时保持 False
         self.finished = False
 
@@ -318,11 +371,13 @@ class _AnthropicStream:
         if kind == "error":
             raise stream_error(event.get("error"))
         if kind == "message_start":
-            self.usage.update(int_items((event.get("message") or {}).get("usage")))
+            message = event.get("message") or {}
+            self.model = str(message.get("model") or self.model)
+            self.usage.update(usage_items(message.get("usage")))
         elif kind == "message_stop":
             self.finished = True
         elif kind == "message_delta":
-            self.usage.update(int_items(event.get("usage")))
+            self.usage.update(usage_items(event.get("usage")))
             stop_reason = (event.get("delta") or {}).get("stop_reason")
             if stop_reason:
                 self.stop_reason = str(stop_reason)
@@ -381,6 +436,8 @@ class _AnthropicStream:
             text="".join(self.text),
             tool_calls=calls,
             usage=self.usage,
+            model=self.model,
+            provider="anthropic",
             finish_reason=normalize_finish_reason(self.stop_reason),
             native_blocks=[self.native[index] for index in sorted(self.native)],
         )
