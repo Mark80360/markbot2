@@ -617,6 +617,27 @@ def test_parse_candidates_tolerates_prose_brackets():
     ] == "x"
 
 
+def test_parse_candidates_prefers_candidate_array_over_incidental_brackets():
+    cases = [
+        '说明[1]：\n[{"text": "以后用中文", "target": "memory"}]',
+        '备注 [1] 后 [{"text": "以后用中文", "target": "memory"}]',
+        '[] 然后 [{"text": "以后用中文", "target": "memory"}]',
+        '说明[1] [{"text": "以后用中文", "target": "memory"}, {"foo": 1}]',
+    ]
+    for text in cases:
+        parsed = _parse_candidates(text)
+        assert parsed and parsed[0]["text"] == "以后用中文", text
+    # 只有空数组才是"没有候选"
+    assert _parse_candidates("[]") == []
+    assert _parse_candidates("说明[1] []") == []
+
+
+def test_parse_candidates_repairs_trailing_comma_and_keeps_string_content():
+    text = '[{"text": "看到,]这样的说明", "target": "memory",},]'
+    parsed = _parse_candidates(text)
+    assert parsed and parsed[0]["text"] == "看到,]这样的说明"
+
+
 def test_consolidator_parse_failure_poison_after_max_attempts(tmp_path):
     home = tmp_path / "home"
     _write_session(home, "sess_P", [{"role": "user", "content": "以后回复用中文"}])

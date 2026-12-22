@@ -162,6 +162,7 @@ class Consolidator:
             return self._handle_unparseable(batches, cursor, partial, raw_output)
 
         if not candidates:
+            self._clear_batch_failure(batches)
             cursor.advance(batches)
             cursor.last_run = _now()
             save_cursor(self.home, cursor)
@@ -765,47 +766,114 @@ def _learned_rels(learned: Path) -> list[str]:
     return rels
 
 
+def _candidate_score(data: list[Any]) -> int:
+    """候选数组得分：含 text/target 的 dict 元素个数（畸形元素不拖累有效候选）。"""
+    return sum(
+        1
+        for item in data
+        if isinstance(item, dict) and ("text" in item or "target" in item)
+    )
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """去掉 JSON 里对象/数组末尾的多余逗号；字符串内的字符不动。"""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    index = 0
+    size = len(text)
+    while index < size:
+        ch = text[index]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch == ",":
+            look = index + 1
+            while look < size and text[look] in " \t\r\n":
+                look += 1
+            if look < size and text[look] in "}]":
+                index += 1
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _decode_json_array(text: str) -> list[Any] | None:
+    """解析文本为 JSON 数组；失败时修复尾逗号再试一次。"""
+    for candidate in (text, _strip_trailing_commas(text)):
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(data, list):
+            return data
+    return None
+
+
 def _extract_json_array(text: str) -> list[Any] | None:
     """从模型输出里提取 JSON 数组。
 
-    优先解析 Markdown 代码块；否则先试整段文本，再逐个 ``[`` 用
-    ``raw_decode`` 尝试——说明文字里的 ``[可选]``、``[完成]`` 不会再把
-    合法的 JSON 数组误截断。
+    依次尝试 Markdown 代码块、整段文本、逐个 ``[`` 的 ``raw_decode``（并对
+    尾逗号做一次修复）。说明文字里的 ``[1]`` 或空 ``[]`` 如果抢先被当成
+    候选，真正数组里的候选会被丢弃，因此收齐所有可解析数组后优先取候选形
+    （按含 text/target 的 dict 元素个数打分）；没有候选形时优先空数组，
+    最后才退回第一个数组。
     """
     raw = text.strip().lstrip("\ufeff")
     if not raw:
         return None
+    repaired = _strip_trailing_commas(raw)
+    found: list[list[Any]] = []
+
     for match in _FENCED_BLOCK.finditer(raw):
         block = match.group(1).strip()
         if not block:
             continue
-        try:
-            data = json.loads(block)
-        except ValueError:
-            continue
-        if isinstance(data, list):
-            return data
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        pass
-    else:
-        if isinstance(data, list):
-            return data
+        data = _decode_json_array(block)
+        if data is not None:
+            found.append(data)
+
+    data = _decode_json_array(raw)
+    if data is not None:
+        found.append(data)
+
     decoder = json.JSONDecoder()
-    pos = 0
-    while True:
-        start = raw.find("[", pos)
-        if start < 0:
-            return None
-        try:
-            data, _ = decoder.raw_decode(raw, start)
-        except ValueError:
-            pos = start + 1
-            continue
-        if isinstance(data, list):
+    for source in (raw, repaired):
+        pos = 0
+        while True:
+            start = source.find("[", pos)
+            if start < 0:
+                break
+            try:
+                data, end = decoder.raw_decode(source, start)
+            except ValueError:
+                pos = start + 1
+                continue
+            if isinstance(data, list):
+                found.append(data)
+            pos = max(end, start + 1)
+
+    if not found:
+        return None
+    best = max(found, key=_candidate_score)
+    if _candidate_score(best) > 0:
+        return best
+    # 没有候选形数组时，空数组比说明文字里的 [1]、[完成] 更可信
+    for data in found:
+        if not data:
             return data
-        pos = start + 1
+    return found[0]
 
 
 def _parse_candidates(text: str) -> list[dict] | None:
