@@ -42,6 +42,7 @@ class OpenAICompatProvider:
         retry_backoff_s: float = 2.0,
         reasoning_effort: str = "",
         parallel_tool_calls: bool = True,
+        temperature: float | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -52,6 +53,7 @@ class OpenAICompatProvider:
         self.retry_backoff_s = retry_backoff_s
         self.reasoning_effort = str(reasoning_effort or "").strip()
         self.parallel_tool_calls = bool(parallel_tool_calls)
+        self.temperature = None if temperature is None else float(temperature)
         # 部分第三方兼容网关不认 stream_options；400 提到它时自动降级并记住
         self._stream_usage = True
         # 网关不支持的参数（400 点名后剥离并记住）：set 经浅拷贝共享，
@@ -83,6 +85,8 @@ class OpenAICompatProvider:
                 body["parallel_tool_calls"] = False
         if self.reasoning_effort and "reasoning_effort" not in self._disabled_params:
             body["reasoning_effort"] = self.reasoning_effort
+        if self.temperature is not None and "temperature" not in self._disabled_params:
+            body["temperature"] = self.temperature
         return body
 
     async def complete(

@@ -44,6 +44,7 @@ class AnthropicProvider:
         thinking: str = "off",
         thinking_budget_tokens: int = 0,
         parallel_tool_calls: bool = True,
+        temperature: float | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -53,6 +54,7 @@ class AnthropicProvider:
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
         self.version = version
+        self.temperature = None if temperature is None else float(temperature)
         # 提示缓存（ADR 0013）：工具定义与系统提示加 cache_control 断点。第三方兼容网关可能
         # 不认这个字段，所以默认关闭，由工厂在官方接口时打开
         self.prompt_cache = prompt_cache
@@ -95,6 +97,8 @@ class AnthropicProvider:
             thinking = self._thinking_field(max_tokens)
             if thinking is not None:
                 body["thinking"] = thinking
+        if self.temperature is not None and "temperature" not in self._disabled_params:
+            body["temperature"] = self.temperature
         if payload.get("system"):
             blocks = payload.get("system_blocks")
             if self._cache_on and blocks:

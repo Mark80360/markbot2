@@ -68,6 +68,8 @@ class AgentConfig:
     api_key: str = ""
     # 单次回复的输出上限（发给 provider 的 max_tokens）
     max_tokens: int = 4096
+    # 采样温度（0-2）：None = 不发送，用服务端默认值
+    temperature: float | None = None
     # 模型的上下文窗口（token）。用于估算何时触发压缩，与输出上限 max_tokens 是两回事。
     # 0 = 沿用 max_tokens 的旧行为（旧配置里两者混用，保持兼容）。
     context_window: int = 0
@@ -731,6 +733,12 @@ def _check_type(name: str, key: str, current: Any, value: Any) -> None:
     # secret_env 兼容 [NAME, ...] 简写（见 permissions._normalize_secret_env）
     if key == "secret_env" and isinstance(value, (dict, list)):
         return
+    if key == "temperature":  # 如 agent.temperature: float | None
+        if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            return
+        raise ValueError(
+            f"配置项 [{name}].{key} 类型错误：期望数字，收到{_type_name(value)} {value!r}"
+        )
     if current is None:  # 如 expose_debug_tools: bool | None
         ok, want = value is None or isinstance(value, bool), "布尔"
     elif isinstance(current, bool):
@@ -984,10 +992,25 @@ def _validate_v2_sections(cfg: Config) -> None:
     if agent.turn_token_budget < 0 or agent.turn_cost_budget < 0 \
             or agent.daily_cost_budget < 0 or agent.daily_token_budget < 0:
         raise ValueError("配置项 [agent] 的 token/成本预算不能为负数（0 表示不限）")
+
+    def _check_temperature(value: Any, path: str) -> None:
+        if value is None:
+            return
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"配置项 {path} 类型错误：期望数字，收到 {value!r}")
+        if not 0.0 <= float(value) <= 2.0:
+            raise ValueError(f"配置项 {path} 必须在 0-2 之间，收到 {value!r}")
+
+    _check_temperature(agent.temperature, "[agent].temperature")
+    for index, item in enumerate(agent.fallbacks):
+        if isinstance(item, dict):
+            _check_temperature(item.get("temperature"),
+                               f"[agent].fallbacks[{index}].temperature")
     # 角色硬约束字段（routing 用）：写了就必须是合法类型，写错不静默忽略
     for role, item in (agent.roles or {}).items():
         if not isinstance(item, dict):
             continue
+        _check_temperature(item.get("temperature"), f"[agent.roles.{role}].temperature")
         window = item.get("context_window")
         if window is not None and (
             not isinstance(window, int) or isinstance(window, bool) or window < 0

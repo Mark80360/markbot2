@@ -202,6 +202,7 @@ def _build_fallback(
     if not key and secret_name:
         key = secrets.get(secret_name, "")
     agent = cfg.agent
+    raw_temperature = raw.get("temperature")
     common = dict(
         api_key=key,
         model=model,
@@ -209,6 +210,7 @@ def _build_fallback(
         timeout_s=float(raw.get("request_timeout_s") or agent.request_timeout_s),
         max_retries=int(raw.get("max_retries", agent.max_retries)),
         retry_backoff_s=float(raw.get("retry_backoff_s") or agent.retry_backoff_s),
+        temperature=agent.temperature if raw_temperature is None else raw_temperature,
     )
     if not key:
         raise ProviderError(f"备用模型 {model} 缺少 api_key（api_key = \"env:NAME\" 或 api_key_secret）")
@@ -293,6 +295,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
             timeout_s=cfg.agent.request_timeout_s,
             max_retries=cfg.agent.max_retries,
             retry_backoff_s=cfg.agent.retry_backoff_s,
+            temperature=cfg.agent.temperature,
         )
     if kind in {"openai", "openai_compat"}:
         key = (
@@ -315,6 +318,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
             retry_backoff_s=cfg.agent.retry_backoff_s,
             reasoning_effort=profile.reasoning_effort,
             parallel_tool_calls=profile.parallel_tool_calls,
+            temperature=cfg.agent.temperature,
         )
     raise ProviderError(f"未知 provider: {kind}")
 
