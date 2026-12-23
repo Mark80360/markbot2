@@ -961,6 +961,44 @@ prompts = ["./prompts/*.md"]
 
 也可以**不写 manifest**：只要目录含 `extensions/` 或 `skills/`，即按约定目录发现，并应用保守默认能力（`fs.read:./**`、`fs.write:./**`）。显式 manifest 优先。
 
+#### 用 packages 定义一个常驻角色
+
+如果只是想让 agent 始终按某个角色工作，不需要写扩展，利用包里的 `prompts` 资源即可。
+在 MarkBot home 下建一个只含提示词的包，例如 `~/.markbot/packages/role/`：
+
+```toml
+# ~/.markbot/packages/role/markbot.toml
+[package]
+name = "role"
+version = "0.1.0"
+description = "常驻角色设定"
+
+[resources]
+extensions = []
+skills = []
+prompts = ["./prompts/ROLE.md"]
+```
+
+```markdown
+<!-- ~/.markbot/packages/role/prompts/ROLE.md -->
+你是……
+
+（写清角色、职责、语气与边界即可，不需要工具或技能）
+```
+
+然后信任并加载：
+
+```bash
+markbot trust role
+```
+
+`prompts` 会作为系统提示的附加段，在每个会话、每轮模型请求里注入；它不替换默认
+`system_prompt`，也不改变工具、长期记忆或学习层，仍受安全与权限规则约束。适合定义
+“角色”，不是“技能”：操作流程放技能，项目规范放 `AGENTS.md`，长期事实放记忆。
+
+修改 `ROLE.md` 后包 hash 会变化，需要重新执行 `markbot trust role`，否则该包会按未信任
+跳过。新启动的进程会直接加载；正在运行的 serve / gateway 会监测 `packages/` 并重载。
+
 ### D. 学习层
 
 `learned/` 的写入方：优化器（晋升/回滚）、记忆整理（Dream）、记忆工具（remember/forget）、
