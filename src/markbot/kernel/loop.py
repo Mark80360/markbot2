@@ -1792,8 +1792,10 @@ class AgentLoop:
 
     def _concurrency_safe(self, call: Any) -> bool:
         tool = self._tools.get(call.name)
+        if tool is None:
+            return False
         check = getattr(tool, "is_concurrency_safe", None)
-        return bool(check()) if callable(check) else True
+        return bool(check()) if callable(check) else False
 
     async def _execute_one(self, session, call, signatures: dict[tuple[str, str], int]) -> ToolResult:
         started = time.monotonic()

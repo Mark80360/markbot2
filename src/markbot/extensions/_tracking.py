@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -172,7 +173,8 @@ _GIT_SNAPSHOT_MAX_FILES = 500
 _GIT_HASH_MAX_BYTES = 2 * 1024 * 1024
 
 
-def _git(root: Path, *args: str) -> str | None:
+def _git_sync(root: Path, *args: str) -> str | None:
+    """同步/测试路径直接调用 git（扩展工具路径必须走异步 ``_git(env=...)``）。"""
     git = shutil.which("git")
     if git is None or not Path(root).is_dir():
         return None
@@ -189,18 +191,35 @@ def _git(root: Path, *args: str) -> str | None:
     return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
-def git_status_snapshot(root: Path | str | None) -> dict[str, str] | None:
-    """``{相对路径: 状态码+内容指纹}``；不是 git 仓库 / git 不可用返回 None。"""
-    if root is None:
+async def _git(root: Path, *args: str, env: Any = None) -> str | None:
+    """经 ``ctx.env.exec_argv``/``exec`` 调 git；兼容旧环境/无 env 的同步回退。"""
+    if not Path(root).is_dir():
         return None
-    base = Path(root)
-    top = _git(base, "rev-parse", "--show-toplevel")
-    if top is None or not top.strip():
+    if env is None:
+        return await asyncio.to_thread(_git_sync, Path(root), *args)
+    argv = ["git", "-C", str(root), *args]
+    try:
+        exec_argv = getattr(env, "exec_argv", None)
+        if callable(exec_argv):
+            result = await exec_argv(argv, cwd=Path(root), timeout_s=10.0)
+        else:
+            command = " ".join(
+                f'"{part}"' if (" " in part or "\t" in part) else part for part in argv
+            )
+            result = await env.exec(command, timeout_s=10.0)
+    except Exception:  # noqa: BLE001 - git 不可用/策略拒绝都按快照不可用处理
         return None
-    repo = Path(top.strip())
-    raw = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-    if raw is None:
+    if getattr(result, "timed_out", False) or int(getattr(result, "returncode", 1) or 0) != 0:
         return None
+    stdout = getattr(result, "stdout", None)
+    if isinstance(stdout, bytes):
+        return stdout.decode("utf-8", errors="surrogateescape")
+    if not isinstance(stdout, str):
+        return None
+    return stdout
+
+
+def _snapshot_from_status(repo: Path, raw: str) -> dict[str, str]:
     snapshot: dict[str, str] = {}
     entries = raw.split("\0")
     index = 0
@@ -230,6 +249,38 @@ def git_status_snapshot(root: Path | str | None) -> dict[str, str] | None:
         snapshot[rel] = fingerprint
     snapshot["\0repo"] = str(repo)
     return snapshot
+
+
+async def git_status_snapshot_async(
+    root: Path | str | None, env: Any = None
+) -> dict[str, str] | None:
+    """异步版：经 ``ctx.env`` 取 git 快照，供 shell 等扩展工具使用。"""
+    if root is None:
+        return None
+    base = Path(root)
+    top = await _git(base, "rev-parse", "--show-toplevel", env=env)
+    if top is None or not top.strip():
+        return None
+    repo = Path(top.strip())
+    raw = await _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", env=env)
+    if raw is None:
+        return None
+    return _snapshot_from_status(repo, raw)
+
+
+def git_status_snapshot(root: Path | str | None) -> dict[str, str] | None:
+    """``{相对路径: 状态码+内容指纹}``；不是 git 仓库 / git 不可用返回 None。"""
+    if root is None:
+        return None
+    base = Path(root)
+    top = _git_sync(base, "rev-parse", "--show-toplevel")
+    if top is None or not top.strip():
+        return None
+    repo = Path(top.strip())
+    raw = _git_sync(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if raw is None:
+        return None
+    return _snapshot_from_status(repo, raw)
 
 
 def record_git_diff(
@@ -327,6 +378,7 @@ __all__ = [
     "file_locks",
     "file_state",
     "git_status_snapshot",
+    "git_status_snapshot_async",
     "has_test_config",
     "mark_verified",
     "needs_verification",

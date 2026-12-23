@@ -288,7 +288,7 @@ def _restart_plan(home: Path) -> dict[str, Any]:
     if alive:
         if managed == "systemd":
             cmd = ["systemctl", "--user", "restart", "markbot.service"]
-            return {"kind": "systemd", "steps": [cmd], "hint": " ".join(cmd)}
+            return {"kind": "systemd", "steps": [cmd], "hint": " ".join(cmd), "home": home}
         if os.name == "nt" and _windows_task_installed():
             steps = [
                 ["schtasks", "/End", "/TN", TASK_NAME],
@@ -298,11 +298,14 @@ def _restart_plan(home: Path) -> dict[str, Any]:
                 "kind": "task",
                 "steps": steps,
                 "hint": f"schtasks /End /TN {TASK_NAME} && schtasks /Run /TN {TASK_NAME}",
+                "home": home,
             }
+        suffix = "" if str(home) == str(markbot_home()) else f" --home {home}"
         return {
             "kind": "gateway",
             "steps": [],
-            "hint": "markbot gateway restart",
+            "hint": f"markbot gateway restart{suffix}",
+            "home": home,
         }
     if gateway_cli._health() is not None:
         return {
@@ -310,14 +313,16 @@ def _restart_plan(home: Path) -> dict[str, Any]:
             "steps": [],
             "hint": "检测到 8787 端口有非 gateway 托管的 markbot serve 在运行，"
             "请手动重启该进程",
+            "home": home,
         }
     if systemd_unit:
         cmd = ["systemctl", "--user", "restart", "markbot.service"]
-        return {"kind": "systemd", "steps": [cmd], "hint": " ".join(cmd)}
+        return {"kind": "systemd", "steps": [cmd], "hint": " ".join(cmd), "home": home}
     return {
         "kind": "none",
         "steps": [],
         "hint": "markbot gateway start（或 markbot serve / markbot chat 使用新配置）",
+        "home": home,
     }
 
 
@@ -339,7 +344,8 @@ def _windows_task_installed() -> bool:
 
 def _execute_restart(plan: dict[str, Any]) -> int:
     if plan["kind"] == "gateway":
-        return gateway_cli.restart([])
+        argv = ["--home", str(plan["home"])] if plan.get("home") else []
+        return gateway_cli.restart(argv)
     for command in plan["steps"]:
         print("$ " + " ".join(command))
         try:
@@ -398,11 +404,21 @@ def _finish_restart(
 def _parse_argv(argv: list[str]) -> tuple[Path, dict[str, str], bool, bool]:
     home = markbot_home()
     values: dict[str, str] = {}
+    flag_names = ("--provider", "--model", "--base-url", "--api-key", "--profile")
+    value_flags = {"--home", *flag_names}
+    normalized: list[str] = []
+    for item in argv:
+        if item.startswith("--") and "=" in item:
+            name, value = item.split("=", 1)
+            if name in value_flags:
+                normalized.extend([name, value])
+                continue
+        normalized.append(item)
+    argv = normalized
     force = "--restart" in argv
     no_restart = "--no-restart" in argv
     if force and no_restart:
         raise _UsageError("--restart 与 --no-restart 不能同时使用")
-    flag_names = ("--provider", "--model", "--base-url", "--api-key", "--profile")
     rest = list(argv)
     for name in rest[:]:
         if name in flag_names:
@@ -479,6 +495,9 @@ def _rollback(
 
 
 def config_command(argv: list[str]) -> int:
+    home_explicit = any(
+        item == "--home" or item.startswith("--home=") for item in argv
+    )
     try:
         home, values, force, no_restart = _parse_argv(argv)
     except _UsageError as exc:
@@ -504,7 +523,7 @@ def config_command(argv: list[str]) -> int:
     updates: dict[str, Any] = {}
     secret_updates: dict[str, str | None] = {}
     removals: set[str] = set()
-    explicit = bool(values)
+    explicit = bool(values) or home_explicit
     try:
         if explicit:
             _apply_flag_updates(config_data, values, updates, secret_updates)

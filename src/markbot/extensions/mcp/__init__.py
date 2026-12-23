@@ -36,6 +36,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -60,6 +61,7 @@ _MAX_SCHEMA_PROPS = 200
 _MAX_RESULT_CHARS = 20_000
 _MAX_ARGS_BYTES = 100 * 1024
 _MAX_DESCRIPTION_CHARS = 2_000
+_MCP_LOOP_CLOSE_TIMEOUT_S = 5.0
 _SANITIZE_RE = re.compile(r"_+")
 _TRANSIENT_EXC_NAMES = {
     "AnyIOError",
@@ -313,6 +315,25 @@ def _pick(raw: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
+def _parse_timeout_option(value: Any, default: float, label: str, server: Any) -> float:
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "MCP server '%s': %s=%r 无效，使用默认值 %s", server, label, value, default
+        )
+        return default
+    if not math.isfinite(parsed) or parsed <= 0:
+        logger.warning(
+            "MCP server '%s': %s=%r 超出有效范围，使用默认值 %s",
+            server, label, value, default,
+        )
+        return default
+    return parsed
+
+
 def _parse_servers(config: Mapping[str, Any]) -> dict[str, _ServerSpec]:
     tools = config.get("tools") if isinstance(config.get("tools"), Mapping) else {}
     raw_servers = (
@@ -343,9 +364,11 @@ def _parse_servers(config: Mapping[str, Any]) -> dict[str, _ServerSpec]:
             for key, value in (_pick(raw, "headers") or {}).items()
         }
         timeout = _pick(raw, "tool_timeout", "toolTimeout")
-        spec.tool_timeout = float(timeout) if timeout is not None else 30.0
+        spec.tool_timeout = _parse_timeout_option(timeout, 30.0, "tool_timeout", name)
         connect_timeout = _pick(raw, "connect_timeout", "connectTimeout")
-        spec.connect_timeout = float(connect_timeout) if connect_timeout is not None else 20.0
+        spec.connect_timeout = _parse_timeout_option(
+            connect_timeout, 20.0, "connect_timeout", name
+        )
         enabled = _pick(raw, "enabled_tools", "enabledTools")
         spec.enabled_tools = (
             [str(item) for item in enabled] if isinstance(enabled, list) else ["*"]
@@ -546,9 +569,33 @@ class _MCPLoop:
         try:
             self._loop.run_forever()
         finally:
+            pending = [
+                task for task in asyncio.all_tasks(self._loop) if not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                try:
+                    self._loop.run_until_complete(
+                        asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=_MCP_LOOP_CLOSE_TIMEOUT_S,
+                        )
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "MCP 事件循环关闭时仍有 %d 个任务超时未结束",
+                        sum(1 for task in pending if not task.done()),
+                    )
+                except BaseException:  # noqa: BLE001 - 关闭阶段尽力清理
+                    logger.exception("MCP 事件循环清理任务异常")
             with contextlib.suppress(BaseException):
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def start(self) -> None:
         self._thread.start()
@@ -564,9 +611,12 @@ class _MCPLoop:
         if self._closed:
             return
         self._closed = True
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread.is_alive():
-            self._thread.join(timeout=5)
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=_MCP_LOOP_CLOSE_TIMEOUT_S + 3.0)
+            if self._thread.is_alive():
+                logger.warning("MCP 事件循环线程在关闭超时后仍未结束")
 
 
 # ---------------------------------------------------------------- 连接
@@ -1219,9 +1269,15 @@ class _MCPRuntime:
         return sorted(name for name, server in self.servers.items() if server.connected)
 
     def close(self) -> None:
-        with contextlib.suppress(BaseException):
+        try:
             self.loop.call(self._close_servers(), timeout=10.0)
-        self.loop.stop()
+        except Exception as exc:  # noqa: BLE001 - 超时/关闭失败记录后由 loop.stop 清理
+            logger.warning(
+                "MCP 关闭超时或异常，将取消剩余任务: %s: %s",
+                type(exc).__name__, exc,
+            )
+        finally:
+            self.loop.stop()
 
     async def _close_servers(self) -> None:
         for server in self.servers.values():
@@ -1248,6 +1304,9 @@ def setup(api: Any) -> None:
     key = _signature(servers)
     with _RUNTIME_LOCK:
         runtime = _RUNTIMES.get(key)
+        if runtime is not None and runtime.loop.closed:
+            _RUNTIMES.pop(key, None)
+            runtime = None
         if runtime is None:
             runtime = _MCPRuntime(servers)
             runtime.start()
@@ -1255,7 +1314,8 @@ def setup(api: Any) -> None:
                 runtime.close()
                 return
             _RUNTIMES[key] = runtime
-
+        # 相同配置签名（含 reload 后重建的扩展实例）复用现有运行时与连接；
+        # SHUTDOWN 时按 key 摘除并关闭，下一次 setup 会重新建立。
     tools = runtime.tools()
     for tool in tools:
         api.register_tool(tool)

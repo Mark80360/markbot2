@@ -209,28 +209,31 @@ class FeishuClient:
         reply_in_thread: bool = False,
         progress: int = 0,
         on_progress=None,
+        session_id: str | None = None,
     ) -> bool:
         """先发媒体，再按内容复杂度选择 text / post / 卡片发送；全部成功返回 True。
 
         ``progress`` / ``on_progress`` 是发件箱分片进度：0=未发送，1=媒体阶段
         完成，>1 表示已送达 progress-1 个文本单元；重试时跳过已送达部分。
         """
-        roots = media_roots_for(self._settings, markbot_home())
+        roots = media_roots_for(self._settings, markbot_home(), session_id=session_id)
         valid_media = [
             str(path)
             for raw in (media or [])
             if (path := validate_outbound_media(raw, roots)) is not None
         ]
-        sent_media: list[str] = []
         if progress >= 1:
             # 媒体阶段此前已完成（重试续发），只剥离引用不再重发
-            sent_media = valid_media
             if not reply_in_thread:
                 reply_to = None
         elif valid_media:
             try:
-                sent_media = self.send_media(
-                    chat_id, valid_media, reply_to=reply_to, reply_in_thread=reply_in_thread
+                self.send_media(
+                    chat_id,
+                    valid_media,
+                    reply_to=reply_to,
+                    reply_in_thread=reply_in_thread,
+                    roots=roots,
                 )
             except RuntimeError as exc:
                 log(f"发送媒体失败 chat={chat_id}: {exc}")
@@ -239,11 +242,10 @@ class FeishuClient:
         if progress < 1 and on_progress is not None:
             on_progress(1)
         text = (text or "").strip()
-        if sent_media:
-            stripped = strip_local_media_markdown(text, only=sent_media)
-            if stripped != text:
-                log(f"文本已剔除已发送的媒体引用 chat={chat_id} 数量={len(sent_media)}")
-            text = stripped
+        stripped = strip_local_media_markdown(text)
+        if stripped != text:
+            log(f"文本已剔除本地媒体引用 chat={chat_id} 数量={len(valid_media)}")
+        text = stripped
         if not text:
             return True
         units: list[tuple[str, str]] = []
@@ -490,11 +492,13 @@ class FeishuClient:
         *,
         reply_to: str | None = None,
         reply_in_thread: bool = False,
+        roots=None,
     ) -> list[str]:
         """按扩展名选择 image / audio / media / file 消息逐条发送，返回发送成功的本地路径。"""
         sent: list[str] = []
         first = True
-        roots = media_roots_for(self._settings, markbot_home())
+        if roots is None:
+            roots = media_roots_for(self._settings, markbot_home())
         for raw in paths:
             validated = validate_outbound_media(raw, roots)
             if validated is None:

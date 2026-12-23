@@ -38,10 +38,14 @@ def test_outbound_media_allowlist(tmp_path):
 
     assert shared.validate_outbound_media(inside, roots) == inside.resolve()
     assert shared.validate_outbound_media(outside, roots) is None
-    # 符号链接逃逸：链接在允许目录内、目标在外面
+    # 符号链接逃逸：链接在允许目录内、目标在外面（Windows 无权限时跳过）
     link = workspace / "link.png"
-    link.symlink_to(outside)
-    assert shared.validate_outbound_media(link, roots) is None
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        assert shared.validate_outbound_media(link, roots) is None
     # 扩展名白名单
     script = workspace / "run.sh"
     script.write_bytes(b"#!/bin/sh\n")
@@ -79,6 +83,34 @@ def test_default_media_roots_include_workspace_media_and_projects(tmp_path):
     assert (home / "workspace").resolve() in roots
     assert (home / "media" / "feishu").resolve() in roots
     assert project.resolve() in roots
+
+
+def test_session_scratch_media_scoped_to_session(tmp_path):
+    """会话 scratch 仅允许本会话出站，不能放开整个 sessions 目录或系统路径。"""
+    home = tmp_path / "home"
+    s1 = home / "sessions" / "s1" / "scratch"
+    s2 = home / "sessions" / "s2" / "scratch"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+    own = s1 / "shot.png"
+    own.write_bytes(b"png")
+    other = s2 / "secret.png"
+    other.write_bytes(b"png")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"png")
+
+    roots1 = shared.default_media_roots(home, session_id="s1")
+    assert shared.validate_outbound_media(own, roots1) == own.resolve()
+    assert shared.validate_outbound_media(other, roots1) is None
+    assert shared.validate_outbound_media(outside, roots1) is None
+    roots2 = shared.default_media_roots(home, session_id="s2")
+    assert shared.validate_outbound_media(other, roots2) == other.resolve()
+    assert shared.validate_outbound_media(own, roots2) is None
+    assert shared.session_scratch_root(home, "../s2") is None
+    assert shared.session_scratch_root(home, "s1/../s2") is None
+    assert shared.session_scratch_root(home, "") is None
+    # 默认根不会整体包含任意会话 scratch
+    assert own.resolve() not in shared.default_media_roots(home)
 
 
 # ---------------------------------------------------------------- 22 日志/下载/配额

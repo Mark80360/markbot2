@@ -280,3 +280,150 @@ def test_estimate_turn_cost_includes_fixed_overhead():
     assert reserve_turn_budget(estimate, token_budget=100)["allowed"] is False
     assert reserve_turn_budget(estimate, cost_budget=0.001)["reason"] == "cost_budget"
     assert reserve_turn_budget(estimate)["allowed"] is True
+
+
+# ------------------------------------------------------- P1-4 密钥选择 / P2-1 构造健壮性
+def _secret_cfg(provider: str, model: str, secrets: dict[str, str]) -> Config:
+    cfg = Config()
+    cfg.agent.provider = provider
+    cfg.agent.model = model
+    cfg.agent.base_url = "https://gw.example.test/v1"
+    cfg.secrets = dict(secrets)
+    return cfg
+
+
+def test_role_same_endpoint_picks_key_by_target_provider_kind():
+    both = {
+        "OPENAI_API_KEY": "sk-openai",
+        "ANTHROPIC_API_KEY": "sk-anthropic",
+        "MARKBOT_API_KEY": "sk-generic",
+    }
+    openai_cfg = _secret_cfg("openai_compat", "gpt-main", both)
+    openai_cfg.agent.roles = {"fast": {"model": "gpt-fast"}}
+    fast = build_role_providers(openai_cfg)["fast"]
+    assert isinstance(fast, OpenAICompatProvider)
+    assert fast.api_key == "sk-openai"
+
+    claude_cfg = _secret_cfg("anthropic", "claude-main", both)
+    claude_cfg.agent.base_url = ""
+    claude_cfg.agent.roles = {"fast": {"model": "claude-fast"}}
+    fast = build_role_providers(claude_cfg)["fast"]
+    assert isinstance(fast, AnthropicProvider)
+    assert fast.api_key == "sk-anthropic"
+
+
+def test_role_cross_endpoint_without_explicit_key_is_skipped(caplog):
+    cfg = _secret_cfg("openai_compat", "gpt-main", {"ANTHROPIC_API_KEY": "sk-anthropic"})
+    cfg.agent.api_key = "sk-main"
+    cfg.agent.roles = {
+        "fast": {"model": "claude-fast", "provider": "anthropic"},
+    }
+    assert build_role_providers(cfg) == {}
+    assert any("模型角色 fast 配置无效" in r.getMessage() for r in caplog.records)
+    assert "sk-main" not in caplog.text and "sk-anthropic" not in caplog.text
+
+
+def test_api_key_secret_takes_precedence_over_api_key(caplog):
+    cfg = _secret_cfg("anthropic", "claude-main", {"FAST_KEY": "sk-explicit-secret"})
+    cfg.agent.api_key = "sk-main"
+    cfg.agent.roles = {"fast": {"model": "claude-fast", "api_key_secret": "FAST_KEY"}}
+    cfg.agent.fallbacks = [{
+        "model": "claude-backup",
+        "api_key": "sk-inline",
+        "api_key_secret": "FAST_KEY",
+    }]
+    roles = build_role_providers(cfg)
+    assert roles["fast"].api_key == "sk-explicit-secret"
+    primary = build_provider(cfg)
+    assert isinstance(primary, FallbackProvider)
+    backup = primary._providers[1][1]
+    assert backup.api_key == "sk-explicit-secret"
+    assert "sk-explicit-secret" not in caplog.text
+
+
+def test_invalid_fallback_numeric_fields_are_skipped_with_warning(caplog):
+    cfg = _secret_cfg("anthropic", "claude-main", {})
+    cfg.agent.api_key = "sk-main"
+    cfg.agent.fallbacks = [
+        {"model": "claude-a", "api_key": "k", "max_tokens": "bad"},
+        {"model": "claude-b", "api_key": "k", "request_timeout_s": "oops"},
+        {"model": "claude-c", "api_key": "k", "max_retries": "many"},
+        {"model": "claude-d", "api_key": "k", "retry_backoff_s": "soon"},
+        {"model": "claude-e", "api_key": "k", "thinking_budget_tokens": "big"},
+        {"model": "claude-ok", "api_key": "k", "max_tokens": 2048},
+    ]
+    chain = build_provider(cfg)
+    assert isinstance(chain, FallbackProvider)
+    backups = [child for label, child in chain._providers[1:]]
+    assert len(backups) == 1
+    assert backups[0].model == "claude-ok" and backups[0].max_tokens == 2048
+    warnings = [r.getMessage() for r in caplog.records if "配置无效" in r.getMessage()]
+    assert len(warnings) == 5
+
+
+def test_invalid_role_numeric_fields_are_skipped_with_warning(caplog):
+    cfg = _secret_cfg("anthropic", "claude-main", {})
+    cfg.agent.api_key = "sk-main"
+    cfg.agent.roles = {
+        "fast": {"model": "claude-fast", "max_tokens": "bad"},
+        "coder": {"model": "claude-coder", "thinking_budget_tokens": "bad"},
+        "vision": {"model": "claude-vision", "max_tokens": 2048},
+    }
+    roles = build_role_providers(cfg)
+    assert set(roles) == {"vision"}
+    assert any("模型角色 fast 配置无效" in r.getMessage() for r in caplog.records)
+    assert any("模型角色 coder 配置无效" in r.getMessage() for r in caplog.records)
+
+
+def test_cross_protocol_role_does_not_inherit_vendor_profile_params():
+    cfg = _secret_cfg("anthropic", "claude-main", {})
+    cfg.agent.api_key = "sk-main"
+    cfg.agent.thinking = "adaptive"
+    cfg.agent.reasoning_effort = "high"
+    cfg.agent.roles = {
+        "coder": {
+            "model": "gpt-x", "provider": "openai_compat",
+            "base_url": "https://other.example.test/v1", "api_key": "sk-role",
+        },
+    }
+    coder = build_role_providers(cfg)["coder"]
+    assert isinstance(coder, OpenAICompatProvider)
+    assert coder.reasoning_effort == ""
+
+    cfg2 = _secret_cfg("openai_compat", "gpt-main", {})
+    cfg2.agent.api_key = "sk-main"
+    cfg2.agent.reasoning_effort = "high"
+    cfg2.agent.fallbacks = [{
+        "model": "claude-backup", "provider": "anthropic",
+        "base_url": "https://api.anthropic.com", "api_key": "sk-backup",
+    }]
+    backup = build_provider(cfg2)._providers[1][1]
+    assert isinstance(backup, AnthropicProvider)
+    assert backup.thinking == "off"
+    assert not hasattr(backup, "reasoning_effort")
+
+
+def test_anthropic_thinking_omits_temperature_but_keeps_zero_when_off():
+    messages = [{"role": "user", "content": "hi"}]
+    thinking = AnthropicProvider(
+        api_key="k", model="claude", max_tokens=4096,
+        thinking="adaptive", temperature=0.6,
+    )
+    body = thinking._build_body({"messages": messages, "temperature": 0})
+    assert body["thinking"] == {"type": "adaptive"}
+    assert "temperature" not in body
+
+    enabled = AnthropicProvider(
+        api_key="k", model="claude", max_tokens=4096,
+        thinking="enabled", thinking_budget_tokens=2048, temperature=0.6,
+    )
+    assert enabled._build_body({"messages": messages})["thinking"] == {
+        "type": "enabled", "budget_tokens": 2048,
+    }
+    assert "temperature" not in enabled._build_body({"messages": messages})
+
+    plain = AnthropicProvider(
+        api_key="k", model="claude", max_tokens=4096, temperature=0,
+    )
+    assert plain._build_body({"messages": messages})["temperature"] == 0.0
+    assert plain._build_body({"messages": messages, "temperature": 0})["temperature"] == 0.0

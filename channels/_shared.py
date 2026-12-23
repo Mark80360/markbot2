@@ -205,19 +205,55 @@ def project_roots(home: Path, config_projects: Any = None) -> list[Path]:
     return roots
 
 
+def session_scratch_root(home: Path, session_id: str | None) -> Path | None:
+    """单个会话可出站的 scratch 目录：``<home>/sessions/<sid>/scratch``。
+
+    只接受合法目录名且解析后仍位于 ``<home>/sessions/<sid>/scratch`` 的目录，
+    符号链接逃逸或路径穿越一律拒绝；不整体放开 ``sessions/``。
+    """
+    text = str(session_id or "")
+    if (
+        not text.strip()
+        or text != text.strip()
+        or ".." in text
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+        or text in {".", ".."}
+    ):
+        return None
+    sessions = Path(home) / "sessions"
+    candidate = sessions / text / "scratch"
+    try:
+        if not candidate.is_dir():
+            return None
+        sessions_resolved = sessions.resolve()
+        resolved = candidate.resolve()
+        rel = resolved.relative_to(sessions_resolved)
+    except (OSError, ValueError):
+        return None
+    if len(rel.parts) != 2 or rel.parts[0] != text or rel.parts[1] != "scratch":
+        return None
+    return resolved
+
+
 def default_media_roots(
     home: Path,
     media_dir: Path | None = None,
     *,
     config_projects: Any = None,
     extra: Iterable[Any] = (),
+    session_id: str | None = None,
 ) -> tuple[Path, ...]:
-    """出站媒体允许目录：media_dir + <home>/workspace + <home>/media + 已登记项目。"""
+    """出站媒体允许目录：media_dir + workspace + media + 项目 + 本会话 scratch。"""
     candidates: list[Path] = []
     if media_dir is not None:
         candidates.append(Path(media_dir).expanduser())
     candidates += [Path(home) / "workspace", Path(home) / "media"]
     candidates += project_roots(Path(home), config_projects)
+    scratch = session_scratch_root(Path(home), session_id)
+    if scratch is not None:
+        candidates.append(scratch)
     candidates += [Path(str(item)).expanduser() for item in extra if str(item).strip()]
     roots: list[Path] = []
     for candidate in candidates:
@@ -230,11 +266,20 @@ def default_media_roots(
     return tuple(roots)
 
 
-def media_roots_for(settings: Any, home: Path) -> tuple[Path, ...]:
+def media_roots_for(
+    settings: Any, home: Path, *, session_id: str | None = None
+) -> tuple[Path, ...]:
     configured = getattr(settings, "media_roots", ()) or ()
     if configured:
-        return default_media_roots(home, getattr(settings, "media_dir", None), extra=configured)
-    return default_media_roots(home, getattr(settings, "media_dir", None))
+        return default_media_roots(
+            home,
+            getattr(settings, "media_dir", None),
+            extra=configured,
+            session_id=session_id,
+        )
+    return default_media_roots(
+        home, getattr(settings, "media_dir", None), session_id=session_id
+    )
 
 
 def outbound_limit(path: Path) -> int:
@@ -672,7 +717,7 @@ class ChannelStore:
             "state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, "
             "error TEXT, created_at REAL NOT NULL, reply_to TEXT, "
             "reply_in_thread INTEGER NOT NULL DEFAULT 0, "
-            "progress INTEGER NOT NULL DEFAULT 0)",
+            "progress INTEGER NOT NULL DEFAULT 0, session_id TEXT)",
         ):
             self._conn.execute(statement)
         self._migrate_outbox()
@@ -689,6 +734,7 @@ class ChannelStore:
             ("progress", "ALTER TABLE outbox ADD COLUMN progress INTEGER NOT NULL DEFAULT 0"),
             ("priority", "ALTER TABLE outbox ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"),
             ("fingerprint", "ALTER TABLE outbox ADD COLUMN fingerprint TEXT"),
+            ("session_id", "ALTER TABLE outbox ADD COLUMN session_id TEXT"),
         ):
             if column not in columns:
                 self._conn.execute(ddl)
@@ -857,6 +903,7 @@ class ChannelStore:
         quiet_end: str | None = None,
         dedupe_window_s: float | None = None,
         now: float | None = None,
+        session_id: str | None = None,
     ) -> int:
         """登记一条待发送消息；返回 outbox id，0 表示被通知门控抑制。
 
@@ -897,11 +944,11 @@ class ChannelStore:
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO outbox(chat_id, text, state, attempts, next_at, created_at, "
-                "reply_to, reply_in_thread, progress, priority, fingerprint) "
-                "VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?)",
+                "reply_to, reply_in_thread, progress, priority, fingerprint, session_id) "
+                "VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)",
                 (
                     chat_id, text, state, next_at, moment, reply_to,
-                    int(reply_in_thread), priority, digest,
+                    int(reply_in_thread), priority, digest, session_id or None,
                 ),
             )
             self._conn.commit()
@@ -911,8 +958,8 @@ class ChannelStore:
         now = time.time()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, chat_id, text, attempts, reply_to, reply_in_thread, progress "
-                "FROM outbox WHERE state IN ('pending', 'sending') AND next_at <= ? "
+                "SELECT id, chat_id, text, attempts, reply_to, reply_in_thread, progress, "
+                "session_id FROM outbox WHERE state IN ('pending', 'sending') AND next_at <= ? "
                 "ORDER BY id LIMIT ?",
                 (now, limit),
             ).fetchall()
@@ -926,7 +973,7 @@ class ChannelStore:
             {
                 "id": row[0], "chat_id": row[1], "text": row[2], "attempts": row[3],
                 "reply_to": row[4] or None, "reply_in_thread": bool(row[5]),
-                "progress": int(row[6] or 0),
+                "progress": int(row[6] or 0), "session_id": row[7] or None,
             }
             for row in rows
         ]
@@ -944,7 +991,7 @@ class ChannelStore:
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, chat_id, text, state, attempts, reply_to, reply_in_thread, "
-                "progress, error FROM outbox WHERE id = ?",
+                "progress, error, session_id FROM outbox WHERE id = ?",
                 (item_id,),
             ).fetchone()
         if not row:
@@ -953,6 +1000,7 @@ class ChannelStore:
             "id": row[0], "chat_id": row[1], "text": row[2], "state": row[3],
             "attempts": row[4], "reply_to": row[5] or None,
             "reply_in_thread": bool(row[6]), "progress": int(row[7] or 0), "error": row[8],
+            "session_id": row[9] or None,
         }
 
     def outbox_result(
@@ -1011,17 +1059,21 @@ def _inbox_row(row: Any) -> dict[str, Any]:
 
 
 def call_send_answer(send_answer: Callable[..., bool], *args: Any, progress: int = 0,
-                     on_progress: Callable[[int], None] | None = None, **kwargs: Any) -> bool:
-    """调用渠道客户端 send_answer；旧签名（无 progress）时降级为普通调用。"""
+                     on_progress: Callable[[int], None] | None = None,
+                     session_id: str | None = None, **kwargs: Any) -> bool:
+    """调用渠道客户端 send_answer；旧签名（无 progress/session_id）时降级为普通调用。"""
     import inspect
 
     try:
         params = inspect.signature(send_answer).parameters
     except (TypeError, ValueError):
         params = {}
-    if "progress" in params or any(
+    accepts_any = any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
+    )
+    if "progress" in params or accepts_any:
         kwargs["progress"] = progress
         kwargs["on_progress"] = on_progress
+    if session_id is not None and ("session_id" in params or accepts_any):
+        kwargs["session_id"] = session_id
     return bool(send_answer(*args, **kwargs))

@@ -68,17 +68,39 @@ def dump_secrets(data: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _atomic_write_private(path: Path, text: str) -> None:
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        os.chmod(tmp, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        os.chmod(tmp, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_private(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), 0o600)
 
 
 def comment_out(text: str, fields: set[str]) -> tuple[str, set[str]]:
@@ -110,7 +132,8 @@ def migrate(home: Path, *, dry_run: bool = False, emit=print) -> int:
     if not config_path.exists():
         emit(f"未找到 {config_path}")
         return 1
-    text = config_path.read_text(encoding="utf-8")
+    config_bytes = config_path.read_bytes()
+    text = config_bytes.decode("utf-8")
     data = tomllib.loads(text)
     fields = plaintext_secret_fields(data)
     if not fields:
@@ -142,8 +165,30 @@ def migrate(home: Path, *, dry_run: bool = False, emit=print) -> int:
         emit("--dry-run：未写入任何文件。")
         return 0
     target = secrets_path(home)
-    _atomic_write_private(target, dump_secrets(merged_secrets))
-    _atomic_write_private(config_path, new_config)
+    secret_existed = target.exists()
+    secret_backup = target.read_bytes() if secret_existed else None
+    secret_mode = (target.stat().st_mode & 0o777) if secret_existed else 0o600
+    try:
+        _atomic_write_private(target, dump_secrets(merged_secrets))
+    except Exception as exc:  # noqa: BLE001 - 写失败保持原状
+        emit(f"error: 写入 secrets.toml 失败，未修改 config.toml: {exc}")
+        return 1
+    try:
+        _atomic_write_private(config_path, new_config)
+    except Exception as exc:  # noqa: BLE001 - 两阶段失败回滚 secrets.toml
+        try:
+            if secret_backup is None:
+                target.unlink(missing_ok=True)
+            else:
+                _atomic_write_bytes(target, secret_backup, secret_mode)
+        except Exception as rollback_exc:  # noqa: BLE001
+            emit(
+                f"error: 写入 config.toml 失败，且回滚 secrets.toml 失败: "
+                f"{exc}; rollback: {rollback_exc}"
+            )
+            return 1
+        emit(f"error: 写入 config.toml 失败，已恢复 secrets.toml 到迁移前状态: {exc}")
+        return 1
     emit(f"已写入 {target}（0600），并注释掉 config.toml 中的原值。")
     emit("下一步：请到对应平台轮换这些密钥，再把新值写进 secrets.toml。")
     return 0

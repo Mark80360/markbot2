@@ -500,6 +500,14 @@ class Session:
                 self._write_all_events(self._events_path)
             except OSError:
                 self._events_dirty = True
+        if delete:
+            # 真删除后从事件重建内存投影与压缩段，确保任何残留原文都不再进入模型上下文
+            self.messages = project_messages(self._events)
+            self.compacted_segments = [
+                list(event.data.get("removed_messages") or [])
+                for event in self._events
+                if event.type == "compaction"
+            ]
         return removed
 
     def _delete_message_sources(self, targets: list[int]) -> None:

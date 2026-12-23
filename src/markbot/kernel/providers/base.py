@@ -17,6 +17,34 @@ class ProviderError(RuntimeError):
     pass
 
 
+def parse_int_option(value: Any, name: str, *, minimum: int | None = None) -> int:
+    """解析 provider 配置里的整数项；非法值抛 ProviderError，避免整进程构建崩溃。"""
+    if isinstance(value, bool):
+        raise ProviderError(f"{name} 必须是整数，收到布尔值 {value!r}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ProviderError(f"{name} 必须是整数，收到 {value!r}") from exc
+    if minimum is not None and parsed < minimum:
+        raise ProviderError(f"{name} 不能小于 {minimum}，收到 {parsed}")
+    return parsed
+
+
+def parse_float_option(value: Any, name: str, *, minimum: float | None = None) -> float:
+    """解析 provider 配置里的数值项；非法/非有限值抛 ProviderError。"""
+    if isinstance(value, bool):
+        raise ProviderError(f"{name} 必须是数字，收到布尔值 {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ProviderError(f"{name} 必须是数字，收到 {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ProviderError(f"{name} 必须是有限数字，收到 {value!r}")
+    if minimum is not None and parsed < minimum:
+        raise ProviderError(f"{name} 不能小于 {minimum}，收到 {parsed}")
+    return parsed
+
+
 class ContextOverflowError(ProviderError):
     """请求超过模型上下文窗口（context-too-long）。
 
@@ -464,6 +492,8 @@ __all__ = [
     "is_moderation_rejection",
     "make_tool_call",
     "normalize_finish_reason",
+    "parse_float_option",
+    "parse_int_option",
     "parse_tool_arguments",
     "provider_event_fields",
     "register_moderation_markers",

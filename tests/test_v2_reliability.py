@@ -157,6 +157,16 @@ def test_shell_tool_records_changes_and_only_real_verification(git_repo):
                 combined=lambda: "done",
             )
 
+        async def exec_argv(self, argv, *, cwd=None, timeout_s=10.0):
+            proc = subprocess.run(
+                argv, cwd=cwd, capture_output=True, timeout=timeout_s,
+                encoding="utf-8",
+            )
+            return SimpleNamespace(
+                returncode=proc.returncode, ok=proc.returncode == 0,
+                stdout=proc.stdout, stderr=proc.stderr, timed_out=False,
+            )
+
     ctx = SimpleNamespace(session=session, env=FakeEnv(), policy=None)
     result = asyncio.run(handler(ctx, shell_ext.RunIn(command="sed -i s/1/99/ a.py")))
     assert result.details["file_changes"]

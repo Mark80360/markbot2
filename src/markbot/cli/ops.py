@@ -13,10 +13,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import sqlite3
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,8 +52,45 @@ _SKIP_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
 _SKIP_SUFFIXES = (".tmp", ".lock", "-wal", "-shm", "-journal")
 
 
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _snapshot_sqlite_bytes(path: Path) -> bytes:
+    """用 SQLite 在线 backup API 取一致快照（包含 WAL 中尚未 checkpoint 的内容）。"""
+    with tempfile.TemporaryDirectory(prefix="markbot-backup-") as tmp:
+        dest = Path(tmp) / "snapshot.db"
+        src = sqlite3.connect(str(path), timeout=5.0)
+        try:
+            dst = sqlite3.connect(str(dest))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        return dest.read_bytes()
+
+
+def _read_backup_bytes(path: Path) -> bytes:
+    """备份读取入口：SQLite 用 backup API 取一致快照，普通文件只读一次。
+
+    manifest 的 sha256/size 与写入 tar 的内容来自同一份 bytes，运行中写入不会
+    导致 manifest 与归档内容不一致；SQLite 的 -wal/-shm 内容由 backup API 合并。
+    """
+    if path.suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
+        return path.read_bytes()
+    with path.open("rb") as fh:
+        header = fh.read(len(_SQLITE_HEADER))
+    if header != _SQLITE_HEADER:
+        return header + path.read_bytes()[len(_SQLITE_HEADER):]
+    try:
+        return _snapshot_sqlite_bytes(path)
+    except sqlite3.Error as exc:
+        raise ValueError(f"SQLite 数据库备份失败: {path.name} -> {exc}") from exc
+
+
 def ensure_version_stamp(home: Path | str) -> Path:
-    """写入/刷新数据目录版本戳，返回戳文件路径。"""
+    """写入/刷新数据目录版本戳，返回戳文件路径（原子替换，失败不破坏旧戳）。"""
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
     path = home / VERSION_FILE
@@ -60,13 +100,25 @@ def ensure_version_stamp(home: Path | str) -> Path:
             if line.startswith("created_at="):
                 created = line.split("=", 1)[1].strip()
     now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    path.write_text(
+    text = (
         f"markbot={__version__}\n"
         f"schema={SCHEMA_VERSION}\n"
         f"created_at={created or now}\n"
-        f"updated_at={now}\n",
-        encoding="utf-8",
+        f"updated_at={now}\n"
     )
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -119,23 +171,39 @@ def create_backup(
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.tmp")
-    with tarfile.open(tmp, "w:gz") as tar:
-        for path in files:
-            rel = path.relative_to(home).as_posix()
-            data = path.read_bytes()
-            manifest["files"][rel] = {
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "size": len(data),
-            }
-            tar.add(path, arcname=rel)
-        payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-        info = tarfile.TarInfo(MANIFEST_NAME)
-        info.size = len(payload)
-        info.mtime = int(time.time())
-        import io
-
-        tar.addfile(info, io.BytesIO(payload))
-    os.replace(tmp, out)
+    try:
+        with tarfile.open(tmp, "w:gz") as tar:
+            for path in files:
+                rel = path.relative_to(home).as_posix()
+                data = _read_backup_bytes(path)
+                manifest["files"][rel] = {
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                }
+                try:
+                    stat = path.stat()
+                    mtime = int(stat.st_mtime)
+                    mode = stat.st_mode & 0o777
+                except OSError:
+                    mtime = int(time.time())
+                    mode = 0o600 if rel in SECRET_ENTRIES else 0o644
+                info = tarfile.TarInfo(rel)
+                info.size = len(data)
+                info.mtime = mtime
+                info.mode = mode
+                tar.addfile(info, io.BytesIO(data))
+            payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            info = tarfile.TarInfo(MANIFEST_NAME)
+            info.size = len(payload)
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(payload))
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     if include_secrets and os.name == "posix":
         out.chmod(0o600)
     return manifest

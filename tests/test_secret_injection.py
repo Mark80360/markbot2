@@ -185,7 +185,7 @@ def test_run_command_reports_missing_secret_value(tmp_path):
     ctx = _ctx(tmp_path, secrets={}, MB_TOKEN=["printf"])
     result = _call(tool, ctx, command="printf ok", secrets=["MB_TOKEN"])
     assert result.is_error
-    assert "[secrets]" in result.content
+    assert "[secrets]" not in result.content and "secrets.toml" in result.content
 
 
 def test_description_lists_only_names():

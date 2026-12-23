@@ -189,6 +189,7 @@ def _build(
             workspace=workspace,
             inject_failure=inject_failure,
             gateway_logs=gateway_logs,
+            provider_from_config=True,
         )
     else:
         kernel = Kernel.build(

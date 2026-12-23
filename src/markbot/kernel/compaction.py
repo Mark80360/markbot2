@@ -31,6 +31,7 @@ from typing import Any
 from markbot.api.redaction import redact_secrets
 from markbot.kernel.providers.base import Provider, is_context_overflow
 from markbot.kernel.session import COMPACTION_PREFIX, COMPACTION_SUFFIX, Session
+from markbot.schema.locking import learned_write_lock
 from markbot.schema.models import Message
 
 TOOL_RESULT_MAX_CHARS = 2000
@@ -131,7 +132,7 @@ def spill_tool_result(
     data = safe_text.encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
     path = files_dir / _artifact_name(tool, digest)
-    with _spill_lock(files_dir):
+    with _spill_lock(files_dir), learned_write_lock(files_dir, timeout_s=30.0):
         files_dir.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             used = sum(
@@ -632,22 +633,63 @@ def serialize_messages(
 
 
 def cap_summary_text(text: str, max_chars: int = SUMMARY_OUTPUT_MAX_CHARS) -> str:
-    """摘要输出封顶：按结构段等比截断，保留六段骨架与标识符段的头部。"""
+    """摘要输出封顶：按六段骨架分配字符预算，超限逐段截断并保持结构完整。"""
     if max_chars <= 0 or len(text) <= max_chars:
         return text
     summary = parse_structured_summary(text)
     fields = ("goal", "decisions", "changed_files", "pending",
-              "acceptance", "risks_and_identifiers", "extra")
-    # 每段至少留 200 字符骨架，其余按原长比例分配
-    total = sum(len(getattr(summary, name)) for name in fields) or 1
-    room = max(0, max_chars - 600)  # 段标题与省略标记的开销
-    for name in fields:
-        value = getattr(summary, name)
-        allowance = max(200, room * len(value) // total)
-        if len(value) > allowance:
-            setattr(summary, name, _truncate(value, allowance))
+              "acceptance", "risks_and_identifiers")
+    # 先量空骨架长度（含六段标题与占位），剩余预算按各段原长比例分配
+    skeleton = StructuredSummary(extra="")
+    base = len(skeleton.render())
+    if base >= max_chars:
+        # 极端小预算也必须保留段落顺序：按行安全截断到上限
+        return summary.render()[:max_chars]
+    items: list[tuple[str, str]] = [
+        (name, getattr(summary, name)) for name in fields
+    ]
+    if summary.extra:
+        items.append(("extra", summary.extra))
+    total = sum(len(value) for _, value in items)
+    if total > 0:
+        room = max(0, max_chars - base)
+        # extra 可能带“## 背景”外壳，且截断标记/段落间空行也要余量
+        extra_wrapper = 8 if summary.extra else 0
+        room = max(0, room - extra_wrapper - 8)
+        allocations: dict[str, int] = {}
+        remaining = room
+        for index, (name, value) in enumerate(items):
+            if index == len(items) - 1:
+                allocation = min(len(value), remaining)
+            else:
+                allocation = min(len(value), remaining * len(value) // max(1, total))
+            allocations[name] = allocation
+            remaining -= allocation
+        for name, value in items:
+            allowance = allocations.get(name, 0)
+            clipped = value[:allowance].rstrip()
+            if len(value) > allowance and allowance > 0:
+                clipped = (clipped[:-1] + "…") if clipped else "…"
+            setattr(summary, name, clipped)
     rendered = summary.render()
-    return rendered if len(rendered) <= max_chars else _sample_cap(rendered, max_chars)
+    # 渲染后仍可能因省略标记/段间空行略超：从最长段开始继续截，保持段落骨架
+    guard = 0
+    while len(rendered) > max_chars and guard < 64:
+        guard += 1
+        excess = len(rendered) - max_chars
+        candidates = [
+            (len(getattr(summary, name)), name)
+            for name in (*fields, "extra")
+            if len(getattr(summary, name)) > 0
+        ]
+        if not candidates:
+            break
+        _, longest = max(candidates)
+        value = getattr(summary, longest)
+        cut = max(1, min(len(value), excess))
+        setattr(summary, longest, value[:-cut].rstrip())
+        rendered = summary.render()
+    return rendered if len(rendered) <= max_chars else rendered[:max_chars]
 
 
 def fallback_summary(
@@ -715,8 +757,12 @@ async def summarize(
             summary = parse_structured_summary(text)
             _append_missing_identifiers(summary, _identifier_source(messages))
             return cap_summary_text(summary.render(), output_max_chars)
-    except Exception:  # noqa: BLE001 - 摘要失败不能让主循环失败
-        pass
+        _logger.warning("模型摘要输出为空，降级为确定性摘要")
+    except Exception as exc:  # noqa: BLE001 - 摘要失败不能让主循环失败
+        _logger.warning(
+            "模型摘要失败，降级为确定性摘要 error=%s: %s",
+            type(exc).__name__, redact_secrets(str(exc))[:200],
+        )
     return fallback_summary(messages, output_max_chars=output_max_chars)
 
 

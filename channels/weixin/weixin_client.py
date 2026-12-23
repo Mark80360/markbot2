@@ -794,13 +794,14 @@ class WeixinClient:
         *,
         progress: int = 0,
         on_progress=None,
+        session_id: str | None = None,
     ) -> bool:
         """先逐条发媒体（失败不拖累文本），再发去掉本地路径 Markdown 的文本。
 
         progress：0=未发送，1=媒体阶段完成，>1 已送达 progress-1 个文本
         分片；发件箱重试时从进度续发，不重发已送达分片。
         """
-        roots = media_roots_for(self._settings, markbot_home())
+        roots = media_roots_for(self._settings, markbot_home(), session_id=session_id)
         valid_media = [
             str(path)
             for raw in (media or [])

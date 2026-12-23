@@ -13,6 +13,8 @@ from markbot.kernel.providers.base import (
     ToolCall,
     make_tool_call,
     normalize_finish_reason,
+    parse_float_option,
+    parse_int_option,
     unsupported_param,
 )
 from markbot.kernel.providers.http import (
@@ -49,12 +51,17 @@ class AnthropicProvider:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.max_tokens = max_tokens
-        self.timeout_s = timeout_s
-        self.max_retries = max_retries
-        self.retry_backoff_s = retry_backoff_s
+        self.max_tokens = parse_int_option(max_tokens, "max_tokens", minimum=1)
+        self.timeout_s = parse_float_option(timeout_s, "request_timeout_s", minimum=0.0)
+        self.max_retries = parse_int_option(max_retries, "max_retries", minimum=0)
+        self.retry_backoff_s = parse_float_option(
+            retry_backoff_s, "retry_backoff_s", minimum=0.0
+        )
         self.version = version
-        self.temperature = None if temperature is None else float(temperature)
+        self.temperature = (
+            None if temperature is None
+            else parse_float_option(temperature, "temperature")
+        )
         # 提示缓存（ADR 0013）：工具定义与系统提示加 cache_control 断点。第三方兼容网关可能
         # 不认这个字段，所以默认关闭，由工厂在官方接口时打开
         self.prompt_cache = prompt_cache
@@ -63,7 +70,9 @@ class AnthropicProvider:
             raise ProviderError(
                 f"未知 thinking 配置: {thinking!r}（可选 off | enabled | adaptive）"
             )
-        budget = int(thinking_budget_tokens or 0)
+        budget = parse_int_option(
+            thinking_budget_tokens or 0, "thinking_budget_tokens", minimum=0
+        )
         if self.thinking == "enabled":
             if budget and budget < 1024:
                 raise ProviderError("thinking_budget_tokens 不能小于 1024")
@@ -93,14 +102,16 @@ class AnthropicProvider:
             "max_tokens": max_tokens,
             "messages": _messages(payload.get("messages", [])),
         }
+        thinking_field: dict[str, Any] | None = None
         if "thinking" not in self._disabled_params:
-            thinking = self._thinking_field(max_tokens)
-            if thinking is not None:
-                body["thinking"] = thinking
-        if "temperature" not in self._disabled_params:
+            thinking_field = self._thinking_field(max_tokens)
+            if thinking_field is not None:
+                body["thinking"] = thinking_field
+        # Anthropic 不接受 thinking 与 temperature 同时出现（400）：实际发出 thinking 时省略温度
+        if thinking_field is None and "temperature" not in self._disabled_params:
             temperature = payload.get("temperature", self.temperature)
             if temperature is not None:
-                body["temperature"] = float(temperature)
+                body["temperature"] = parse_float_option(temperature, "temperature")
         if payload.get("system"):
             blocks = payload.get("system_blocks")
             if self._cache_on and blocks:

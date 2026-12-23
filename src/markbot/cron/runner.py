@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable
@@ -22,12 +23,23 @@ from typing import Any
 
 from markbot.api.redaction import redact_secrets
 from markbot.cron.logctx import bind_log_context
-from markbot.cron.notify import NotifyGate, gate_for_kernel, is_no_reply
-from markbot.cron.types import TIPS_MAX_CHARS, CronJob, now_ms
+from markbot.cron.notify import (
+    DELAYED_RETRY_BASE_S,
+    NotifyGate,
+    gate_for_kernel,
+    is_no_reply,
+)
+from markbot.cron.types import TIPS_MAX_CHARS, CronJob, CronOutcome, now_ms
 from markbot.kernel import local_auth
 from markbot.kernel.turn import session_scope
 
 logger = logging.getLogger("markbot.cron")
+
+# 单次渠道回调的 HTTP 超时：失败交给补投队列，不在任务线程里长时间阻塞
+DELIVERY_TIMEOUT_S = 10.0
+# 同一 job 未绑定/不可投递渠道的警告只打一次，避免每轮重复刷日志
+_WARNED_ARCHIVED: set[str] = set()
+_WARNED_LOCK = threading.Lock()
 
 PROMPT_TEMPLATE = """定时任务「{name}」现在触发了。
 
@@ -70,6 +82,8 @@ def build_job_runner(
     home = getattr(kernel, "home", None)
     token = local_auth.load_or_create_token(home) if home is not None else ""
     gate = gate_for_kernel(kernel)
+    if gate is None:
+        logger.error("定时任务通知门控不可用：投递将按 fail-closed 处理，不绕过门控直投")
 
     async def on_job(job: CronJob) -> str:
         prompt = PROMPT_TEMPLATE.format(
@@ -149,18 +163,44 @@ def build_job_runner(
                 except Exception:  # noqa: BLE001 - 收尾异常不掩盖取消
                     break
             raise
+        delivery_error = ""
         if job.payload.delivery == "channel" and text.strip():
-            delivered = await asyncio.to_thread(
-                _deliver, job, text, token,
-                priority=getattr(job.payload, "priority", "normal"), gate=gate,
-            )
+            priority = getattr(job.payload, "priority", "normal")
+            try:
+                delivered = await asyncio.to_thread(
+                    _deliver, job, text, token, priority=priority, gate=gate,
+                )
+            except Exception as exc:  # noqa: BLE001 - 投递异常不能让任务判失败重跑
+                logger.exception("任务 %s 结果投递异常", job.id)
+                delivered = False
+                delivery_error = f"{type(exc).__name__}: {exc}"
             if not delivered:
-                # 投递失败不能记 ok：抛错让调度器按失败重试/告警
-                raise RuntimeError("任务结果投递到聊天失败")
+                if not delivery_error:
+                    delivery_error = "任务结果投递到聊天失败"
+                # 任务结果与投递解耦：只记录 last_delivery_error 并进入补投队列，
+                # 不抛错触发调度器重跑任务主体（副作用不能重复）。
+                delivery_error = redact_secrets(delivery_error)
+                if _enqueue_delivery_retry(gate, job, text, priority=priority):
+                    logger.warning(
+                        "任务 %s 结果投递失败，已进入补投队列: %s",
+                        job.id, delivery_error,
+                    )
+                else:
+                    logger.warning(
+                        "任务 %s 结果投递失败且无法补投: %s", job.id, delivery_error
+                    )
         notice = denial_notice(job, denied)
         if notice:
-            await asyncio.to_thread(_deliver, job, notice, token, gate=gate)
-        return text
+            try:
+                notice_delivered = await asyncio.to_thread(
+                    _deliver, job, notice, token, gate=gate
+                )
+            except Exception:  # noqa: BLE001 - 提示投递失败不影响任务结果
+                logger.exception("任务 %s 权限提示投递失败", job.id)
+                notice_delivered = False
+            if not notice_delivered:
+                _enqueue_delivery_retry(gate, job, notice)
+        return CronOutcome(text, delivery_error)
 
     return on_job
 
@@ -207,6 +247,8 @@ def build_failure_notifier(kernel: Any) -> Callable[[CronJob, int, str], None]:
     home = getattr(kernel, "home", None)
     token = local_auth.load_or_create_token(home) if home is not None else ""
     gate = gate_for_kernel(kernel)
+    if gate is None:
+        logger.error("失败告警通知门控不可用：告警将按 fail-closed 处理，不绕过门控直投")
 
     def notify(job: CronJob, failures: int, error: str) -> None:
         text = (
@@ -215,9 +257,54 @@ def build_failure_notifier(kernel: Any) -> Callable[[CronJob, int, str], None]:
             "可以发送消息让我排查，或在终端运行 `markbot cron history` 查看详情。"
         )
         # 连续失败告警穿透免打扰
-        _deliver(job, text, token, priority="urgent", gate=gate)
+        try:
+            delivered = _deliver(job, text, token, priority="urgent", gate=gate)
+        except Exception:  # noqa: BLE001 - 告警失败不能让调度器异常
+            logger.exception("任务 %s 失败告警发送异常", job.id)
+            delivered = False
+        if not delivered:
+            _enqueue_delivery_retry(gate, job, text, priority="urgent")
 
     return notify
+
+
+def _warn_archived_once(key: str, message: str, *args: Any) -> None:
+    with _WARNED_LOCK:
+        if key in _WARNED_ARCHIVED:
+            return
+        _WARNED_ARCHIVED.add(key)
+    logger.warning(message, *args)
+
+
+def _enqueue_delivery_retry(
+    gate: NotifyGate | None,
+    job: CronJob,
+    text: str,
+    *,
+    priority: str = "normal",
+) -> bool:
+    """投递失败后把消息排进延迟/补投队列（只补投消息，不重跑任务）。"""
+    if gate is None:
+        return False
+    notify = getattr(getattr(job, "payload", None), "notify", None) or {}
+    url = str(notify.get("url") or "")
+    chat_id = str(notify.get("chat_id") or "")
+    if not url or not chat_id or not local_auth.is_local_url(url):
+        return False
+    try:
+        gate.enqueue_delayed(
+            url=url,
+            chat_id=chat_id,
+            text=text,
+            until=time.time() + DELAYED_RETRY_BASE_S,
+            priority=priority,
+            reply_to=str(notify.get("reply_to") or ""),
+            reply_in_thread=bool(notify.get("reply_in_thread")),
+        )
+    except Exception:  # noqa: BLE001 - 入队失败只记日志，不影响任务完成
+        logger.exception("任务 %s 结果加入补投队列失败", getattr(job, "id", "?"))
+        return False
+    return True
 
 
 def _deliver(
@@ -227,12 +314,17 @@ def _deliver(
     *,
     priority: str = "normal",
     gate: NotifyGate | None = None,
+    pre_admitted: bool = False,
 ) -> bool:
-    """把任务结果发回创建任务的聊天；返回是否已受理（投递/抑制/延迟都算）。
+    """把任务结果发回创建任务的聊天；返回 True 表示已受理（含归档/抑制/延迟）。
 
     通知门控：NO_REPLY 不投递、窗口内相同内容只发一次、免打扰时段
-    延迟到时段结束（urgent 穿透）。抑制与延迟都返回 True，避免调度器
-    把「不打扰」当投递失败重试。
+    延迟到时段结束（urgent 穿透）。抑制、延迟与“仅归档”（未绑定渠道或
+    回调地址非本机）都返回 True，避免调度器把不可重试的配置问题当投递
+    失败反复重试；只有真正的临时投递失败返回 False，由调用方补投。
+
+    ``gate`` 为 None 时按 fail-closed 拒绝投递（门控不可用不能静默绕过）；
+    ``pre_admitted=True`` 仅用于补投队列里入队时已过门控的消息。
     """
     notify = job.payload.notify or {}
     url = str(notify.get("url") or "")
@@ -241,25 +333,46 @@ def _deliver(
         logger.info("任务 %s 回复 NO_REPLY，不投递", job.id)
         return True
     if not url or not chat_id:
-        logger.warning("任务 %s 未绑定渠道回调，结果仅归档", job.id)
-        return False
+        _warn_archived_once(
+            f"{job.id}:unbound", "任务 %s 未绑定渠道回调，结果仅归档", job.id
+        )
+        return True
     if not local_auth.is_local_url(url):
-        # jobs.json 可能被手工改过：只投递到本机渠道
-        logger.warning("任务 %s 的回调地址不是本机地址，拒绝投递", job.id)
-        return False
+        # jobs.json 可能被手工改过：只投递到本机渠道；永久配置错误不再反复重试
+        _warn_archived_once(
+            f"{job.id}:remote",
+            "任务 %s 的回调地址不是本机地址，拒绝投递（结果仅归档）",
+            job.id,
+        )
+        return True
     decision = None
-    if gate is not None:
-        decision = gate.admit(chat_id=chat_id, text=text, priority=priority)
+    if not pre_admitted:
+        if gate is None:
+            logger.error("任务 %s 通知门控不可用，拒绝直投", job.id)
+            return False
+        try:
+            decision = gate.admit(chat_id=chat_id, text=text, priority=priority)
+        except Exception:  # noqa: BLE001 - 门控故障 fail-closed，不绕过直投
+            logger.exception("任务 %s 通知门控判定失败，拒绝直投", job.id)
+            return False
         if decision.action == "suppress":
             logger.info("任务 %s 通知被门控抑制（%s）", job.id, decision.reason)
             return True
         if decision.action == "defer" and decision.until:
-            gate.enqueue_delayed(
-                url=url, chat_id=chat_id, text=text, until=decision.until,
-                priority=priority,
-                reply_to=str(notify.get("reply_to") or ""),
-                reply_in_thread=bool(notify.get("reply_in_thread")),
-            )
+            try:
+                gate.enqueue_delayed(
+                    url=url, chat_id=chat_id, text=text, until=decision.until,
+                    priority=priority,
+                    reply_to=str(notify.get("reply_to") or ""),
+                    reply_in_thread=bool(notify.get("reply_in_thread")),
+                )
+            except Exception:  # noqa: BLE001 - 入队失败按投递失败返回，稍后补投
+                logger.exception("任务 %s 延迟通知入队失败", job.id)
+                try:
+                    gate.release(decision)
+                except Exception:  # noqa: BLE001
+                    logger.exception("任务 %s 释放通知预留失败", job.id)
+                return False
             logger.info("任务 %s 通知延迟到免打扰结束", job.id)
             return True
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
@@ -279,13 +392,15 @@ def _deliver(
         method="POST",
     )
     try:
-        # 渠道侧还要调飞书接口，给足时间，避免“消息已发出但本地判定超时”
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(request, timeout=DELIVERY_TIMEOUT_S) as response:
             response.read()
     except Exception as exc:  # noqa: BLE001 - 由调用方决定失败语义
         logger.warning("任务 %s 结果投递失败: %s", job.id, type(exc).__name__)
         if gate is not None and decision is not None:
-            gate.release(decision)
+            try:
+                gate.release(decision)
+            except Exception:  # noqa: BLE001 - 释放失败只记录，不掩盖投递失败
+                logger.exception("任务 %s 释放通知预留失败", job.id)
         return False
     logger.info("任务 %s 结果已投递 chat=%s", job.id, chat_id)
     return True

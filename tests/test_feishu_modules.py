@@ -341,10 +341,10 @@ def test_send_answer_strips_media_ref_after_successful_send(
     assert all(str(picture) not in content for _msg_type, content in delivered)
 
 
-def test_send_answer_keeps_media_ref_when_send_failed(
+def test_send_answer_never_exposes_local_media_ref(
     channel_path, tmp_path, monkeypatch
 ):
-    """媒体没发出去时保留 Markdown，至少用户还能看到原始路径。"""
+    """媒体没发出去时也不能把本地绝对路径 Markdown 原样发给用户。"""
     client_module = importlib.import_module("feishu_client")
     client = client_module.FeishuClient(_settings(tmp_path))
     picture = tmp_path / "qr.png"
@@ -359,8 +359,12 @@ def test_send_answer_keeps_media_ref_when_send_failed(
             True,
         )[1],
     )
-    client.send_answer("oc_1", f"![二维码]({picture})", media=[str(picture)])
-    assert delivered and str(picture) in json.loads(delivered[-1])["text"]
+    client.send_answer(
+        "oc_1", f"截图如下：\n![二维码]({picture})", media=[str(picture)]
+    )
+    assert delivered
+    assert all(str(picture) not in content for content in delivered)
+    assert all("![" not in json.loads(content)["text"] for content in delivered)
 
 
 def test_process_stream_card_omits_local_media_markdown(
@@ -418,6 +422,61 @@ def test_process_stream_card_omits_local_media_markdown(
 
     assert finished == ["截图如下：\n\n完成。"]
     assert replies and str(picture) not in replies[-1]["text"]
+    assert replies[-1]["media"] == [str(picture.resolve())]
+
+
+def test_card_finish_failure_fallback_strips_local_media(
+    channel_path, tmp_path, monkeypatch
+):
+    """卡片定稿失败回退纯文本时，文本也必须已清洗本地媒体 Markdown。"""
+    gateway_module = importlib.import_module("feishu_gateway")
+    gateway = _gateway(tmp_path, monkeypatch)
+    picture = tmp_path / "shot.png"
+    picture.write_bytes(b"png")
+    answer = f"截图如下：\n\n![抖音首页截图]({picture})\n\n完成。"
+
+    class FailingStream:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def feed(self, _delta):
+            pass
+
+        def finish(self, _text):
+            raise RuntimeError("card finish failed")
+
+    monkeypatch.setattr(gateway_module, "_StreamCard", FailingStream)
+    monkeypatch.setattr(
+        gateway,
+        "_ask_markbot",
+        lambda *a, **k: {"text": answer, "session_id": "s1"},
+    )
+    replies: list[dict] = []
+    monkeypatch.setattr(
+        gateway,
+        "_reply",
+        lambda chat_id, text, **kwargs: replies.append(
+            {"chat_id": chat_id, "text": text, **kwargs}
+        ),
+    )
+    gateway.process(
+        {
+            "header": {"event_type": "im.message.receive_v1"},
+            "event": {
+                "message": {
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "message_id": "om_1",
+                    "content": '{"text": "截图发我"}',
+                },
+                "sender": {"sender_id": {"open_id": "ou_1"}},
+            },
+        }
+    )
+    assert replies
+    assert str(picture) not in replies[-1]["text"]
+    assert "![" not in replies[-1]["text"]
     assert replies[-1]["media"] == [str(picture.resolve())]
 
 

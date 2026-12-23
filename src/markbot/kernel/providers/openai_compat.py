@@ -14,6 +14,8 @@ from markbot.kernel.providers.base import (
     ToolCall,
     make_tool_call,
     normalize_finish_reason,
+    parse_float_option,
+    parse_int_option,
     unsupported_param,
 )
 from markbot.kernel.providers.http import (
@@ -47,13 +49,18 @@ class OpenAICompatProvider:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.max_tokens = max_tokens
-        self.timeout_s = timeout_s
-        self.max_retries = max_retries
-        self.retry_backoff_s = retry_backoff_s
+        self.max_tokens = parse_int_option(max_tokens, "max_tokens", minimum=1)
+        self.timeout_s = parse_float_option(timeout_s, "request_timeout_s", minimum=0.0)
+        self.max_retries = parse_int_option(max_retries, "max_retries", minimum=0)
+        self.retry_backoff_s = parse_float_option(
+            retry_backoff_s, "retry_backoff_s", minimum=0.0
+        )
         self.reasoning_effort = str(reasoning_effort or "").strip()
         self.parallel_tool_calls = bool(parallel_tool_calls)
-        self.temperature = None if temperature is None else float(temperature)
+        self.temperature = (
+            None if temperature is None
+            else parse_float_option(temperature, "temperature")
+        )
         # 部分第三方兼容网关不认 stream_options；400 提到它时自动降级并记住
         self._stream_usage = True
         # 网关不支持的参数（400 点名后剥离并记住）：set 经浅拷贝共享，
@@ -89,7 +96,7 @@ class OpenAICompatProvider:
             # payload 里可显式覆盖（整理/压缩等结构化任务固定温度），否则用实例配置
             temperature = payload.get("temperature", self.temperature)
             if temperature is not None:
-                body["temperature"] = float(temperature)
+                body["temperature"] = parse_float_option(temperature, "temperature")
         return body
 
     async def complete(

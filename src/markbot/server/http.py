@@ -72,6 +72,8 @@ def _runtime_fingerprint(kernel: Kernel) -> tuple[tuple[str, int, int], ...]:
         kernel.home / "packages",
         kernel.home / "learned",
         kernel.home / "trust.json",
+        kernel.home / "config.toml",
+        kernel.home / "secrets.toml",
         kernel.project_root / "capabilities",
         bundled_path("capabilities"),
         kernel.project_root / ".markbot",
@@ -119,17 +121,23 @@ def _watch_runtime(
         fingerprint = _runtime_fingerprint(kernel)
         with run_lock:
             try:
-                view = kernel.reload()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[watch] 重新加载失败: {exc}", file=sys.stderr)
+                view = kernel.reload_from_disk()
+            except Exception as exc:  # noqa: BLE001 - 非法配置保持旧运行时
+                print(f"[watch] 重新加载失败（保持当前配置）: {exc}", file=sys.stderr)
                 continue
         print(
-            f"[watch] 检测到扩展变更，已重新加载 tools={len(view.tools)} "
+            f"[watch] 检测到扩展/配置变更，已重新加载 tools={len(view.tools)} "
             f"skills={len(view.skills)}",
             file=sys.stderr,
         )
         for warning in kernel.warnings:
             print(f"[watch] warning: {warning}", file=sys.stderr)
+        if kernel.restart_required:
+            print(
+                "[watch] restart_required: "
+                + ", ".join(kernel.restart_required),
+                file=sys.stderr,
+            )
 
 
 _CONFIRM_LOCK = threading.Lock()
@@ -320,6 +328,7 @@ ALERT_INTERVAL_S = 600.0
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_~-]*(\.[A-Za-z0-9_~-]+)*$")
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:~-]{0,127}$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_PROMPT_CHARS = 100_000
 BODY_READ_TIMEOUT_S = 10.0
 MAX_HANDLER_THREADS = 64
 STREAM_PING_S = 15.0
@@ -342,6 +351,23 @@ _CHANNEL = re.compile(r"^[a-z][a-z0-9_-]{0,19}$")
 _MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def _parse_bool(value: Any) -> bool | None:
+    """严格解析布尔值：只接受 bool、0/1 与明确的 "true"/"false"。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+        if lowered in {"0", "1"}:
+            return lowered == "1"
+    return None
+
+
 def _notify_target(hook: dict[str, Any]) -> dict[str, str]:
     """取渠道给出的回复位置（引用哪条消息、是否在话题内）；非法值直接忽略。"""
     reply_to = str(hook.get("reply_to") or "").strip()
@@ -358,7 +384,9 @@ def parse_chat_request(data: Any) -> tuple[dict[str, Any] | None, str | None]:
     """解析 /chat 与 /tasks 共用的请求体；返回 ``(参数, 错误)``。"""
     if not isinstance(data, dict):
         return None, "invalid json"
-    prompt = str(data.get("prompt") or "")
+    prompt = str(data.get("prompt") or "").strip()
+    if len(prompt) > MAX_PROMPT_CHARS:
+        return None, "prompt too long"
     session_id = str(data.get("session_id") or "") or None
     if session_id and not _valid_session_id(session_id):
         return None, "invalid session_id"
@@ -766,6 +794,9 @@ class _Handler(BaseHTTPRequestHandler):
             "turns": deps.run_lock.stats(),
             "tasks": {"active": deps.tasks.active_count()},
             "components": deps.supervisor.status(),
+            "restart_required": list(
+                getattr(deps.kernel, "restart_required", []) or []
+            ),
             "models": deps.kernel.provider.status() if hasattr(deps.kernel.provider, "status") else [],
             "tokens_today": deps.kernel.logs.metrics.tokens_today(),
         }
@@ -776,9 +807,13 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             self._json(400, {"error": "invalid json"})
             return
+        approved = _parse_bool(data.get("approved"))
+        if approved is None:
+            self._json(400, {"error": "invalid approved"})
+            return
         token = str(data.get("token") or "")
-        ok = _resolve_confirm(token, bool(data.get("approved")))
-        _LOG.info("/confirm approved=%s ok=%s", bool(data.get("approved")), ok)
+        ok = _resolve_confirm(token, approved)
+        _LOG.info("/confirm approved=%s ok=%s", approved, ok)
         self._json(200 if ok else 404, {"ok": ok})
 
     def _post_command(self, ids: list[str], query: dict[str, str]) -> None:
@@ -1157,7 +1192,9 @@ def _start_cron(
         )
         # 延迟消息在入队时已过门控（指纹已记录），刷出时直投不再判定，
         # 否则会被自己的指纹误判为重复。
-        return _cron_deliver(job, item["text"], auth_token, priority="urgent", gate=None)
+        return _cron_deliver(
+            job, item["text"], auth_token, priority="urgent", pre_admitted=True
+        )
 
     def _tick_hook() -> None:
         cfg = getattr(kernel.config, "commitments", None)
@@ -1172,7 +1209,7 @@ def _start_cron(
             )
         gate.flush_delayed(_flush_delayed)
 
-    cron.register_tick_hook(_tick_hook)
+    cron.register_tick_hook(_tick_hook, background=True)
     set_service(cron)
     cron.start_in_thread()
     supervisor.watch("cron-scheduler", cron.is_running, cron.start_in_thread)
@@ -1325,9 +1362,7 @@ def run_server(
             except (OSError, ValueError):
                 pass
 
-    if deps.tasks.recovered or deps.tasks.pending_delivery:
-        # 渠道可能和服务一起刚启动：稍等再通知被中断的任务、补投没送到的结果
-        threading.Timer(10.0, deps.tasks.notify_recovered).start()
+    recovery_timer = _start_recovery_timer(deps.tasks)
     sd_notify("READY=1")
     exit_code = 0
     try:
@@ -1338,6 +1373,12 @@ def run_server(
         _LOG.exception("HTTP 服务异常退出")
         exit_code = 1
     finally:
+        if recovery_timer is not None:
+            recovery_timer.cancel()
+            if recovery_timer.is_alive() and recovery_timer is not threading.current_thread():
+                recovery_timer.join(timeout=5.0)
+                if recovery_timer.is_alive():
+                    _LOG.warning("恢复通知定时器在停机时仍未结束")
         deps.supervisor.stop()
         if deps.cron is not None:
             deps.cron.stop()
@@ -1349,17 +1390,65 @@ def run_server(
     return exit_code
 
 
+def _start_recovery_timer(
+    tasks: TaskManager, delay_s: float = 10.0
+) -> threading.Timer | None:
+    """稍后通知被中断任务 / 补投未送达结果；返回 daemon Timer 供停机 cancel/join。"""
+    if not (tasks.recovered or tasks.pending_delivery):
+        return None
+    timer = threading.Timer(delay_s, tasks.notify_recovered)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _active_task_ids(tasks: TaskManager) -> list[str]:
+    getter = getattr(tasks, "active_ids", None)
+    if callable(getter):
+        try:
+            return sorted(str(item) for item in getter())
+        except Exception:  # noqa: BLE001 - 停机收尾日志不能因查询失败中断
+            return []
+    counter = getattr(tasks, "active_count", None)
+    if callable(counter):
+        try:
+            count = max(0, int(counter()))
+        except Exception:  # noqa: BLE001
+            return []
+        return [f"task#{index}" for index in range(count)]
+    return []
+
+
 def _drain(kernel: Kernel, tasks: TaskManager, logger: logging.Logger) -> None:
-    """等待在途回合结束；超时后取消剩余回合（它们会补齐中断结果并归档）。"""
+    """等待在途回合与异步任务收尾；总超时后取消剩余工作并记录未完成任务。"""
     deadline = time.monotonic() + DRAIN_TIMEOUT_S
-    while kernel.running_sessions() and time.monotonic() < deadline:
-        time.sleep(0.5)
-    remaining = kernel.running_sessions()
+    while time.monotonic() < deadline:
+        if not kernel.running_sessions() and not _active_task_ids(tasks):
+            break
+        time.sleep(0.2)
+    remaining = list(kernel.running_sessions())
+    remaining_tasks = _active_task_ids(tasks)
     if remaining:
         logger.warning("停机等待超时，取消在途回合 sessions=%s", ",".join(remaining))
         for session_id in remaining:
             kernel.cancel(session_id)
-        tasks.wait_idle(10.0)
+    if remaining_tasks:
+        logger.warning("停机等待超时，取消未结束任务 tasks=%s", ",".join(remaining_tasks))
+        for task_id in remaining_tasks:
+            try:
+                tasks.cancel(task_id)
+            except Exception:  # noqa: BLE001 - 停机收尾尽力而为
+                logger.exception("取消未结束任务失败 task=%s", task_id)
+    if remaining or remaining_tasks:
+        # 取消后给收尾留有限时间（补齐中断结果、落盘/归档），总时长仍有界
+        grace_deadline = time.monotonic() + 10.0
+        while time.monotonic() < grace_deadline:
+            if not kernel.running_sessions() and not _active_task_ids(tasks):
+                break
+            time.sleep(0.2)
+        leftover = _active_task_ids(tasks)
+        if leftover:
+            logger.warning("停机退出时仍有未完成任务 tasks=%s", ",".join(leftover))
 
 
 def _int(value: Any, default: int) -> int:
@@ -1390,4 +1479,6 @@ __all__ = [
     "execute_chat",
     "parse_chat_request",
     "run_server",
+    "_parse_bool",
+    "_start_recovery_timer",
 ]

@@ -68,7 +68,88 @@ _PACKAGE_SCRIPTS = {"test", "lint", "build", "typecheck", "check"}
 _PYTHON_MODULES = {"pytest", "unittest", "mypy", "ruff", "flake8", "pylint", "pyright"}
 _WRAPPERS = {"sudo", "time", "nice", "command", "env", "xargs"}
 _INFO_FLAGS = {"--version", "-v", "--help", "-h", "version", "--collect-only", "--co"}
-_SEGMENT_SPLIT = re.compile(r"(\|\||&&|;|\||\n)")
+# 分段必须尊重引号/转义；单个 &（后台）与 |& 同样会掩盖验证段退出码
+_SEGMENT_SPLIT = re.compile(r"(\|\||&&|\|&|;|\||&|\n)")
+_OPERATORS = frozenset({"||", "&&", "|", "|&", ";", "&", "\n"})
+
+
+def _split_segments(text: str) -> tuple[list[str], list[str]] | None:
+    """按 shell 引号/转义规则分段；词法不确定（未闭合引号/尾随转义）返回 None。"""
+    segments: list[str] = []
+    operators: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    index = 0
+    size = len(text)
+
+    def flush() -> None:
+        segments.append("".join(buf).strip())
+        buf.clear()
+
+    while index < size:
+        ch = text[index]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = ""
+            index += 1
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == "\\" and index + 1 < size:
+                buf.append(text[index + 1])
+                index += 2
+                continue
+            if ch == '"':
+                quote = ""
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            index += 1
+            continue
+        if ch == "\\":
+            if index + 1 >= size:
+                return None
+            buf.append(ch)
+            buf.append(text[index + 1])
+            index += 2
+            continue
+        op = ""
+        if ch == "&":
+            if index + 1 < size and text[index + 1] == "&":
+                op = "&&"
+                index += 2
+            else:
+                op = "&"
+                index += 1
+        elif ch == "|":
+            if index + 1 < size and text[index + 1] == "|":
+                op = "||"
+                index += 2
+            elif index + 1 < size and text[index + 1] == "&":
+                op = "|&"
+                index += 2
+            else:
+                op = "|"
+                index += 1
+        elif ch == ";":
+            op = ";"
+            index += 1
+        elif ch == "\n":
+            op = "\n"
+            index += 1
+        if op:
+            flush()
+            operators.append(op)
+            continue
+        buf.append(ch)
+        index += 1
+    if quote:
+        return None
+    flush()
+    return segments, operators
 
 
 def _segment_argv(segment: str) -> list[str]:
@@ -131,9 +212,10 @@ def is_verification_command(command: str) -> bool:
     text = str(command or "").strip()
     if not text:
         return False
-    parts = _SEGMENT_SPLIT.split(text)
-    segments = parts[0::2]
-    operators = parts[1::2]
+    parsed = _split_segments(text)
+    if parsed is None:
+        return False
+    segments, operators = parsed
     pipefail = "pipefail" in text
     for index, segment in enumerate(segments):
         if not _is_verify_argv(_segment_argv(segment)):
@@ -141,11 +223,11 @@ def is_verification_command(command: str) -> bool:
         # 验证段之后的连接方式决定退出码归谁：
         # - 无后续段：退出码就是验证的；
         # - && 后续：整体 0 意味着验证段为 0；
-        # - ; / || / |（无 pipefail）：退出码被后续命令掩盖，不算。
+        # - ; / || / |（无 pipefail）/ & / |&：退出码被掩盖或后台化，不算。
         following = operators[index] if index < len(operators) else ""
         if following in ("", "&&"):
             return True
-        if following == "|" and pipefail:
+        if following in ("|", "|&") and pipefail:
             return True
         # 本段被掩盖；继续看后面的段是否还有可信的验证
     return False
@@ -189,13 +271,13 @@ def setup(api: ExtensionAPI) -> None:
                     env[name] = ctx.secret(name)
                 except KeyError:
                     return ToolResult.error(
-                        f"未配置密钥: {name}（在 config.toml 的 [secrets] 中添加）"
+                        f"未配置密钥: {name}（写在 secrets.toml 或 env:NAME 引用中）"
                     )
         timeout_s = min(args.timeout_s, MAX_COMMAND_TIMEOUT_S)
         # shell 改文件不经 fs 工具：命令前后 git status 差分补记 file_changes，
         # 否则 sed -i / 重定向改代码后验证闭环看不到改动（防绕过 enforce）。
         root = getattr(ctx.env, "root", None)
-        before = tracking.git_status_snapshot(root)
+        before = await tracking.git_status_snapshot_async(root, ctx.env)
         if env:
             result = await ctx.env.exec(args.command, timeout_s=timeout_s, env=env)
         else:
@@ -205,7 +287,7 @@ def setup(api: ExtensionAPI) -> None:
         details = {"returncode": result.returncode}
         session = getattr(ctx, "session", None)
         changed = tracking.record_git_diff(
-            session, before, tracking.git_status_snapshot(root)
+            session, before, await tracking.git_status_snapshot_async(root, ctx.env)
         )
         if changed:
             details["file_changes"] = changed[:50]

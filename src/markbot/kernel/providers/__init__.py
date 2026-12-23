@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from markbot.kernel.config import Config, resolve_provider_kind, resolve_secret_ref
-from markbot.kernel.model_profile import resolve_model_profile
+from markbot.kernel.model_profile import ModelProfile, resolve_model_profile
 from markbot.kernel.providers.anthropic import AnthropicProvider
 from markbot.kernel.providers.base import (
     ContentRejectedError,
@@ -19,6 +20,8 @@ from markbot.kernel.providers.base import (
     TurnCostEstimate,
     estimate_turn_cost,
     is_context_overflow,
+    parse_float_option,
+    parse_int_option,
     provider_event_fields,
     register_moderation_markers,
     reserve_turn_budget,
@@ -26,6 +29,71 @@ from markbot.kernel.providers.base import (
 from markbot.kernel.providers.echo import EchoProvider, ScriptedProvider
 from markbot.kernel.providers.fallback import FallbackProvider
 from markbot.kernel.providers.openai_compat import OpenAICompatProvider
+
+logger = logging.getLogger("markbot.provider")
+
+# 同一端点缺 key 时按目标 provider 选择环境变量/密钥名；不跨厂商回退
+_PROVIDER_SECRET_ORDER: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY", "MARKBOT_API_KEY"),
+    "openai_compat": ("OPENAI_API_KEY", "MARKBOT_API_KEY"),
+}
+
+
+def _safe_int_option(value: Any, name: str, default: int, *, minimum: int) -> int:
+    try:
+        return parse_int_option(value, name, minimum=minimum)
+    except ProviderError as exc:
+        logger.warning("%s 配置无效，使用默认值 %s: %s", name, default, exc)
+        return default
+
+
+def _safe_float_option(
+    value: Any, name: str, default: float, *, minimum: float
+) -> float:
+    try:
+        return parse_float_option(value, name, minimum=minimum)
+    except ProviderError as exc:
+        logger.warning("%s 配置无效，使用默认值 %s: %s", name, default, exc)
+        return default
+
+
+def _circuit_settings(cfg: Config) -> tuple[int, float]:
+    agent = getattr(cfg, "agent", None)
+    failures = _safe_int_option(
+        getattr(agent, "circuit_failures", 3) or 3,
+        "circuit_failures", 3, minimum=1,
+    )
+    cooldown = _safe_float_option(
+        getattr(agent, "circuit_cooldown_s", 300) or 300,
+        "circuit_cooldown_s", 300.0, minimum=0.0,
+    )
+    return failures, cooldown
+
+
+def _secret_for_kind(kind: str, secrets: Mapping[str, str]) -> str:
+    for name in _PROVIDER_SECRET_ORDER.get(_provider_alias(kind), ()):
+        value = secrets.get(name)
+        if value:
+            return str(value)
+    return ""
+
+
+def _profile_for_kind(cfg: Config, kind: str) -> ModelProfile:
+    """解析目标 provider 的模型能力档案；跨协议角色不继承主模型厂商特有参数。"""
+    try:
+        profile = resolve_model_profile(cfg)
+    except (TypeError, ValueError) as exc:
+        raise ProviderError(f"模型配置无效: {exc}") from exc
+    target = _provider_alias(kind)
+    if _provider_alias(profile.provider) == target:
+        return profile
+    return replace(
+        profile,
+        provider=target,
+        thinking="off",
+        thinking_budget_tokens=0,
+        reasoning_effort="",
+    )
 
 
 def build_provider(cfg: Config, secrets: dict[str, str] | None = None) -> Provider:
@@ -43,17 +111,18 @@ def build_provider(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
             provider, label = _build_fallback(cfg, secrets or cfg.secrets, raw)
         except ProviderError as exc:
             # 备用模型配置错误不影响主模型
-            logging.getLogger("markbot.provider").warning(
+            logger.warning(
                 "备用模型 #%d 配置无效，已忽略: %s", index + 1, exc
             )
             continue
         chain.append((label, provider))
     if len(chain) == 1:
         return primary
+    failure_threshold, cooldown_s = _circuit_settings(cfg)
     return FallbackProvider(
         chain,
-        failure_threshold=int(getattr(cfg.agent, "circuit_failures", 3) or 3),
-        cooldown_s=float(getattr(cfg.agent, "circuit_cooldown_s", 300) or 300),
+        failure_threshold=failure_threshold,
+        cooldown_s=cooldown_s,
     )
 
 
@@ -103,7 +172,8 @@ def build_role_providers(
         role_base = str(raw.get("base_url") or "").strip().rstrip("/")
         endpoint_changed = role_kind != main_kind or bool(role_base and role_base != main_base)
         merged = {
-            "provider": cfg.agent.provider,
+            # 主模型 provider 留空（按模型名自动推断）时，角色沿用主模型协议而不是按角色模型名再猜
+            "provider": cfg.agent.provider or main_kind,
             "base_url": cfg.agent.base_url,
             "api_key": "" if endpoint_changed else cfg.agent.api_key,
         }
@@ -113,15 +183,14 @@ def build_role_providers(
         if endpoint_changed and not raw.get("api_key") and not raw.get("api_key_secret"):
             merged["api_key"] = ""
         if not endpoint_changed and not merged.get("api_key") and not merged.get("api_key_secret"):
-            # 主模型的 key 可能来自 [secrets]（与 _build_primary 的查找顺序一致）
-            for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MARKBOT_API_KEY"):
-                if secrets.get(name):
-                    merged["api_key"] = secrets[name]
-                    break
+            # 主模型 key 可能来自 [secrets]：按目标 provider 选同名密钥，不跨厂商借用
+            found = _secret_for_kind(role_kind, secrets)
+            if found:
+                merged["api_key"] = found
         try:
             provider, _ = _build_fallback(cfg, secrets, merged)
         except ProviderError as exc:
-            logging.getLogger("markbot.provider").warning("模型角色 %s 配置无效，回退主模型: %s", role, exc)
+            logger.warning("模型角色 %s 配置无效，回退主模型: %s", role, exc)
             continue
         if primary is not None and str(role) != "vision":
             provider = wrap_role_provider(str(role), provider, primary, cfg=cfg)
@@ -155,10 +224,16 @@ def wrap_role_provider(
     if isinstance(chain, list) and any(child is primary for _, child in chain):
         return provider
     agent = getattr(cfg, "agent", None)
-    threshold = failure_threshold or int(
-        getattr(agent, "circuit_failures", 3) or 3)
-    cooldown = cooldown_s if cooldown_s is not None else float(
-        getattr(agent, "circuit_cooldown_s", 300) or 300)
+    threshold_default = getattr(agent, "circuit_failures", 3) or 3
+    cooldown_default = getattr(agent, "circuit_cooldown_s", 300) or 300
+    threshold = _safe_int_option(
+        failure_threshold or threshold_default,
+        "circuit_failures", 3, minimum=1,
+    )
+    cooldown = _safe_float_option(
+        cooldown_s if cooldown_s is not None else cooldown_default,
+        "circuit_cooldown_s", 300.0, minimum=0.0,
+    )
     return FallbackProvider(
         [(f"role:{role}:{_label(provider)}", provider),
          (f"primary:{_label(primary)}", primary)],
@@ -198,18 +273,29 @@ def _build_fallback(
         "anthropic" if model.lower().startswith(("claude", "anthropic")) else "openai_compat"
     )
     key = resolve_secret_ref(raw.get("api_key") or "")
+    # 显式 api_key_secret 优先且具有权威性：指定的 secret 缺失时不回落到继承/内联 key
     secret_name = str(raw.get("api_key_secret") or "").strip()
-    if not key and secret_name:
-        key = secrets.get(secret_name, "")
+    if secret_name:
+        key = resolve_secret_ref(secrets.get(secret_name, "") or "")
     agent = cfg.agent
     raw_temperature = raw.get("temperature")
     common = dict(
         api_key=key,
         model=model,
-        max_tokens=int(raw.get("max_tokens") or agent.max_tokens),
-        timeout_s=float(raw.get("request_timeout_s") or agent.request_timeout_s),
-        max_retries=int(raw.get("max_retries", agent.max_retries)),
-        retry_backoff_s=float(raw.get("retry_backoff_s") or agent.retry_backoff_s),
+        max_tokens=parse_int_option(
+            raw.get("max_tokens") or agent.max_tokens, "max_tokens", minimum=1
+        ),
+        timeout_s=parse_float_option(
+            raw.get("request_timeout_s") or agent.request_timeout_s,
+            "request_timeout_s", minimum=0.0,
+        ),
+        max_retries=parse_int_option(
+            raw.get("max_retries", agent.max_retries), "max_retries", minimum=0
+        ),
+        retry_backoff_s=parse_float_option(
+            raw.get("retry_backoff_s") or agent.retry_backoff_s,
+            "retry_backoff_s", minimum=0.0,
+        ),
         temperature=agent.temperature if raw_temperature is None else raw_temperature,
     )
     if not key:
@@ -217,7 +303,8 @@ def _build_fallback(
     # 与 primary 同口径注入 model_profile 参数（prompt_cache/thinking/
     # reasoning/parallel）：此前 role/fallback 构造不传这些，路由升降档
     # 对角色模型不生效、缓存也白白丢掉。raw 里显式写的同名字段优先于 profile。
-    profile = resolve_model_profile(cfg)
+    # 跨协议角色只继承对目标 provider 有效的参数（见 _profile_for_kind）。
+    profile = _profile_for_kind(cfg, kind)
     parallel = raw.get("parallel_tool_calls", raw.get("parallel_tools"))
     parallel = profile.parallel_tool_calls if parallel is None else bool(parallel)
     if kind == "anthropic":
@@ -231,8 +318,10 @@ def _build_fallback(
                 cache == "auto" and "api.anthropic.com" in base_url
             )
         thinking = str(raw.get("thinking") or profile.thinking or "off").strip().lower()
-        budget = int(raw.get("thinking_budget_tokens")
-                     or profile.thinking_budget_tokens or 0)
+        budget = parse_int_option(
+            raw.get("thinking_budget_tokens") or profile.thinking_budget_tokens or 0,
+            "thinking_budget_tokens", minimum=0,
+        )
         max_tokens = int(common["max_tokens"])
         if thinking == "enabled":
             # 角色 max_tokens 可能比主模型小：预算装不下时钳制/关闭，
@@ -282,7 +371,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
         prompt_cache = cache in {"true", "1", "yes", "on"} or (
             cache == "auto" and "api.anthropic.com" in base
         )
-        profile = resolve_model_profile(cfg)
+        profile = _profile_for_kind(cfg, kind)
         return AnthropicProvider(
             prompt_cache=prompt_cache,
             thinking=profile.thinking,
@@ -307,7 +396,7 @@ def _build_primary(cfg: Config, secrets: dict[str, str] | None = None) -> Provid
         if not key:
             raise ProviderError("缺少 api_key（[agent] api_key 或 [secrets] OPENAI_API_KEY）")
         base = cfg.agent.base_url or "https://api.openai.com/v1"
-        profile = resolve_model_profile(cfg)
+        profile = _profile_for_kind(cfg, kind)
         return OpenAICompatProvider(
             api_key=key,
             model=model,

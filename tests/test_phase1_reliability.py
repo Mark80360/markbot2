@@ -758,13 +758,25 @@ def test_plaintext_fallback_key_is_detected():
 
 
 def test_systemd_unit_content():
+    from pathlib import PurePosixPath
+
     from markbot.cli.service import systemd_unit
 
-    unit = systemd_unit(python="/usr/bin/python3", home=Path("/h/.markbot"), workdir=Path("/repo"))
-    assert "ExecStart=/usr/bin/python3 -m markbot gateway run" in unit
+    unit = systemd_unit(
+        python="/usr/bin/python3", home=PurePosixPath("/h/.markbot"),
+        workdir=PurePosixPath("/repo"),
+    )
+    assert 'ExecStart="/usr/bin/python3" -m markbot gateway run' in unit
     assert "Restart=always" in unit
     assert "WatchdogSec=" in unit and "NotifyAccess=all" in unit
-    assert "Environment=MARKBOT_HOME=/h/.markbot" in unit
+    assert 'Environment="MARKBOT_HOME=/h/.markbot"' in unit
+    spaced = systemd_unit(
+        python="/opt/py 3/bin/python", home=PurePosixPath("/h/.mark bot"),
+        workdir=PurePosixPath("/repo with space"),
+    )
+    assert 'WorkingDirectory="/repo with space"' in spaced
+    assert 'Environment="MARKBOT_HOME=/h/.mark bot"' in spaced
+    assert 'ExecStart="/opt/py 3/bin/python" -m markbot gateway run' in spaced
 
 
 def test_windows_task_xml_content(tmp_path):

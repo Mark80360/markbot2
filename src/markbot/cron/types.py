@@ -165,6 +165,10 @@ class CronJobState:
     last_run_at_ms: int | None = None
     last_status: str = ""
     last_error: str = ""
+    # 最近一次结果投递失败的原因（执行本身成功时不把任务标成失败）
+    last_delivery_error: str = ""
+    # 连续失败重试计数（持久化，重启后仍遵守 max_retries；成功/改期/启停时清零）
+    retry_count: int = 0
     history: list[CronRun] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -173,6 +177,8 @@ class CronJobState:
             "last_run_at_ms": self.last_run_at_ms,
             "last_status": self.last_status,
             "last_error": self.last_error,
+            "last_delivery_error": self.last_delivery_error,
+            "retry_count": self.retry_count,
             # 历史里不落 response（正文另存 runs/<job_id>/<run_id>.json），避免 jobs.json 无限膨胀
             "history": [run.to_dict(include_response=False) for run in self.history],
         }
@@ -189,6 +195,8 @@ class CronJobState:
             last_run_at_ms=_opt_int(data.get("last_run_at_ms")),
             last_status=str(data.get("last_status") or ""),
             last_error=str(data.get("last_error") or ""),
+            last_delivery_error=str(data.get("last_delivery_error") or ""),
+            retry_count=max(0, _opt_int(data.get("retry_count")) or 0),
             history=history,
         )
 
@@ -237,6 +245,21 @@ class CronJob:
         )
 
 
+class CronOutcome(str):
+    """``on_job`` 的返回值：仍是字符串（兼容旧回调），附带投递失败信息。
+
+    任务执行与结果投递解耦后，投递失败不会让任务重跑；调度器从
+    ``delivery_error`` 读取原因并写入 job.state.last_delivery_error。
+    """
+
+    delivery_error: str
+
+    def __new__(cls, text: str, delivery_error: str = "") -> CronOutcome:
+        obj = super().__new__(cls, text)
+        obj.delivery_error = delivery_error
+        return obj
+
+
 def _opt_int(value: Any) -> int | None:
     if value is None or value == "":
         return None
@@ -257,6 +280,7 @@ __all__ = [
     "TIPS_MAX_CHARS",
     "CronJob",
     "CronJobState",
+    "CronOutcome",
     "CronPayload",
     "CronRun",
     "CronSchedule",

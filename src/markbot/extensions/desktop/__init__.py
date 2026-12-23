@@ -103,8 +103,49 @@ _INTERPRETERS = frozenset({
 })
 _INLINE_FLAGS = frozenset({
     "-c", "-e", "--eval", "-command", "-encodedcommand", "-enc", "/c", "/k",
-    "-commandwithargs", "--command", "-x", "--execute",
+    "-commandwithargs", "--command", "-x", "--execute", "-m", "-p", "--print",
 })
+_INLINE_PREFIXES = (
+    "-command", "-encodedcommand", "-encoded", "-enc", "--command",
+    "--execute", "--eval", "--print", "-c", "-e", "-m", "-p", "-x", "/c", "/k",
+)
+_INTERPRETER_SHORT_CHARS: dict[str, frozenset[str]] = {
+    "python": frozenset({"c", "m"}),
+    "shell": frozenset({"c"}),
+    "js": frozenset({"e", "p"}),
+    "script": frozenset({"e"}),
+    "php": frozenset({"r"}),
+}
+
+
+def _interpreter_family(stem: str) -> str:
+    if stem in {"python", "python3", "py"} or re.fullmatch(r"python3\.\d+", stem):
+        return "python"
+    if stem in {"bash", "sh", "zsh", "fish"}:
+        return "shell"
+    if stem in {"node", "deno", "bun"}:
+        return "js"
+    if stem in {"ruby", "perl", "osascript"}:
+        return "script"
+    if stem == "php":
+        return "php"
+    return ""
+
+
+def _is_inline_arg(family: str, arg: str) -> bool:
+    low = str(arg or "").strip().lower()
+    if not low:
+        return False
+    if low in _INLINE_FLAGS:
+        return True
+    if any(low.startswith(prefix) for prefix in _INLINE_PREFIXES):
+        return True
+    # 组合短参数（如 python -Bc '...'、bash -lc '...'）：单个 - 开头且命中内联字母
+    if low.startswith("-") and not low.startswith("--") and len(low) > 1:
+        chars = _INTERPRETER_SHORT_CHARS.get(family, frozenset())
+        if any(ch in low[1:] for ch in chars):
+            return True
+    return False
 _SENSITIVE_ARG = re.compile(
     r"(?i)(password|passwd|secret|token|api[-_]?key|credential)\s*[:=]"
 )
@@ -117,8 +158,9 @@ def launch_denial(program: str, args: list[str], secret_values: Any = ()) -> str
     if not stem or "://" in str(program) or any(ch in str(program) for ch in ";|&`$<>\n"):
         return f"程序名不合法: {program!r}（只允许程序名或可执行文件路径）"
     if stem in _INTERPRETERS:
+        family = _interpreter_family(stem)
         for arg in args:
-            if str(arg).strip().lower() in _INLINE_FLAGS:
+            if _is_inline_arg(family, str(arg)):
                 return (
                     f"不允许用 {stem} 的内联代码参数启动（{arg}）；"
                     "请把代码写成文件后以脚本路径启动，或用 run_command"
@@ -364,6 +406,9 @@ def setup(api: ExtensionAPI) -> None:
         reason = app_denial(settings, window.title, window.process)
         if reason:
             return ToolResult.error(reason, denied=True)
+        denied = await _guard(ctx, f"切换到窗口 {window.title}")
+        if denied:
+            return denied
         await asyncio.to_thread(backends.focus_window, window.handle)
         return await _after(ctx, f"已切换到窗口: {window.title}", True)
 
@@ -491,13 +536,13 @@ def setup(api: ExtensionAPI) -> None:
         denial = launch_denial(args.program, list(args.args), secret_values)
         if denial:
             return ToolResult.error(denial, denied=True)
-        if not backends.has_display():
-            return ToolResult.error("这台机器没有图形界面，无法启动桌面程序")
+        denied = await _guard(ctx, f"启动程序 {args.program}")
+        if denied:
+            return denied
         try:
             pid = await asyncio.to_thread(backends.launch, args.program, list(args.args))
         except (OSError, ValueError) as exc:
             return ToolResult.error(f"启动失败: {exc}")
-        _state(ctx).approved = _state(ctx).approved or settings.confirm == "none"
         return await _after(ctx, f"已启动 {args.program}" + (f"（pid {pid}）" if pid else ""), True, args.wait_s)
 
     async def desktop_wait(ctx: Any, args: WaitIn) -> ToolResult:

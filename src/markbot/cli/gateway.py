@@ -253,18 +253,66 @@ def _entry_alive(entry: dict[str, Any]) -> bool:
 SERVER_STOP_TIMEOUT_S = 75.0
 
 
+def _parse_home(argv: list[str]) -> tuple[Path, list[str]]:
+    """解析可选的 ``--home DIR`` / ``--home=DIR``，返回 (home, 其余参数)。"""
+    home = markbot_home()
+    rest: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--home":
+            if index + 1 >= len(argv):
+                raise ValueError("--home 需要一个目录")
+            home = Path(argv[index + 1]).expanduser()
+            index += 2
+            continue
+        if token.startswith("--home="):
+            value = token.split("=", 1)[1].strip()
+            if not value:
+                raise ValueError("--home 需要一个目录")
+            home = Path(value).expanduser()
+            index += 1
+            continue
+        rest.append(token)
+        index += 1
+    return home, rest
+
+
+def _home_or_error(argv: list[str]) -> tuple[Path, list[str]] | None:
+    try:
+        return _parse_home(argv)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
 def _kill_tree(pid: int, timeout_s: float = 5.0) -> None:
     if pid <= 0:
         return
     if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except OSError:
-            pass
+        # 先尝试不带 /F 的关闭并等待；超时才强制结束进程树，避免直接 /F
+        # 把 supervisor/serve 的优雅停机（等在途回合收尾）也绕过。
+        def _taskkill(*, force: bool) -> None:
+            cmd = ["taskkill", "/PID", str(pid), "/T"] + (["/F"] if force else [])
+            try:
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except OSError:
+                pass
+
+        if not _is_alive(pid):
+            return
+        _taskkill(force=False)
+        deadline = time.time() + max(0.0, timeout_s)
+        while time.time() < deadline:
+            if not _is_alive(pid):
+                return
+            time.sleep(0.25)
+        if _is_alive(pid):
+            _taskkill(force=True)
         return
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -306,12 +354,17 @@ else:
 """
 
 
-def _spawn(target: list[str], log_file: Path) -> subprocess.Popen:
+def _spawn(
+    target: list[str], log_file: Path, *, home: Path | None = None
+) -> subprocess.Popen:
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
-    env.setdefault("MARKBOT_HOME", str(markbot_home()))
+    if home is not None:
+        env["MARKBOT_HOME"] = str(home)
+    else:
+        env.setdefault("MARKBOT_HOME", str(markbot_home()))
     args = [sys.executable, "-c", _LAUNCHER, str(log_file), *target]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -426,10 +479,10 @@ def _fail(home: Path, message: str) -> int:
     return 1
 
 
-def _secret_policy_error() -> str | None:
+def _secret_policy_error(home: Path | None = None) -> str | None:
     """serve 子进程启动前先做明文密钥检查，直接给出可读的错误而不是只留日志尾巴。"""
     try:
-        cfg = load_config()
+        cfg = load_config(home=home) if home is not None else load_config()
         enforce_secret_policy(cfg)
     except PlaintextSecretsError as exc:
         return str(exc)
@@ -450,17 +503,20 @@ def _start_lock(home: Path):
 
 
 def start(argv: list[str]) -> int:
-    home = markbot_home()
+    parsed = _home_or_error(argv)
+    if parsed is None:
+        return 2
+    home, rest = parsed
     try:
         with _start_lock(home):
-            return _start_locked(argv, home)
+            return _start_locked(rest, home)
     except TimeoutError:
         print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
         return 1
 
 
 def _start_locked(argv: list[str], home: Path) -> int:
-    blocked = _secret_policy_error()
+    blocked = _secret_policy_error(home)
     if blocked:
         print(f"error: {blocked}", file=sys.stderr)
         return 2
@@ -485,6 +541,7 @@ def _start_locked(argv: list[str], home: Path) -> int:
     server = _spawn(
         ["-m", "markbot", "serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
         log_file,
+        home=home,
     )
     health = _wait_health(server)
     if health is None:
@@ -496,7 +553,7 @@ def _start_locked(argv: list[str], home: Path) -> int:
 
     channels: dict[str, subprocess.Popen] = {}
     for name, script in scripts.items():
-        channel = _spawn([str(script)], log_file)
+        channel = _spawn([str(script)], log_file, home=home)
         time.sleep(1.0)
         if channel.poll() is not None:
             for started in channels.values():
@@ -545,13 +602,18 @@ MAX_RESTART_BACKOFF_S = 300.0
 STABLE_AFTER_S = 600.0
 
 
-def _spawn_child(target: list[str], log_file: Path) -> subprocess.Popen:
+def _spawn_child(
+    target: list[str], log_file: Path, *, home: Path | None = None
+) -> subprocess.Popen:
     """前台守护模式的子进程：不脱离父进程（父进程被 systemd/计划任务停止时一起结束）。"""
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
-    env.setdefault("MARKBOT_HOME", str(markbot_home()))
+    if home is not None:
+        env["MARKBOT_HOME"] = str(home)
+    else:
+        env.setdefault("MARKBOT_HOME", str(markbot_home()))
     args = [sys.executable, "-c", _LAUNCHER, str(log_file), *target]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -583,17 +645,20 @@ def run(argv: list[str]) -> int:
     收到 SIGTERM / Ctrl-C 时先停渠道再停 serve（serve 会优雅停机）。
     全程持有 start 文件锁，与并发的 gateway start 互斥。
     """
-    home = markbot_home()
+    parsed = _home_or_error(argv)
+    if parsed is None:
+        return 2
+    home, rest = parsed
     try:
         with _start_lock(home):
-            return _run_locked(argv, home)
+            return _run_locked(rest, home)
     except TimeoutError:
         print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
         return 1
 
 
 def _run_locked(argv: list[str], home: Path) -> int:
-    blocked = _secret_policy_error()
+    blocked = _secret_policy_error(home)
     if blocked:
         print(f"error: {blocked}", file=sys.stderr)
         return 2
@@ -677,7 +742,7 @@ def _run_locked(argv: list[str], home: Path) -> int:
                     continue
                 if child.name != "server" and _health() is None:
                     continue  # 渠道依赖 serve：等 serve 就绪
-                child.proc = _spawn_child(child.target, log_file)
+                child.proc = _spawn_child(child.target, log_file, home=home)
                 child.identity = _process_identity(child.proc.pid)
                 child.started_at = now
                 log_line(home, f"启动 {child.name} pid={child.proc.pid}")
@@ -716,7 +781,10 @@ def _terminate(proc: subprocess.Popen, timeout_s: float = 75.0) -> None:
 
 
 def stop(argv: list[str]) -> int:
-    home = markbot_home()
+    parsed = _home_or_error(argv)
+    if parsed is None:
+        return 2
+    home, _rest = parsed
     state = _read_state(home)
     if not state:
         print("gateway 未运行。")
@@ -729,7 +797,7 @@ def stop(argv: list[str]) -> int:
         # 前台守护模式：通知守护进程退出，由它按顺序停止子进程
         log_line(home, "=== gateway stop (supervisor) ===")
         if os.name == "nt":
-            _kill_tree(supervisor)
+            _kill_tree(supervisor, timeout_s=SERVER_STOP_TIMEOUT_S)
         else:
             try:
                 os.kill(supervisor, signal.SIGTERM)
@@ -771,14 +839,21 @@ def stop(argv: list[str]) -> int:
 
 
 def restart(argv: list[str]) -> int:
-    if _read_state(markbot_home()):
-        stop([])
+    parsed = _home_or_error(argv)
+    if parsed is None:
+        return 2
+    home, rest = parsed
+    if _read_state(home):
+        stop(["--home", str(home)])
         time.sleep(1.0)
-    return start(argv)
+    return start(["--home", str(home), *rest])
 
 
 def status(argv: list[str]) -> int:
-    home = markbot_home()
+    parsed = _home_or_error(argv)
+    if parsed is None:
+        return 2
+    home, _rest = parsed
     state = _read_state(home)
     if not state:
         print("gateway 未运行。")

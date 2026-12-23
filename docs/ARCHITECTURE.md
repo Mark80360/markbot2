@@ -130,6 +130,33 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
   免打扰时段内 normal/low 延迟投递（延迟队列由 cron tick 刷出，
   渠道侧复用 outbox `next_at`），`urgent` 穿透。cron 结果、失败
   告警、异步任务主动推送、commitments 提醒统一过门控。
+- 通知/异步任务可靠性（2026-12-23）：`NotifyGate` SQLite 连接配置
+  `busy_timeout` 与 WAL，`admit` 用 `BEGIN IMMEDIATE` 短事务原子占位；
+  配置布尔严格解析（`"false"/"0"/"no"` 为假）；门控不可用时 fail-closed
+  拒绝直投；延迟队列单条失败按指数退避，达到上限进入死信。`TaskManager`
+  幂等指纹覆盖会话/项目/授权/渠道/回复目标并随记录持久化（保留期重启后
+  仍可识别）；轮询/游标越过 done 不隐式 ack，仅 `POST /tasks/<id>/ack`
+  或推送成功置 `delivered`；补投窗口可配置、每任务单 Timer 去重，失败走
+  异步退避重试。
+- 配置热重载与请求入口（2026-12-23）：运行时监视 `<home>/config.toml` 与
+  `secrets.toml`；`Kernel.reload_from_disk()` 先完整构建新配置/provider/
+  运行时再提交，非法配置保持旧运行时；测试/评测注入 provider 或服务装配期
+  固定的配置项（cron/notify/logging/ui/并发上限/记忆空闲循环）变化时在
+  `/health` 与运行日志标记 `restart_required`。`POST /confirm` 严格解析
+  `approved`（布尔、0/1、`"true"/"false"`）；空/超长 prompt 在请求入口拒绝。
+- 调度/整理/备份/扩展加固（2026-12-23 复核）：cron 满载/空闲按秒级退避且
+  并发满日志只打一次，超时显式取消并释放槽位/claim（旧执行收尾前同 job 不重入），
+  重试计数随 job 持久化，misfire skip 写 history/last_run，启停重算 `at` 时间，
+  停机取消剩余任务并记录超时。consolidator 逐候选隔离失败、候选带来源会话过滤、
+  prompt 扣除附加块并预留输出、毒丸/诊断写失败不崩整轮。backup 用 SQLite 在线
+  backup API 含 WAL 快照、单次读取同一 bytes 写 tar 与 manifest、VERSION 原子写；
+  `secrets migrate` 两阶段失败回滚。shell 验证分段尊重引号/转义并覆盖单个 `&`、
+  `|&`，git 跟踪快照走 `ctx.env.exec_argv/exec`；agents 只在绑定阶段按签名决定是否
+  传 `role`、semaphore 引用计数清理、researcher 加 `web_search`；MCP 关停取消
+  pending tasks 并在超时记日志、配置数值非法回落默认；web `_get` 去重目标校验；
+  systemd unit 字段引号化且缺 `systemctl` 时 `--dry-run` 仍成功；`config` 支持
+  `--flag=value` 并把 `--home` 传给重启；Windows 停机先优雅关闭再兜底 `/F`；
+  kernel 未知工具默认串行、摘要按段安全截断且失败记日志、redact delete 后重建内存投影。
 - Commitments（`cron/commitments.py`）：承诺/待办 SQLite 表
   （标题/到期/状态/来源/优先级），`commitments` 工具
   add/list/complete/cancel（声明 `ui` 能力）；到期检查复用 cron

@@ -520,10 +520,7 @@ def setup(api: ExtensionAPI) -> None:
             reason, whitelisted = await check_target(current, config)
             if reason:
                 return ToolResult.error(reason, denied=True)
-            # 发请求前二次解析校验（见模块 docstring：不固定 IP 的替代防线）
-            reason, whitelisted = await check_target(current, config)
-            if reason:
-                return ToolResult.error(reason, denied=True)
+            # 发请求前 check_target 已做完解析与校验；不要重复解析（P2-12）
             verify = args.verify_tls or not whitelisted
             kwargs = _client_kwargs(config, args.timeout_s, verify, proxy=proxy)
             async with httpx.AsyncClient(**kwargs) as client:

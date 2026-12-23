@@ -149,6 +149,18 @@ def test_sanitize_keeps_code_untouched(channel_path):
     assert "```\n<a>\n```" in out
 
 
+def test_sanitize_keeps_remote_images_and_drops_local_paths(channel_path, tmp_path):
+    common = importlib.import_module("weixin_common")
+    remote = "![图](https://example.com/a.png)"
+    out = common.sanitize_weixin_markdown(f"远程 {remote}")
+    assert remote in out
+    picture = tmp_path / "local.png"
+    picture.write_bytes(b"png")
+    local_out = common.sanitize_weixin_markdown(f"本地 ![图]({picture})")
+    assert str(picture) not in local_out
+    assert "![" not in local_out
+
+
 def test_local_media_extraction_skips_code(channel_path, tmp_path):
     common = importlib.import_module("weixin_common")
     picture = tmp_path / "shot.png"

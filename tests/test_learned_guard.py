@@ -303,6 +303,18 @@ def test_watcher_ignores_hot_reloaded_learned_paths(make_kernel, home):
     assert _runtime_fingerprint(kernel) != before
 
 
+def test_watcher_fingerprint_tracks_config_toml(make_kernel, home):
+    from markbot.server.http import _runtime_fingerprint
+
+    kernel = make_kernel()
+    before = _runtime_fingerprint(kernel)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(
+        '[notify]\nenabled = "false"\n', encoding="utf-8"
+    )
+    assert _runtime_fingerprint(kernel) != before
+
+
 @pytest.mark.skipif(os.name != "posix", reason="路径语义按 POSIX 编写")
 def test_guard_build_dedupes_and_resolves(tmp_path):
     guard = PathGuard.build(tmp_path, home=tmp_path / "h", extra_writable=[tmp_path / "h" / "workspace"])

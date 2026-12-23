@@ -485,7 +485,7 @@ def test_config_restart_plan_external_and_gateway(tmp_path, monkeypatch):
         config_cmd.gateway_cli, "restart", lambda argv: called.append(argv) or 0
     )
     assert config_cmd._finish_restart(home, force=True, no_restart=False) == 0
-    assert called == [[]]
+    assert called == [["--home", str(home)]]
 
 
 def test_config_errors_and_non_interactive(tmp_path, monkeypatch, capsys):

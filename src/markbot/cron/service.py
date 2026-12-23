@@ -54,6 +54,14 @@ RUNS_KEEP = 20
 RUNS_MAX_AGE_S = 30 * 24 * 3600
 # 同 job 已在另一进程执行时，本进程多久后再试（避免每轮 tick 空转）
 CLAIM_RETRY_S = 30.0
+# 同步 tick 钩子最多占用调度线程这么久；超时后转入后台继续，不再阻塞调度
+TICK_HOOK_TIMEOUT_S = 0.25
+# 满载/无到期任务时的最小调度间隔（秒）：避免 20Hz 空转与重复日志
+SCHEDULER_MIN_IDLE_S = 1.0
+# 后台 tick 钩子的最小触发间隔（秒），避免热路径反复重跑
+BACKGROUND_TICK_HOOK_MIN_INTERVAL_S = 1.0
+# 停机时等待取消任务收尾的最长时间（秒）
+SHUTDOWN_CANCEL_S = 1.0
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _NOTIFY_KEYS = ("url", "chat_id", "reply_to", "reply_in_thread")
 
@@ -102,6 +110,42 @@ class CronError(ValueError):
 
 class CronStoreError(CronError):
     """任务文件不可读。"""
+
+
+class _TickHookWorker:
+    """后台 tick 钩子：触发立即返回，重叠触发合并为至多一次补跑。"""
+
+    def __init__(self, hook: Callable[[], None], name: str) -> None:
+        self.hook = hook
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def trigger(self) -> None:
+        self._wake.set()
+
+    def stop(self, *, timeout: float = 0.5) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if not self._wake.wait(timeout=1.0):
+                continue
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            try:
+                self.hook()
+            except Exception:  # 钩子失败不拖垮 worker，也不影响后续 tick
+                logger.exception("cron tick 后台钩子执行失败")
 
 
 def resolve_timezone(name: str | None):
@@ -171,8 +215,12 @@ class CronService:
         self.lock_timeout_s = max(0.05, float(lock_timeout_s))
         self._inflight: dict[str, asyncio.Task[CronRun]] = {}
         self._executing: set[str] = set()
+        # 超时取消后仍在收尾的旧执行：槽位立即释放，但同一 job 不重叠重入
+        self._abandoned: dict[str, asyncio.Task[Any]] = {}
+        # 跨进程 claim 冲突后的短期退避（内存策略：重启/改期/启停/手动触发时重置）
         self._blocked_until: dict[str, float] = {}
-        self._retries: dict[str, int] = {}
+        self._full_logged = False
+        self._last_background_hook_at = 0.0
 
         self._lock = threading.RLock()
         self._running = False
@@ -182,6 +230,9 @@ class CronService:
         self._wake: asyncio.Event | None = None
         # 任务文件持续读不出来时线程还活着，但业务已经停摆：健康检查要能看见
         self._tick_hooks: list[Callable[[], None]] = []
+        self._background_hooks: dict[Callable[[], None], _TickHookWorker | None] = {}
+        self._hook_threads: dict[Callable[[], None], threading.Thread] = {}
+        self._hook_lock = threading.Lock()
         self._load_failures = 0
         self._last_load_error = ""
         self._last_scan_ok: float | None = None
@@ -439,7 +490,9 @@ class CronService:
                 job.state.next_run_at_ms = next_run
                 job.enabled = next_run is not None
             job.updated_at_ms = now
+            job.state.retry_count = 0
             self._save(jobs)
+        self._blocked_until.pop(job_id, None)
         self.wake()
         logger.info("更新定时任务 id=%s", job_id)
         return job
@@ -473,6 +526,7 @@ class CronService:
             if len(kept) == len(jobs):
                 return False
             self._save(kept)
+        self._blocked_until.pop(job_id, None)
         self.wake()
         logger.info("删除定时任务 id=%s", job_id)
         return True
@@ -486,9 +540,19 @@ class CronService:
                 raise CronError(f"找不到定时任务: {job_id}")
             job.enabled = bool(enabled)
             job.updated_at_ms = now
-            if job.enabled and job.state.next_run_at_ms is None:
-                job.state.next_run_at_ms = self._initial_next(job.schedule, now)
+            job.state.retry_count = 0
+            if job.enabled:
+                if job.schedule.kind == "at":
+                    # 重新启用时按原定时刻重算：已过期的 at 任务明确拒绝，
+                    # 不能留着过去的 next_run 被当成到期任务反复触发。
+                    next_run = self._initial_next(job.schedule, now)
+                    if next_run is None or next_run <= now:
+                        raise CronError("at 时间已经过去")
+                    job.state.next_run_at_ms = next_run
+                elif job.state.next_run_at_ms is None:
+                    job.state.next_run_at_ms = self._initial_next(job.schedule, now)
             self._save(jobs)
+        self._blocked_until.pop(job_id, None)
         self.wake()
         logger.info("%s定时任务 id=%s", "启用" if enabled else "停用", job_id)
         return job
@@ -503,8 +567,10 @@ class CronService:
                 raise CronError(f"找不到定时任务: {job_id}")
             job.enabled = True
             job.state.next_run_at_ms = now
+            job.state.retry_count = 0
             job.updated_at_ms = now
             self._save(jobs)
+        self._blocked_until.pop(job_id, None)
         self.wake()
         return job
 
@@ -568,29 +634,89 @@ class CronService:
         self._stop_requested = True
         self._running = False
         self._notify_loop()
+        with self._hook_lock:
+            workers = [w for w in self._background_hooks.values() if w is not None]
+        for worker in workers:
+            worker.stop()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.warning(
+                    "定时任务调度线程停机超时（%.1fs），仍有任务未收尾", timeout
+                )
         self._thread = None
 
     def wake(self) -> None:
         self._notify_loop()
 
-    def register_tick_hook(self, hook: Callable[[], None]) -> None:
+    def register_tick_hook(
+        self, hook: Callable[[], None], *, background: bool = False
+    ) -> None:
         """登记调度 tick 钩子（commitments 到期检查、延迟通知刷出）。
 
-        复用 cron 调度循环，不另起调度器；钩子在调度线程里同步执行，
-        应快速返回（投递类工作自行控制超时），异常只记日志不拖垮调度。
+        复用 cron 调度循环，不另起调度器。同步钩子最多占用调度线程
+        ``TICK_HOOK_TIMEOUT_S``，异常只记日志不拖垮调度；带外部 HTTP/IO 的
+        钩子声明 ``background=True``，由独立 worker 合并触发执行，调度
+        循环只做非阻塞唤醒。
         """
+        if background:
+            if hook not in self._background_hooks:
+                self._background_hooks[hook] = None
+            if hook in self._tick_hooks:
+                self._tick_hooks.remove(hook)
+            return
+        with self._hook_lock:
+            worker = self._background_hooks.pop(hook, None)
+        if worker is not None:
+            worker.stop()
         if hook not in self._tick_hooks:
             self._tick_hooks.append(hook)
 
+    def _call_tick_hook(self, hook: Callable[[], None]) -> None:
+        try:
+            hook()
+        except Exception:  # 钩子失败不拖垮调度
+            logger.exception("cron tick 钩子执行失败")
+        finally:
+            with self._hook_lock:
+                if self._hook_threads.get(hook) is threading.current_thread():
+                    self._hook_threads.pop(hook, None)
+
+    def _run_sync_tick_hook(self, hook: Callable[[], None]) -> None:
+        with self._hook_lock:
+            previous = self._hook_threads.get(hook)
+            if previous is not None and previous.is_alive():
+                logger.warning("cron tick 钩子上次执行尚未结束，跳过本轮")
+                return
+            thread = threading.Thread(
+                target=self._call_tick_hook,
+                args=(hook,),
+                name="cron-tick-hook",
+                daemon=True,
+            )
+            self._hook_threads[hook] = thread
+            thread.start()
+        thread.join(timeout=TICK_HOOK_TIMEOUT_S)
+        if thread.is_alive():
+            logger.warning(
+                "cron tick 钩子执行超过 %.2fs，已转入后台继续", TICK_HOOK_TIMEOUT_S
+            )
+
     def _run_tick_hooks(self) -> None:
         for hook in list(self._tick_hooks):
-            try:
-                hook()
-            except Exception:  # 钩子失败不拖垮调度
-                logger.exception("cron tick 钩子执行失败")
+            self._run_sync_tick_hook(hook)
+        now = time.monotonic()
+        if now - self._last_background_hook_at < BACKGROUND_TICK_HOOK_MIN_INTERVAL_S:
+            return
+        self._last_background_hook_at = now
+        for hook in list(self._background_hooks):
+            with self._hook_lock:
+                worker = self._background_hooks.get(hook)
+                if worker is None or not worker.alive:
+                    worker = _TickHookWorker(hook, "cron-tick-worker")
+                    self._background_hooks[hook] = worker
+            worker.trigger()
 
     def _notify_loop(self) -> None:
         loop = self._loop
@@ -639,12 +765,35 @@ class CronService:
                 except Exception:
                     logger.exception("定时任务执行异常")
         finally:
+            pending = [
+                task
+                for task in [*self._inflight.values(), *self._abandoned.values()]
+                if not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=SHUTDOWN_CANCEL_S,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "停机时仍有 %d 个定时任务未收尾",
+                        sum(1 for task in pending if not task.done()),
+                    )
+                except asyncio.CancelledError:
+                    pass
             logger.info("定时任务调度器已停止")
             self._loop = None
             self._wake = None
 
     def _resume_jobs(self) -> None:
         now = now_ms()
+        # 跨进程 claim 退避是进程内策略：重启后按持久化的 next_run/retry_count 恢复，
+        # 不保留旧进程里的 blocked 状态。
+        self._blocked_until.clear()
         self._prune_runs()
         with self._store_lock():
             jobs = self._load()
@@ -684,8 +833,20 @@ class CronService:
             job.state.last_error = str(exc)
         if job.state.next_run_at_ms is None:
             job.enabled = False
+        job.state.retry_count = 0
+        job.state.last_run_at_ms = now
         job.state.last_status = "skipped"
         job.state.last_error = f"停机期间错过触发（逾期 {int(overdue_s)}s），已按 {self.misfire_policy} 策略跳过"
+        record = CronRun(
+            run_id=new_run_id(),
+            started_at_ms=now,
+            finished_at_ms=now,
+            status="skipped",
+            error=job.state.last_error,
+        )
+        job.state.history.append(record)
+        job.state.history.sort(key=lambda item: item.started_at_ms, reverse=True)
+        del job.state.history[max(self.max_history, self.alert_after_failures) :]
         logger.warning("定时任务错过触发已跳过 id=%s 逾期=%ds", job.id, int(overdue_s))
         return True
 
@@ -694,6 +855,10 @@ class CronService:
         with self._lock:
             jobs = self._load()
         now_s = time.time()
+        idle_floor = max(0.05, min(self.max_delay_s, SCHEDULER_MIN_IDLE_S))
+        if len(self._inflight) >= self.max_concurrent:
+            # 满载：等槽位释放（_job_done 会 wake）或秒级退避，不能 20Hz 空转
+            return idle_floor
         upcoming = [
             job.state.next_run_at_ms
             for job in jobs
@@ -708,6 +873,9 @@ class CronService:
                 return max(0.05, min(self.max_delay_s, min(waits)))
             return self.max_delay_s
         remaining = min(upcoming) - now
+        if remaining <= 0:
+            # 有可执行到期任务：执行后若仍满载，下一轮按秒级退避
+            return idle_floor
         return max(0.05, min(self.max_delay_s, remaining / 1000))
 
     async def _tick(self) -> None:
@@ -728,9 +896,15 @@ class CronService:
                 and self._blocked_until.get(job.id, 0.0) <= time.time()
             ]
         self._run_tick_hooks()
+        if due and len(self._inflight) >= self.max_concurrent:
+            if not self._full_logged:
+                logger.info("定时任务并发已满，稍后执行")
+                self._full_logged = True
+        else:
+            if not due:
+                self._full_logged = False
         for job in sorted(due, key=lambda item: item.state.next_run_at_ms or 0):
             if len(self._inflight) >= self.max_concurrent:
-                logger.info("定时任务并发已满，稍后执行 id=%s", job.id)
                 break
             task = asyncio.create_task(self._execute(job), name=f"cron-{job.id}")
             self._inflight[job.id] = task
@@ -738,6 +912,7 @@ class CronService:
 
     def _job_done(self, job_id: str) -> None:
         self._inflight.pop(job_id, None)
+        self._full_logged = False
         wake = self._wake
         if wake is not None:
             wake.set()
@@ -782,7 +957,42 @@ class CronService:
         finally:
             os.close(fd)
 
+    def _track_abandoned(self, job_id: str, task: asyncio.Future[Any]) -> None:
+        """登记超时取消后仍在收尾的旧执行：槽位/claim 已释放，同 job 暂不重入。"""
+        self._abandoned[job_id] = task
+        self._blocked_until[job_id] = time.time() + CLAIM_RETRY_S
+
+        def done(fut: asyncio.Future[Any]) -> None:
+            try:
+                if not fut.cancelled():
+                    exc = fut.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "超时取消的定时任务收尾异常 id=%s error=%s",
+                            job_id,
+                            redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                        )
+            except BaseException:  # noqa: BLE001 - 回调不能抛出
+                pass
+            if self._abandoned.get(job_id) is fut:
+                self._abandoned.pop(job_id, None)
+                self._blocked_until.pop(job_id, None)
+                wake = self._wake
+                if wake is not None:
+                    wake.set()
+
+        task.add_done_callback(done)
+
     async def _execute(self, job: CronJob) -> CronRun:
+        prior = self._abandoned.get(job.id)
+        if prior is not None and not prior.done():
+            self._blocked_until[job.id] = time.time() + CLAIM_RETRY_S
+            logger.info("定时任务上一轮超时执行仍在收尾，稍后重试 id=%s", job.id)
+            now = now_ms()
+            return CronRun(
+                run_id=new_run_id(), started_at_ms=now, finished_at_ms=now,
+                status="skipped", error="上一轮超时任务仍在收尾，未重复触发",
+            )
         claim = self._claim_job(job.id)
         if claim is None:
             self._blocked_until[job.id] = time.time() + CLAIM_RETRY_S
@@ -806,16 +1016,36 @@ class CronService:
         started = now_ms()
         status = "ok"
         error = ""
-        response = ""
+        response: str = ""
+        delivery_error = ""
+        job_task: asyncio.Future[Any] | None = None
         try:
             if self.job_timeout_s > 0:
-                response = await asyncio.wait_for(self.on_job(job), timeout=self.job_timeout_s)
+                job_task = asyncio.ensure_future(self.on_job(job))
+                try:
+                    # shield：超时由这里显式 cancel 并登记收尾，不让 wait_for 无限
+                    # 等待 runner 的线程收尾而占住并发槽/claim。
+                    raw = await asyncio.wait_for(
+                        asyncio.shield(job_task), timeout=self.job_timeout_s
+                    )
+                except TimeoutError:
+                    job_task.cancel()
+                    self._track_abandoned(job.id, job_task)
+                    status = "error"
+                    error = f"执行超时（超过 {int(self.job_timeout_s)}s），已取消"
+                    logger.warning("定时任务超时 id=%s", job.id)
+                else:
+                    response = str(raw or "")
+                    delivery_error = str(getattr(raw, "delivery_error", "") or "")
             else:
-                response = await self.on_job(job)
-        except TimeoutError:
-            status = "error"
-            error = f"执行超时（超过 {int(self.job_timeout_s)}s），已取消"
-            logger.warning("定时任务超时 id=%s", job.id)
+                raw = await self.on_job(job)
+                response = str(raw or "")
+                delivery_error = str(getattr(raw, "delivery_error", "") or "")
+        except asyncio.CancelledError:
+            if job_task is not None and not job_task.done():
+                job_task.cancel()
+                self._track_abandoned(job.id, job_task)
+            raise
         except Exception as exc:
             status = "error"
             error = f"{type(exc).__name__}: {exc}"
@@ -827,7 +1057,7 @@ class CronService:
             finished_at_ms=finished,
             status=status,
             error=error,
-            response=response or "",
+            response=response,
         )
         failures = 0
         with self._store_lock():
@@ -847,6 +1077,7 @@ class CronService:
                     fresh.state.last_run_at_ms = started
                     fresh.state.last_status = status
                     fresh.state.last_error = error
+                    fresh.state.last_delivery_error = delivery_error
                 if all(item.run_id != record.run_id for item in fresh.state.history):
                     fresh.state.history.append(record)
                     fresh.state.history.sort(
@@ -854,26 +1085,28 @@ class CronService:
                     )
                 del fresh.state.history[max(self.max_history, self.alert_after_failures) :]
                 retry = (
-                    status == "error" and self._retries.get(job.id, 0) < self.max_retries
+                    status == "error"
+                    and int(getattr(fresh.state, "retry_count", 0) or 0) < self.max_retries
                 )
                 if status == "ok":
-                    self._retries.pop(job.id, None)
+                    fresh.state.retry_count = 0
                 if superseded or rescheduled:
-                    pass  # 下次时间已被更新的决定接管，不回退
+                    fresh.state.retry_count = 0
+                    # 下次时间已被更新的决定接管，不回退
                 elif retry:
-                    # 失败重试：退避后再跑一次，不等下一个周期
-                    self._retries[job.id] = self._retries.get(job.id, 0) + 1
+                    # 失败重试：退避后再跑一次，不等下一个周期（计数持久化，重启不忘）
+                    fresh.state.retry_count = int(fresh.state.retry_count or 0) + 1
                     fresh.state.next_run_at_ms = finished + int(self.retry_backoff_s * 1000)
                     logger.info(
                         "定时任务将重试 id=%s 第 %d/%d 次 %ds 后",
-                        job.id, self._retries[job.id], self.max_retries,
+                        job.id, fresh.state.retry_count, self.max_retries,
                         int(self.retry_backoff_s),
                     )
                 elif fresh.delete_after_run:
                     jobs.remove(fresh)
                     fresh = None
                 else:
-                    self._retries.pop(job.id, None)
+                    fresh.state.retry_count = 0
                     try:
                         next_run = self._next_after_run(fresh.schedule, finished)
                     except CronError as exc:

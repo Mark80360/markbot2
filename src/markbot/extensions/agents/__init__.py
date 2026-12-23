@@ -21,14 +21,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
+import weakref
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
 
-from markbot.api import ExtensionAPI, Tool, ToolResult
+from markbot.api import EventName, ExtensionAPI, Tool, ToolResult
 
 READ_ONLY = [
     "read_file", "list_dir", "glob_files", "grep_search", "file_outline",
@@ -67,7 +69,7 @@ BUILTIN_ROLES: dict[str, dict[str, Any]] = {
     },
     "researcher": {
         "description": "调研：查找资料并整理成带来源的结论",
-        "tools": ["fetch_url", "memory_search", "read_file", "grep_search"],
+        "tools": ["fetch_url", "web_search", "memory_search", "read_file", "grep_search"],
         "prompt": (
             "你是调研子代理。围绕任务查找可靠来源，提取关键事实与数据，整理成结论。"
             "每条关键事实附来源链接；区分事实与推测；信息不足时说明缺口。"
@@ -282,21 +284,63 @@ class EmptyIn(BaseModel):
 
 # 并行上限用信号量排队而非报错：超限的 spawn 等前面的完成再跑
 # （旧实现直接返回错误，模型还得自己重试）。按 (会话, 事件循环) 建
-# 信号量；上限变化时重建。_ACTIVE 保留计数供观测/测试。
+# 信号量；引用计数归零或事件循环关闭即清理，避免多次会话后表无限增长。
 _ACTIVE: dict[str, int] = {}
-_SEMAPHORES: dict[tuple[str, int], tuple[int, asyncio.Semaphore]] = {}
+# key -> [limit, semaphore, users, weakref(loop)]
+_SEMAPHORES: dict[tuple[str, int], list[Any]] = {}
 _LOCK = threading.Lock()
 
 
-def _semaphore_for(key: str, limit: int) -> asyncio.Semaphore:
-    loop_id = id(asyncio.get_running_loop())
+def _prune_closed_semaphores_locked() -> None:
+    for key, entry in list(_SEMAPHORES.items()):
+        loop_ref = entry[3] if len(entry) > 3 else None
+        loop = loop_ref() if callable(loop_ref) else None
+        if loop is None or loop.is_closed():
+            _SEMAPHORES.pop(key, None)
+
+
+def _acquire_semaphore(key: str, limit: int) -> tuple[tuple[str, int], list[Any]]:
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
     with _LOCK:
-        existing = _SEMAPHORES.get((key, loop_id))
-        if existing is None or existing[0] != limit:
-            semaphore = asyncio.Semaphore(limit)
-            _SEMAPHORES[(key, loop_id)] = (limit, semaphore)
-            return semaphore
-        return existing[1]
+        _prune_closed_semaphores_locked()
+        map_key = (key, loop_id)
+        entry = _SEMAPHORES.get(map_key)
+        if (
+            entry is None
+            or entry[0] != limit
+            or (len(entry) > 3 and entry[3]() is not loop)
+        ):
+            entry = [limit, asyncio.Semaphore(limit), 0, weakref.ref(loop)]
+            _SEMAPHORES[map_key] = entry
+        entry[2] += 1
+        return map_key, entry
+
+
+def _release_semaphore(map_key: tuple[str, int], entry: list[Any]) -> None:
+    with _LOCK:
+        entry[2] = max(0, int(entry[2]) - 1)
+        if entry[2] == 0 and _SEMAPHORES.get(map_key) is entry:
+            _SEMAPHORES.pop(map_key, None)
+
+
+def _semaphore_for(key: str, limit: int) -> asyncio.Semaphore:
+    """兼容旧调用：返回该 key 的信号量（仍由 spawn 的引用计数负责清理）。"""
+    map_key, entry = _acquire_semaphore(key, limit)
+    _release_semaphore(map_key, entry)
+    return entry[1]
+
+
+def _runner_accepts_kwarg(runner: Any, name: str) -> bool:
+    """只看签名绑定阶段决定能否传 ``role``，不靠运行时 TypeError 重试。"""
+    try:
+        signature = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name
+        for param in signature.parameters.values()
+    )
 
 
 def _settings(config: Any) -> dict[str, Any]:
@@ -345,27 +389,31 @@ def setup(api: ExtensionAPI) -> None:
             + (f"\n\n## 背景\n{args.context.strip()}" if args.context.strip() else "")
             + f"\n\n完成后直接给出结果（不要寒暄）。{RESULT_FORMAT_INSTRUCTION}"
         )
-        semaphore = _semaphore_for(key, max_parallel)
-        async with semaphore:  # 超限排队等待，不报错
-            with _LOCK:
-                _ACTIVE[key] = _ACTIVE.get(key, 0) + 1
-            try:
-                try:
-                    outcome = await runner(
-                        prompt, tools=tools,
-                        max_steps=args.max_steps or default_steps,
-                        label=args.role, role=args.role,
-                    )
-                except TypeError:
-                    # 旧 runner 不接受 role：签名探测在 KernelToolContext
-                    # 层已做，这里兜底直连 runner 的情况
-                    outcome = await runner(
-                        prompt, tools=tools,
-                        max_steps=args.max_steps or default_steps, label=args.role,
-                    )
-            finally:
+        map_key, semaphore_entry = _acquire_semaphore(key, max_parallel)
+        semaphore = semaphore_entry[1]
+        try:
+            async with semaphore:  # 超限排队等待，不报错
                 with _LOCK:
-                    _ACTIVE[key] = max(0, _ACTIVE.get(key, 1) - 1)
+                    _ACTIVE[key] = _ACTIVE.get(key, 0) + 1
+                try:
+                    kwargs: dict[str, Any] = {
+                        "prompt": prompt,
+                        "tools": tools,
+                        "max_steps": args.max_steps or default_steps,
+                        "label": args.role,
+                    }
+                    if _runner_accepts_kwarg(runner, "role"):
+                        kwargs["role"] = args.role
+                    outcome = await runner(**kwargs)
+                finally:
+                    with _LOCK:
+                        remaining = _ACTIVE.get(key, 1) - 1
+                        if remaining > 0:
+                            _ACTIVE[key] = remaining
+                        else:
+                            _ACTIVE.pop(key, None)
+        finally:
+            _release_semaphore(map_key, semaphore_entry)
         text = str(outcome.get("text") or "").strip()
         reason = outcome.get("stopped_reason")
         head = (
@@ -400,6 +448,18 @@ def setup(api: ExtensionAPI) -> None:
             for name, spec in catalog.items()
         ]
         return ToolResult(content="可用子代理角色：\n" + "\n".join(lines))
+
+    def _on_session_end(*_args: Any, **kwargs: Any) -> None:
+        session = kwargs.get("session")
+        if session is None:
+            return
+        key = str(getattr(session, "id", ""))
+        with _LOCK:
+            for map_key in [item for item in _SEMAPHORES if item[0] == key]:
+                _SEMAPHORES.pop(map_key, None)
+            _ACTIVE.pop(key, None)
+
+    api.on(EventName.SESSION_END, _on_session_end)
 
     api.register_tool(
         Tool(

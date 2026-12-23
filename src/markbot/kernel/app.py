@@ -17,7 +17,13 @@ from markbot.api.events import EventName
 from markbot.api.media import image_block, user_images, vision_enabled
 from markbot.api.ui import UI, NullUI
 from markbot.kernel.compaction import compaction_budget_from_config
-from markbot.kernel.config import Config, load_config, normalize_list, secret_values
+from markbot.kernel.config import (
+    Config,
+    enforce_secret_policy,
+    load_config,
+    normalize_list,
+    secret_values,
+)
 from markbot.kernel.context import ContextBuilder, environment_block, project_brief
 from markbot.kernel.daily_log import DailyLog
 from markbot.kernel.efficiency import build_blackboard, estimate_reservation_tokens
@@ -109,6 +115,52 @@ def guess_domain(text: str) -> str:
     return "general"
 
 
+def _provider_config_state(cfg: Config) -> tuple[Any, ...]:
+    """会改变 provider 实例行为的配置字段（用于判断重启/重建 provider）。"""
+    agent = cfg.agent
+    fields = (
+        "provider", "model", "base_url", "api_key", "max_tokens", "temperature",
+        "request_timeout_s", "max_retries", "retry_backoff_s", "fallbacks",
+        "roles", "prompt_cache", "thinking", "thinking_budget_tokens",
+        "reasoning_effort", "parallel_tool_calls", "circuit_failures",
+        "circuit_cooldown_s",
+    )
+    return tuple(repr(getattr(agent, name, None)) for name in fields) + (
+        repr(sorted((cfg.secrets or {}).items())),
+    )
+
+
+def _restart_sensitive_state(cfg: Config) -> dict[str, Any]:
+    """由服务装配阶段固定下来、Kernel 热重载不能同步重建的配置项。"""
+    memory = cfg.memory
+    return {
+        "cron": repr(cfg.cron),
+        "notify": repr(cfg.notify),
+        "logging": repr(cfg.logging),
+        "ui": repr(cfg.ui),
+        "agent.max_concurrent_turns": repr(getattr(cfg.agent, "max_concurrent_turns", None)),
+        "memory.idle": repr((
+            getattr(memory, "enabled", None),
+            getattr(memory, "auto_consolidate", None),
+            getattr(memory, "idle_minutes", None),
+            getattr(memory, "idle_archive_minutes", None),
+        )),
+        "provider": _provider_config_state(cfg),
+    }
+
+
+def _config_restart_reasons(
+    baseline: dict[str, Any], current: dict[str, Any], *, provider_from_config: bool
+) -> list[str]:
+    reasons: list[str] = []
+    for key, before in baseline.items():
+        if key == "provider" and provider_from_config:
+            continue  # provider/role 会随热重载重建，无需重启
+        if current.get(key) != before:
+            reasons.append(key)
+    return reasons
+
+
 class Kernel:
     def __init__(
         self,
@@ -122,8 +174,14 @@ class Kernel:
         workspace: Path | None = None,
         gateway_logs: bool = False,
         role_providers: dict[str, Provider] | None = None,
+        provider_from_config: bool = False,
     ) -> None:
         self.config = config
+        # provider 是否由配置构建（而非测试/评测注入）：决定热重载能否重建 provider
+        self._provider_from_config = bool(provider_from_config)
+        # 启动时由服务装配固定的配置基线；热重载后据此暴露 restart_required
+        self._restart_baseline = _restart_sensitive_state(config)
+        self.restart_required: list[str] = []
         # 按用途路由的模型（fast 用于压缩与记忆整理；ADR 0011）；没有配置时回退主模型
         self.role_providers: dict[str, Provider] = dict(role_providers or {})
         self.home = Path(config.home)
@@ -228,6 +286,7 @@ class Kernel:
         inject_failure: str | None = None,
         workspace: Path | None = None,
         gateway_logs: bool = False,
+        provider_from_config: bool = False,
     ) -> Kernel:
         cfg = config or load_config(home=home, project_root=project_root)
         ui = ui or NullUI()
@@ -242,11 +301,12 @@ class Kernel:
         )
         runtime = assembler.build()
         runtime.save_snapshot(Path(cfg.home) / "cache" / "runtime_view.json")
+        config_built = provider is None or bool(provider_from_config)
         prov = provider or build_provider(cfg, cfg.secrets)
         # 只有 provider 由配置构建时才构建角色模型：测试/评测传入的脚本 provider 不能被
         # 配置里的真实模型悄悄替换掉部分调用
         roles: dict[str, Provider] = {}
-        if provider is None:
+        if config_built:
             try:
                 # primary=prov（已构建的主模型，含 fallback 链与熔断状态）：
                 # 角色失败回退主模型；不重复 build_provider，避免双份熔断计数
@@ -263,6 +323,7 @@ class Kernel:
             workspace=workspace,
             gateway_logs=gateway_logs,
             role_providers=roles,
+            provider_from_config=config_built,
         )
 
     def role_provider(self, role: str) -> Provider:
@@ -1308,25 +1369,67 @@ class Kernel:
         return await self.run(prompt, archive=archive)
 
     # ---------------------------------------------------------------- reload
-    def reload(self) -> RuntimeView:
-        for unsubscribe in self._unsubscribers:
-            unsubscribe()
-        self._unsubscribers.clear()
+    def reload_from_disk(self) -> RuntimeView:
+        """安全重读磁盘配置并热重载；配置非法/校验失败时抛出且不破坏当前运行时。"""
+        cfg = load_config(home=self.home, project_root=self.config.project_root)
+        enforce_secret_policy(cfg)
+        return self.reload(config=cfg)
+
+    def reload(self, *, config: Config | None = None) -> RuntimeView:
+        """重建运行时视图与依赖；``config`` 用于传入新配置（默认沿用当前配置）。
+
+        先在临时对象上完成配置、provider、运行时构建，全部成功后才提交到 Kernel；
+        任一步失败都保持旧配置与旧运行时，不会半应用。
+        """
+        new_cfg = config if config is not None else self.config
+        config_changed = new_cfg is not self.config and new_cfg != self.config
+        new_provider = self.provider
+        new_roles = self.role_providers
+        if config_changed and self._provider_from_config:
+            new_provider = build_provider(new_cfg, new_cfg.secrets)
+            try:
+                new_roles = build_role_providers(
+                    new_cfg, new_cfg.secrets, primary=new_provider
+                )
+            except ProviderError:
+                new_roles = {}
         assembler = RuntimeAssembler(
-            self.config,
+            new_cfg,
             trust=self.trust,
             ui=self.ui,
             include_packages=True,
             learned_dir=None,
         )
-        self.runtime = assembler.build()
+        new_runtime = assembler.build()
+        # ---- 以下为提交阶段：构建都已成功，旧运行时才被替换
+        for unsubscribe in self._unsubscribers:
+            unsubscribe()
+        self._unsubscribers.clear()
+        self.config = new_cfg
+        if config_changed and self._provider_from_config:
+            self.provider = new_provider
+            self.role_providers = dict(new_roles)
+        self.secrets = dict(new_cfg.secrets)
+        register_secrets(secret_values(new_cfg))
+        self.runtime = new_runtime
         self.runtime.save_snapshot(self.home / "cache" / "runtime_view.json")
         self._wire(self.runtime)
         self._announce_extensions(self.runtime)
         self.policy = self._policy()
         self.profile = resolve_model_profile(self.config, self.provider)
         self.loop = self._loop()
-        self.warnings = assembler.warnings
+        self.warnings = [*getattr(new_cfg, "warnings", []), *assembler.warnings]
+        self.restart_required = _config_restart_reasons(
+            self._restart_baseline,
+            _restart_sensitive_state(new_cfg),
+            provider_from_config=self._provider_from_config,
+        )
+        if self.restart_required:
+            self.logs.runtime_log(
+                "WARN",
+                "配置已热重载，以下项需重启生效",
+                fields=",".join(self.restart_required),
+            )
         return self.runtime
 
     async def shutdown(self, *, archive: bool = True) -> None:

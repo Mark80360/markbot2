@@ -184,10 +184,11 @@ def test_consolidator_new_skill_pending_dedup_and_rollback_cleanup(tmp_path):
         Consolidator(home2 / "learned", home=home2, provider=provider2).run()
     )
     assert report2.failed == 1 and not report2.cursor_advanced
+    assert report2.pending == 1  # 成功技能提案保留，不再被同批失败候选连带回滚
     leftovers = list(
         (home2 / "memory" / "staging" / "pending-skills").glob("*.md")
     ) if (home2 / "memory" / "staging" / "pending-skills").exists() else []
-    assert leftovers == []
+    assert len(leftovers) == 1
 
 
 def test_consolidator_excerpt_marked_untrusted(tmp_path):

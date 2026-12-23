@@ -163,7 +163,7 @@ def test_history_keeps_last_three_without_response(service: CronService) -> None
     assert all("response" not in item for item in stored)
 
 
-def test_runner_reuses_kernel_and_delivers_to_channel(service: CronService) -> None:
+def test_runner_reuses_kernel_and_delivers_to_channel(service: CronService, tmp_path) -> None:
     received: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -184,6 +184,8 @@ def test_runner_reuses_kernel_and_delivers_to_channel(service: CronService) -> N
         calls: list[dict] = []
 
         class FakeKernel:
+            home = tmp_path
+
             async def run(self, request, **kwargs):
                 calls.append({"request": request, **kwargs})
                 return SimpleNamespace(error="", text="到点提醒：喝水")
@@ -219,8 +221,10 @@ def test_runner_prompt_has_no_silent_escape(service: CronService) -> None:
     assert "无需汇报" not in PROMPT_TEMPLATE
 
 
-def test_runner_always_delivers_result(service: CronService) -> None:
+def test_runner_always_delivers_result(service: CronService, tmp_path) -> None:
     class FakeKernel:
+        home = tmp_path
+
         async def run(self, request, **kwargs):
             return SimpleNamespace(error="", text="本次没有新增热点")
 

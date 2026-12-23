@@ -808,8 +808,8 @@ class Gateway:
         return counts
 
     # ------------------------------------------------------------ 发件箱
-    def _media_roots(self):
-        return media_roots_for(self._settings, markbot_home())
+    def _media_roots(self, session_id: str | None = None):
+        return media_roots_for(self._settings, markbot_home(), session_id=session_id)
 
     def _send(
         self,
@@ -820,8 +820,9 @@ class Gateway:
         reply_in_thread: bool = False,
         progress: int = 0,
         on_progress=None,
+        session_id: str | None = None,
     ) -> tuple[bool, str]:
-        media = _extract_local_media(text, self._media_roots())
+        media = _extract_local_media(text, self._media_roots(session_id))
         try:
             ok = call_send_answer(
                 self._client.send_answer,
@@ -832,6 +833,7 @@ class Gateway:
                 reply_in_thread=reply_in_thread,
                 progress=progress,
                 on_progress=on_progress,
+                session_id=session_id or None,
             )
             return bool(ok), ""
         except Exception as exc:  # noqa: BLE001 - 由发件箱重试
@@ -858,6 +860,7 @@ class Gateway:
                         reply_in_thread=bool(item.get("reply_in_thread")),
                         progress=int(item.get("progress") or 0),
                         on_progress=lambda n, item_id=item["id"]: self._store.outbox_progress(item_id, n),
+                        session_id=item.get("session_id"),
                     )
                     state = self._store.outbox_result(item["id"], ok, error=error)
                     log(
@@ -1026,9 +1029,10 @@ class Gateway:
         工作线程和 tail 线程共用这一份实现，保证两条路径的投递行为完全一致。
         """
         elapsed = time.monotonic() - ctx.started
-        if result.get("session_id"):
-            self._store.set_session(ctx.chat_key, str(result["session_id"]))
-            log(f"更新会话映射 {ctx.chat_key} -> {result['session_id']}")
+        result_session = str(result.get("session_id") or "")
+        if result_session:
+            self._store.set_session(ctx.chat_key, result_session)
+            log(f"更新会话映射 {ctx.chat_key} -> {result_session}")
         answer = str(result.get("text") or "").strip()
         error = result.get("error")
         if not answer:
@@ -1039,29 +1043,33 @@ class Gateway:
             f"MarkBot 返回 chat={ctx.chat_id} 耗时={elapsed:.2f}s "
             f"长度={len(answer)} 错误={error or '无'} 内容={_preview(answer)}"
         )
+        session_id = result_session or self._store.get_session(ctx.chat_key) or None
+        roots = self._media_roots(session_id)
         media = filter_outbound_media(
             [str(item) for item in (result.get("media") or []) if str(item).strip()],
-            self._media_roots(),
+            roots,
         )
-        for path in _extract_local_media(answer, self._media_roots()):
+        for path in _extract_local_media(answer, roots):
             if path not in media:
                 media.append(path)
-        # 卡片定稿前先去掉本地图片/文件 Markdown：它们已作为媒体单独发送，
-        # 留在卡片里只会显示成用户看不懂的原始路径
-        card_text = strip_local_media_markdown(answer) if ctx.stream is not None else answer
-        if ctx.stream is not None and card_text != answer:
-            log(f"卡片内容已剔除本地媒体 Markdown chat={ctx.chat_id}")
+        # 无论卡片是否定稿成功、最终走卡片还是纯文本回退，都先去掉本地媒体
+        # Markdown：它们已作为媒体单独发送，留在文本里只会显示原始路径并触发
+        # 渠道内容错误。未通过白名单的本地引用同样不暴露绝对路径。
+        display_text = strip_local_media_markdown(answer)
+        if display_text != answer:
+            log(f"回复已剔除本地媒体 Markdown chat={ctx.chat_id}")
         try:
-            streamed = ctx.stream is not None and ctx.stream.finish(card_text)
+            streamed = ctx.stream is not None and ctx.stream.finish(display_text)
         except Exception as exc:  # noqa: BLE001 - 卡片定稿失败不能吞掉答复
             log(f"卡片定稿失败 chat={ctx.chat_id}: {type(exc).__name__}: {exc}")
             streamed = False
         self._reply(
             ctx.chat_id,
-            "" if streamed else answer,
+            "" if streamed else display_text,
             reply_to=ctx.reply_to,
             reply_in_thread=ctx.reply_in_thread,
             media=media,
+            session_id=session_id or None,
         )
 
     def _is_allowed(self, open_id: str, user_id: str) -> bool:
@@ -1781,6 +1789,7 @@ class Gateway:
         reply_in_thread: bool = False,
         media: list[str] | None = None,
         durable: bool = True,
+        session_id: str | None = None,
     ) -> bool:
         """普通回复也走发件箱：先落库再发送，失败退避重试且按分片进度续发。
 
@@ -1788,26 +1797,35 @@ class Gateway:
         媒体路径以 Markdown 引用并入落库文本，重试时重新提取发送。
         """
         stored = (text or "").strip()
-        for raw in filter_outbound_media(media or [], self._media_roots()):
+        for raw in filter_outbound_media(media or [], self._media_roots(session_id)):
             if raw not in stored:
                 stored = f"{stored}\n![媒体]({raw})".strip()
         if not stored:
             return False
         if not durable:
             ok, error = self._send(
-                chat_id, stored, reply_to=reply_to, reply_in_thread=reply_in_thread
+                chat_id,
+                stored,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                session_id=session_id,
             )
             if not ok:
                 log(f"发送飞书消息失败 chat={chat_id}: {error}")
             return ok
         result = self._enqueue_and_send(
-            chat_id, stored, reply_to=reply_to, reply_in_thread=reply_in_thread
+            chat_id,
+            stored,
+            reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
+            session_id=session_id,
         )
         return bool(result["stored"] or result["delivered"])
 
     def _enqueue_and_send(
         self, chat_id: str, text: str, *, reply_to=None, reply_in_thread: bool = False,
         proactive: bool = False, priority: str = "normal",
+        session_id: str | None = None,
     ) -> dict:
         """落库与送达分开报告：stored=已进发件箱，delivered=本次已送达。
 
@@ -1817,12 +1835,16 @@ class Gateway:
         try:
             item_id = self._store.outbox_add(
                 chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
-                proactive=proactive, priority=priority,
+                proactive=proactive, priority=priority, session_id=session_id,
             )
         except Exception as exc:  # noqa: BLE001 - 落库失败时至少尝试直接发送
             log(f"发件箱写入失败，直接发送 chat={chat_id}: {exc}")
             ok, _error = self._send(
-                chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread
+                chat_id,
+                text,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                session_id=session_id,
             )
             return {"stored": False, "delivered": ok,
                     "state": "sent" if ok else "failed", "id": None}
@@ -1835,8 +1857,12 @@ class Gateway:
             return {"stored": True, "delivered": False,
                     "state": "pending", "id": item_id}
         ok, error = self._send(
-            chat_id, text, reply_to=reply_to, reply_in_thread=reply_in_thread,
+            chat_id,
+            text,
+            reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
             on_progress=lambda n: self._store.outbox_progress(item_id, n),
+            session_id=session_id,
         )
         state = self._store.outbox_result(item_id, ok, error=error)
         if not ok:

@@ -168,7 +168,16 @@ def sanitize_weixin_markdown(content: str) -> str:
     parts = code_pattern.split(content)
     for index in range(0, len(parts), 2):
         text = parts[index]
-        text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+
+        def _drop_local_image(match: re.Match[str]) -> str:
+            target = match.group(1).strip()
+            if target.startswith(("http://", "https://", "data:")):
+                return match.group(0)
+            # 本地图片引用已由发件箱/客户端按白名单单独发送；落在这里说明
+            # 未发送或已剥离，不要向用户暴露原始绝对路径。
+            return ""
+
+        text = re.sub(r"!\[[^\]]*\]\(([^)]*)\)", _drop_local_image, text)
         text = text.replace("<", "＜").replace(">", "＞")
         text = text.replace("~~", "")
         text = re.sub(r"(?m)^#{5,6}\s+", "", text)

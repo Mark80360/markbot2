@@ -37,6 +37,13 @@ def _unit_path() -> Path:
     return Path(base) / "systemd" / "user" / f"{SERVICE_NAME}.service"
 
 
+def _systemd_quote(value: str) -> str:
+    """systemd ExecStart/Environment/WorkingDirectory 字段引用与转义。"""
+    text = str(value)
+    text = text.replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
 def systemd_unit(*, python: str, home: Path, workdir: Path) -> str:
     return f"""[Unit]
 Description=MarkBot personal agent (HTTP + channels)
@@ -46,11 +53,11 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory={workdir}
-Environment=MARKBOT_HOME={home}
+WorkingDirectory={_systemd_quote(str(workdir))}
+Environment={_systemd_quote(f"MARKBOT_HOME={home}")}
 Environment=PYTHONUTF8=1
 Environment=PYTHONUNBUFFERED=1
-ExecStart={python} -m markbot gateway run
+ExecStart={_systemd_quote(str(python))} -m markbot gateway run
 Restart=always
 RestartSec=5
 # serve 进程在全部后台组件存活时发送 WATCHDOG=1；卡死或组件起不来时由 systemd 重启
@@ -171,7 +178,7 @@ def install(argv: list[str]) -> int:
             path.write_text(unit, encoding="utf-8")
         if shutil.which("systemctl") is None:
             print("未找到 systemctl：请手动启用上面的服务文件。", file=sys.stderr)
-            return 1
+            return 0 if dry_run else 1
         code = _run(["systemctl", "--user", "daemon-reload"], dry_run=dry_run)
         code = code or _run(
             ["systemctl", "--user", "enable", "--now", f"{SERVICE_NAME}.service"],
