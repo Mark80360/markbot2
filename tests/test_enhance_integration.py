@@ -61,7 +61,11 @@ def test_stagnation_stop_after_repeated_identical_calls(make_kernel):
     kernel = make_kernel(provider=ScriptedProvider(replies))
     result = asyncio.run(kernel.run("go", archive=False))
     assert result.stopped_reason == "stagnation"
+    # 用户看到友好说明；完整尝试报告仍保留在 error/日志里
     assert "echo" in result.text
+    assert "抱歉，这次没能完成" in result.text
+    assert "已尝试路径" not in result.text
+    assert "已尝试路径" in result.error
 
 
 def test_verify_enforce_injects_verification_before_completion(make_kernel, home, project):

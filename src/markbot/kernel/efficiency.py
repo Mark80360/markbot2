@@ -108,12 +108,30 @@ class StagnationSignal:
     level: StagnationLevel = "none"
     reasons: tuple[str, ...] = ()  # repeat | failures | no_progress
     message: str = ""              # warn 时的换策略提示；stop 时为停止说明
-    report: str = ""               # stop 时的已尝试路径报告
+    report: str = ""               # stop 时的已尝试路径报告（内部/日志用）
     counts: Mapping[str, int] = field(default_factory=dict)
+    last_attempt: str = ""         # 最近一次工具调用摘要（已脱敏）
 
     @property
     def stagnant(self) -> bool:
         return self.level != "none"
+
+    @property
+    def user_text(self) -> str:
+        """给用户看的停止说明：只讲结论与下一步，不甩内部尝试报告。"""
+        reasons = {
+            "repeat": "反复执行相同的操作且结果没有变化",
+            "failures": "连续多次工具调用失败",
+            "no_progress": "多步操作没有取得新进展",
+        }
+        parts = [reasons[reason] for reason in self.reasons if reason in reasons]
+        summary = "；".join(parts) or "多次尝试没有取得进展"
+        detail = f"（最近一次：{self.last_attempt}）" if self.last_attempt else ""
+        return (
+            f"抱歉，这次没能完成：{summary}{detail}，为避免继续空转已停止。\n"
+            f"本次共执行 {self.counts.get('steps', 0)} 步工具调用，详细尝试记录已留在日志中。\n"
+            "你可以换个说法、缩小范围，或让我从某一步重新开始。"
+        )
 
 
 @dataclass
@@ -196,6 +214,7 @@ class StagnationTracker:
             self._np_warned_at = 0
             self._steps = 0
             self._attempts: OrderedDict[str, _Attempt] = OrderedDict()
+            self._last_attempt = ""
 
     @property
     def steps(self) -> int:
@@ -226,6 +245,7 @@ class StagnationTracker:
             new_signature = signature not in self._seen_signatures
             self._seen_signatures.add(signature)
             self._record_attempt(tool, args, error, content)
+            self._last_attempt = _args_summary(tool, args)
 
             explicit_progress = progressed is True
             if progressed is None:
@@ -334,6 +354,7 @@ class StagnationTracker:
                 message=f"[停滞检测] 已达到停止阈值（{', '.join(stop_reasons)}），停止继续试探。\n{report}",
                 report=report,
                 counts=counts,
+                last_attempt=self._last_attempt,
             )
         if warn_reasons:
             return StagnationSignal(

@@ -171,6 +171,17 @@ def channel_line(session: Any) -> str:
     return f"对话渠道: {CHANNEL_NOTES.get(channel, channel)}"
 
 
+def cron_line(session: Any) -> str:
+    metadata = getattr(session, "metadata", None) or {}
+    if not isinstance(metadata, dict) or not metadata.get("cron"):
+        return ""
+    return (
+        "定时任务: 本次是定时任务的独立执行，最终回复会直接投递到任务绑定的聊天；"
+        "任务要求成品（报告/早报/整理结果等）时，最终回复必须包含成品全文，"
+        "不能只给文件路径、条数核对或执行摘要（除非任务明确只要摘要）。"
+    )
+
+
 def environment_block(env: Any, session: Any = None) -> str:
     """运行环境说明（时间、时区、系统、shell、工作目录、git 分支、可用工具），每轮重新生成。
 
@@ -208,6 +219,9 @@ def environment_block(env: Any, session: Any = None) -> str:
     channel = channel_line(session)
     if channel:
         lines.append(channel)
+    cron = cron_line(session)
+    if cron:
+        lines.append(cron)
     lines.append("</env>")
     return "\n".join(lines)
 

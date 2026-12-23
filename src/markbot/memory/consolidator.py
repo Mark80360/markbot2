@@ -74,6 +74,15 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
 
 
 @dataclass
+class _GroupFailure:
+    """一次整理调用里失败的分组：涉及的会话、模型原始输出或调用错误。"""
+
+    sessions: list[str]
+    raw_output: str = ""
+    error: str = ""
+
+
+@dataclass
 class ConsolidateReport:
     sessions: int = 0
     written: int = 0
@@ -149,26 +158,98 @@ class Consolidator:
             return ConsolidateReport(no_input=True)
 
         try:
-            candidates, partial, raw_output = await self._collect_candidates(batches)
-        except Exception as exc:  # noqa: BLE001 - 模型失败按"未完成"处理
+            candidates, failures = await self._collect_candidates(batches)
+        except Exception as exc:  # noqa: BLE001 - 逐组已隔离，这里只剩意外错误
             _logger.warning(
                 "记忆整理失败 error=%s sessions=%d", exc, len(batches)
             )
             return ConsolidateReport(sessions=len(batches), incomplete=f"模型调用失败: {exc}")
 
-        if candidates is None:
-            # 解析失败不等于"模型确认没有新事实"：保留游标重试，但连续失败达上限
-            # 后落毒丸并推进游标，避免模型持续输出坏 JSON 时永久卡死同一批会话
-            return self._handle_unparseable(batches, cursor, partial, raw_output)
+        report = ConsolidateReport(sessions=len(batches))
+        failed_ids = {sid for failure in failures for sid in failure.sessions}
+        parse_failed = [batch for batch in batches if batch.session_id in failed_ids]
+        ok_batches = [batch for batch in batches if batch.session_id not in failed_ids]
+        if failures:
+            self._write_parse_diagnostic(failures)
+            _logger.warning(
+                "记忆整理部分分组不可解析 groups=%d sessions=%s",
+                len(failures), ",".join(sorted(failed_ids)),
+            )
 
-        if not candidates:
-            self._clear_batch_failure(batches)
-            cursor.advance(batches)
-            cursor.last_run = _now()
-            save_cursor(self.home, cursor)
-            _logger.info("记忆整理完成 written=0 sessions=%d", len(batches))
-            return ConsolidateReport(sessions=len(batches), cursor_advanced=True)
+        # 成功分组的候选照常写入并推进其会话游标；失败分组的会话留待重试/落毒丸，
+        # 不再因为一组坏输出丢掉整批候选、反复重跑全部会话。
+        write_failed: list[SessionBatch] = []
+        if candidates and ok_batches:
+            write_failed = self._write_for_batches(ok_batches, candidates, report)
+        if write_failed:
+            write_failed_ids = {batch.session_id for batch in write_failed}
+            ok_batches = [
+                batch for batch in ok_batches if batch.session_id not in write_failed_ids
+            ]
 
+        if ok_batches:
+            self._advance_batches(cursor, ok_batches)
+            report.cursor_advanced = True
+
+        failed_batches = parse_failed + write_failed
+        if not failed_batches:
+            self._clear_failure_state()
+            _logger.info(
+                "记忆整理完成 sessions=%d written=%d skipped=%d",
+                report.sessions, report.written, report.skipped,
+            )
+            return report
+
+        kind = (
+            "mixed" if parse_failed and write_failed
+            else "write" if write_failed else "parse"
+        )
+        attempts = self._record_failure(failed_batches, kind=kind, failed=report.failed)
+        if attempts >= self.max_write_attempts:
+            # 连续失败达上限：落毒丸（脱敏，保留原始输出/候选）并推进失败会话的游标，
+            # 不再无限重试卡死整条整理链路。
+            poison_paths: list[str] = []
+            if parse_failed:
+                poison_paths.append(
+                    self._write_parse_poison(parse_failed, failures, candidates)
+                )
+            if write_failed:
+                poison_paths.append(self._write_poison(write_failed, candidates, report))
+            self._advance_batches(cursor, failed_batches)
+            report.cursor_advanced = True
+            report.poisoned = True
+            self._clear_failure_state()
+            report.incomplete = (
+                f"失败重试 {attempts} 次仍失败，已落 staging 待人工处理并推进游标: "
+                + "; ".join(poison_paths)
+            )
+            _logger.warning(
+                "记忆整理毒丸落 staging sessions=%d attempts=%d paths=%s",
+                len(failed_batches), attempts, "; ".join(poison_paths),
+            )
+            return report
+
+        detail = f"{report.incomplete}；" if report.incomplete else ""
+        report.incomplete = (
+            f"{detail}部分会话未完成（第 {attempts}/{self.max_write_attempts} 次，"
+            f"失败会话游标未推进）：解析失败 {len(parse_failed)} 个、"
+            f"写入失败 {len(write_failed)} 个"
+        )
+        _logger.warning(
+            "记忆整理未完成 sessions=%d written=%d failed=%d attempts=%d "
+            "parse_failed=%d write_failed=%d",
+            report.sessions, report.written, report.failed, attempts,
+            len(parse_failed), len(write_failed),
+        )
+        return report
+
+    def _write_for_batches(
+        self,
+        batches: list[SessionBatch],
+        candidates: list[dict],
+        report: ConsolidateReport,
+    ) -> list[SessionBatch]:
+        """把候选写入学习层；成功返回空列表，失败回滚并返回未完成的批次。"""
         # 模型调用不占锁；只有落盘/回滚阶段与聊天串行，并与其它进程的学习层写入互斥
         with self._apply_guard(), learned_write_lock(self.store.root):
             try:
@@ -176,11 +257,9 @@ class Consolidator:
             except (OSError, ValueError) as exc:
                 # 快照不完整就没法保证回滚能还原：宁可不写，也不制造删不掉的半成品
                 _logger.warning("记忆快照失败，本轮不写入 sessions=%d error=%s", len(batches), exc)
-                return ConsolidateReport(
-                    sessions=len(batches), incomplete=f"记忆快照失败，未写入: {exc}"
-                )
+                report.incomplete = f"记忆快照失败，未写入: {exc}"
+                return list(batches)
             self._write_plan(batches, candidates)
-            report = ConsolidateReport(sessions=len(batches))
             sources = tuple(batch.session_id for batch in batches)
             created_pending: list[Path] = []
             for candidate in candidates:
@@ -257,74 +336,48 @@ class Consolidator:
                 self._restore(snapshot)
                 report.written = 0
                 report.changed.clear()
-                attempts = self._record_write_failure(batches, candidates, report)
-                if attempts >= self.max_write_attempts:
-                    # 毒丸：重试达上限，候选落 staging（脱敏）并推进游标，
-                    # 不再无限重试；pending 技能提案保留待人工审批。
-                    poison_path = self._write_poison(batches, candidates, report)
-                    cursor.advance(batches)
-                    cursor.last_run = _now()
-                    save_cursor(self.home, cursor)
-                    report.cursor_advanced = True
-                    report.poisoned = True
-                    report.incomplete = (
-                        f"{report.failed} 条写入失败重试 {attempts} 次仍失败，"
-                        f"已落 staging 待人工处理并推进游标: {poison_path}"
-                    )
-                    self._clear_batch_failure(batches)
-                    _logger.warning(
-                        "记忆整理毒丸落 staging sessions=%d attempts=%d path=%s",
-                        report.sessions, attempts, poison_path,
-                    )
-                    return report
                 # 普通回滚：本轮新建的 pending 提案一并清理，不留半成品
                 for pending_file in created_pending:
                     pending_file.unlink(missing_ok=True)
-                report.incomplete = (
-                    f"{report.failed} 条写入失败，已回滚"
-                    f"（第 {attempts}/{self.max_write_attempts} 次，下一轮重试）"
-                )
-                _logger.warning(
-                    "记忆整理未完成 sessions=%d written=%d failed=%d attempts=%d",
-                    report.sessions, report.written, report.failed, attempts,
-                )
-                return report
+                return list(batches)
+            return []
 
-            self._clear_batch_failure(batches)
-            cursor.advance(batches)
-            cursor.last_run = _now()
-            save_cursor(self.home, cursor)
-            report.cursor_advanced = True
-            _logger.info(
-                "记忆整理完成 sessions=%d written=%d skipped=%d",
-                report.sessions, report.written, report.skipped,
-            )
-            return report
+    def _advance_batches(self, cursor: Any, batches: list[SessionBatch]) -> None:
+        if not batches:
+            return
+        cursor.advance(batches)
+        cursor.last_run = _now()
+        save_cursor(self.home, cursor)
 
-    def _prompt_groups(self, batches: list[SessionBatch]) -> list[list[str]]:
+    def _prompt_groups(
+        self, batches: list[SessionBatch]
+    ) -> list[list[tuple[str, str]]]:
         """把会话摘录切成若干组，每组正文不超过 ``excerpt_chars``，不截断丢弃。
 
         旧实现把所有会话拼起来后硬截断到上限，却照样推进全部游标——被截掉的
-        会话内容永远不会再被整理。现在逐片分组、逐组调用模型。
+        会话内容永远不会再被整理。现在逐片分组、逐组调用模型；每个单元带上
+        会话 id，某组失败时只让涉及的会话继续等待重试，不拖累其它会话。
         """
-        units: list[str] = []
+        units: list[tuple[str, str]] = []
         for batch in batches:
             chunks = self.journal.excerpt_chunks(batch, chars=max(100, self.excerpt_chars - 64))
             if not chunks:
-                units.append(f"### 会话 {batch.session_id}\n（无可摘录文本）")
+                units.append(
+                    (batch.session_id, f"### 会话 {batch.session_id}\n（无可摘录文本）")
+                )
             for index, chunk in enumerate(chunks, 1):
                 suffix = f"（分片 {index}/{len(chunks)}）" if len(chunks) > 1 else ""
-                units.append(f"### 会话 {batch.session_id}{suffix}\n{chunk}")
-        groups: list[list[str]] = []
-        current: list[str] = []
+                units.append((batch.session_id, f"### 会话 {batch.session_id}{suffix}\n{chunk}"))
+        groups: list[list[tuple[str, str]]] = []
+        current: list[tuple[str, str]] = []
         used = 0
-        for unit in units:
+        for session_id, unit in units:
             extra = len(unit) + (2 if current else 0)
             if current and used + extra > self.excerpt_chars:
                 groups.append(current)
                 current, used = [], 0
                 extra = len(unit)
-            current.append(unit)
+            current.append((session_id, unit))
             used += extra
         if current:
             groups.append(current)
@@ -332,25 +385,47 @@ class Consolidator:
 
     async def _collect_candidates(
         self, batches: list[SessionBatch]
-    ) -> tuple[list[dict] | None, list[dict], str]:
-        """逐组调用模型并汇总候选。
+    ) -> tuple[list[dict], list[_GroupFailure]]:
+        """逐组调用模型并汇总候选；单组失败不再中断其它组。
 
-        返回 ``(candidates, partial, raw_output)``：任一组不可解析时
-        ``candidates`` 为 ``None``，同时带回已解析出的前面组候选和本组原始
-        输出，供达到重试上限时落毒丸排查（本轮不写入任何候选）。
+        返回 ``(candidates, failures)``：``failures`` 记录不可解析或调用失败的
+        分组及其会话，由 ``run`` 决定哪些会话推进游标、哪些继续重试/落毒丸。
+        已成功解析的其它组候选照常保留并写入，不再整批丢弃。
         """
         candidates: list[dict] = []
-        for blocks in self._prompt_groups(batches):
-            prompt = self._prompt(batches, blocks=blocks)
-            reply = await self.provider.complete(
-                {"system": CONSOLIDATOR_SYSTEM, "messages": [{"role": "user", "content": prompt}]}
-            )
+        failures: list[_GroupFailure] = []
+        for group in self._prompt_groups(batches):
+            group_sessions = list(dict.fromkeys(sid for sid, _ in group))
+            prompt = self._prompt(batches, blocks=[text for _, text in group])
+            try:
+                reply = await self.provider.complete(
+                    {
+                        "system": CONSOLIDATOR_SYSTEM,
+                        "messages": [{"role": "user", "content": prompt}],
+                        # 整理只做结构化提取：固定温度，避免采样波动导致非 JSON 输出
+                        "temperature": 0,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - 单组失败隔离，其它组继续
+                _logger.warning(
+                    "记忆整理模型调用失败 sessions=%s error=%s",
+                    ",".join(group_sessions), exc,
+                )
+                failures.append(
+                    _GroupFailure(
+                        sessions=group_sessions,
+                        raw_output="",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                continue
             raw = getattr(reply, "text", "") or ""
             parsed = _parse_candidates(raw)
             if parsed is None:
-                return None, candidates, raw
+                failures.append(_GroupFailure(sessions=group_sessions, raw_output=raw))
+                continue
             candidates.extend(parsed)
-        return candidates, [], ""
+        return candidates, failures
 
     def _pending_skill(self, candidate: dict) -> tuple[str, bool]:
         """技能提案落 staging 待人工审批，返回 ``(路径, 是否新建)``。
@@ -392,7 +467,30 @@ class Consolidator:
             data = json.loads(self._failure_state_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        if "streak" in data:
+            return data
+        # 兼容旧格式（{signature: {attempts, ...}}）：迁移为全局连续失败计数。
+        # 旧格式把整批签名当 key，只要新会话归档签名就变、重试次数从 1 重来，
+        # 毒丸阈值永远到不了，整理链路会无限重试并反复重跑所有会话。
+        entries = [value for value in data.values() if isinstance(value, dict)]
+        attempts = max((_as_int(value.get("attempts")) for value in entries), default=0)
+        if attempts <= 0:
+            return {}
+        sessions: list[str] = []
+        kind = "parse"
+        for value in entries:
+            if _as_int(value.get("attempts")) == attempts:
+                sessions = [str(item) for item in (value.get("sessions") or [])]
+                kind = str(value.get("kind") or kind)
+                break
+        return {
+            "streak": attempts,
+            "kind": kind,
+            "sessions": sessions,
+            "updated_at": str(data.get("updated_at") or ""),
+        }
 
     def _save_failure_state(self, state: dict) -> None:
         try:
@@ -404,80 +502,81 @@ class Consolidator:
         except OSError as exc:
             _logger.warning("记忆整理失败状态写入失败 error=%s", exc)
 
-    def _record_write_failure(
-        self, batches: list[SessionBatch], candidates: list[dict], report
-    ) -> int:
-        return self._record_batch_failure(batches, kind="write", failed=report.failed)
-
-    def _record_parse_failure(self, batches: list[SessionBatch]) -> int:
-        return self._record_batch_failure(batches, kind="parse", failed=0)
-
-    def _record_batch_failure(
+    def _record_failure(
         self, batches: list[SessionBatch], *, kind: str, failed: int
     ) -> int:
+        """累计连续失败轮次（不随会话批次变化重置），返回当前轮次。"""
         state = self._load_failure_state()
-        signature = self._batch_signature(batches)
-        entry = state.get(signature) if isinstance(state.get(signature), dict) else {}
-        attempts = int(entry.get("attempts") or 0) + 1
-        state[signature] = {
-            "attempts": attempts,
-            "kind": kind,
-            "sessions": [batch.session_id for batch in batches],
-            "failed": failed,
-            "updated_at": _now(),
-        }
-        self._save_failure_state(state)
+        attempts = _as_int(state.get("streak")) + 1
+        previous = [str(item) for item in (state.get("sessions") or [])]
+        current = [batch.session_id for batch in batches]
+        self._save_failure_state(
+            {
+                "streak": attempts,
+                "kind": kind,
+                "sessions": list(dict.fromkeys([*previous, *current])),
+                "failed": failed,
+                "updated_at": _now(),
+            }
+        )
         return attempts
 
-    def _clear_batch_failure(self, batches: list[SessionBatch]) -> None:
-        state = self._load_failure_state()
-        if state.pop(self._batch_signature(batches), None) is not None:
-            self._save_failure_state(state)
+    def _clear_failure_state(self) -> None:
+        try:
+            path = self._failure_state_path()
+            if path.exists():
+                atomic_write_text(path, "{}\n")
+        except OSError:
+            pass
 
-    def _handle_unparseable(
-        self,
-        batches: list[SessionBatch],
-        cursor: Any,
-        partial: list[dict],
-        raw_output: str,
-    ) -> ConsolidateReport:
-        """模型输出不可解析：先保守重试；连续失败达上限后落毒丸并推进游标。"""
-        report = ConsolidateReport(sessions=len(batches))
-        attempts = self._record_parse_failure(batches)
-        if attempts >= self.max_write_attempts:
-            poison_path = self._write_parse_poison(batches, partial, raw_output)
-            cursor.advance(batches)
-            cursor.last_run = _now()
-            save_cursor(self.home, cursor)
-            report.cursor_advanced = True
-            report.poisoned = True
-            report.incomplete = (
-                f"模型输出连续 {attempts} 次不可解析，已落 staging 待人工处理"
-                f"并推进游标: {poison_path}"
+    def _write_parse_diagnostic(self, failures: list[_GroupFailure]) -> None:
+        """每次解析/调用失败都把原始输出落 staging（脱敏、截断），供排查而非掩盖。"""
+        try:
+            self.staging.mkdir(parents=True, exist_ok=True)
+            session_ids = sorted({sid for item in failures for sid in item.sessions})
+            signature = hashlib.sha256("|".join(session_ids).encode("utf-8")).hexdigest()[:16]
+            dest = self.staging / f"parse-error-{signature}.json"
+            payload = {
+                "kind": "parse",
+                "sessions": session_ids,
+                "failed_groups": [
+                    {
+                        "sessions": item.sessions,
+                        "error": item.error,
+                        "raw_output": item.raw_output[:MAX_POISON_OUTPUT_CHARS],
+                        "raw_output_chars": len(item.raw_output),
+                        "raw_output_truncated": len(item.raw_output) > MAX_POISON_OUTPUT_CHARS,
+                    }
+                    for item in failures
+                ],
+                "note": "整理模型输出不可解析或调用失败时的原始输出（已脱敏，仅供排查）",
+            }
+            atomic_write_text(
+                dest,
+                redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2)) + "\n",
             )
-            self._clear_batch_failure(batches)
-            _logger.warning(
-                "记忆整理解析失败毒丸落 staging sessions=%d attempts=%d path=%s",
-                report.sessions, attempts, poison_path,
-            )
-            return report
-        _logger.warning(
-            "记忆整理输出不可解析，游标未推进 sessions=%d attempts=%d",
-            len(batches), attempts,
-        )
-        report.incomplete = (
-            "模型输出不可解析/候选超限/全部无效"
-            f"（第 {attempts}/{self.max_write_attempts} 次，游标未推进）"
-        )
-        return report
+            for stale in sorted(
+                self.staging.glob("parse-error-*.json"), key=lambda p: p.stat().st_mtime
+            )[:-5]:
+                stale.unlink(missing_ok=True)
+        except OSError as exc:
+            _logger.warning("记忆整理解析诊断写入失败 error=%s", exc)
 
     def _write_parse_poison(
-        self, batches: list[SessionBatch], partial: list[dict], raw_output: str
+        self,
+        batches: list[SessionBatch],
+        failures: list[_GroupFailure],
+        partial: list[dict],
     ) -> str:
         """解析失败毒丸：原始输出与已解析部分候选落 staging（脱敏）。"""
         self.staging.mkdir(parents=True, exist_ok=True)
         signature = self._batch_signature(batches)
         dest = self.staging / f"poison-{signature}-parse.json"
+        ids = {batch.session_id for batch in batches}
+        relevant = [item for item in failures if not ids.isdisjoint(item.sessions)]
+        if not relevant:
+            relevant = list(failures)
+        raw_output = "\n\n".join(item.raw_output for item in relevant if item.raw_output)
         truncated = len(raw_output) > MAX_POISON_OUTPUT_CHARS
         payload = {
             "sessions": [batch.session_id for batch in batches],
@@ -485,6 +584,15 @@ class Consolidator:
             "kind": "parse",
             "raw_output": raw_output[:MAX_POISON_OUTPUT_CHARS],
             "raw_output_truncated": truncated,
+            "failed_groups": [
+                {
+                    "sessions": item.sessions,
+                    "error": item.error,
+                    "raw_output": item.raw_output[:MAX_POISON_OUTPUT_CHARS],
+                    "raw_output_chars": len(item.raw_output),
+                }
+                for item in relevant
+            ],
             "partial_candidates": partial,
             "note": "模型输出不可解析重试达上限，游标已推进；修正后手动重放，勿原样重试",
         }
@@ -521,7 +629,7 @@ class Consolidator:
         self, batches: list[SessionBatch], *, blocks: list[str] | None = None
     ) -> str:
         if blocks is None:
-            blocks = [unit for group in self._prompt_groups(batches) for unit in group]
+            blocks = [text for group in self._prompt_groups(batches) for _, text in group]
         body = "\n\n".join(blocks)
         resident = self._resident_items()
         resident_block = ""
@@ -929,6 +1037,13 @@ def _parse_candidates(text: str) -> list[dict] | None:
         _logger.warning("记忆整理候选全部无效 count=%d，游标未推进", len(data))
         return None
     return out
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _stamp() -> str:

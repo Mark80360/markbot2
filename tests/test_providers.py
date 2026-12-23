@@ -157,6 +157,18 @@ def test_anthropic_client_error_raises_provider_error(monkeypatch):
     assert "401" in str(excinfo.value)
 
 
+def test_payload_temperature_overrides_provider_setting():
+    payload = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0}
+    oa = OpenAICompatProvider(api_key="k", model="m", temperature=0.6)
+    assert oa._build_body(payload)["temperature"] == 0.0
+    # 未显式覆盖时沿用实例配置
+    assert oa._build_body({"messages": payload["messages"]})["temperature"] == 0.6
+
+    an = AnthropicProvider(api_key="k", model="claude", temperature=0.6)
+    assert an._build_body(payload)["temperature"] == 0.0
+    assert an._build_body({"messages": payload["messages"]})["temperature"] == 0.6
+
+
 def test_build_provider_selects_implementation():
     cfg = Config()
     cfg.agent.model = "claude-sonnet"

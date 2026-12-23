@@ -700,6 +700,8 @@ async def summarize(
         "system": SUMMARIZATION_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": prompt}],
         "tools": [],
+        # 摘要是结构化还原任务：固定温度，避免采样波动导致摘要漂移
+        "temperature": 0,
     }
     try:
         reply = await provider.complete(payload)

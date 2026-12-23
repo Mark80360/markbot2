@@ -665,6 +665,28 @@ def test_gateway_state_write_atomic(tmp_path):
     assert not list(gateway.gateway_dir(home).glob("*.tmp"))
 
 
+def test_gateway_stop_waits_for_server_before_channels(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    state = {"server": {"pid": 11}, "channels": {"feishu": {"pid": 22}}}
+    monkeypatch.setattr(gateway, "markbot_home", lambda: home)
+    monkeypatch.setattr(gateway, "_read_state", lambda h: state)
+    monkeypatch.setattr(gateway, "_entry_alive", lambda entry: True)
+    monkeypatch.setattr(gateway, "_clear_state", lambda h: None)
+    monkeypatch.setattr(gateway, "log_line", lambda h, m: None)
+    calls: list[tuple[int, float]] = []
+    monkeypatch.setattr(
+        gateway, "_kill_tree", lambda pid, timeout_s=5.0: calls.append((pid, timeout_s))
+    )
+
+    assert gateway.stop([]) == 0
+    # 先停 serve 并给它足够时间等回合收尾，再停渠道（否则结果发不出去）
+    assert calls == [
+        (11, gateway.SERVER_STOP_TIMEOUT_S),
+        (22, 5.0),
+    ]
+
+
 def test_cron_deliver_includes_reply_target(monkeypatch):
     captured = {}
 

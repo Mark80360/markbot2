@@ -446,3 +446,12 @@ def test_trend_case_set_hash_recorded_and_mismatch_flagged(tmp_path):
     data["cases"] = {"a": True, "b": True, "z": True}
     path.write_text(json.dumps(data) + "\n", encoding="utf-8")
     assert load_history(path, "coding") == []
+
+
+def test_memory_subcommand_help_does_not_run_consolidate(capsys):
+    from markbot.cli.main import cmd_memory
+
+    assert cmd_memory(["consolidate", "--help"]) == 0
+    assert cmd_memory(["--help"]) == 0
+    out = capsys.readouterr().out
+    assert "markbot memory status|search" in out

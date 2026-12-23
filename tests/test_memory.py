@@ -665,6 +665,72 @@ def test_consolidator_parse_failure_poison_after_max_attempts(tmp_path):
     assert third.no_input
 
 
+class _RoutingProvider:
+    def __init__(self, replies: dict[str, str]) -> None:
+        self.replies = replies
+        self.payloads: list[dict] = []
+        self.name = "routing"
+
+    async def complete(self, payload):
+        self.payloads.append(payload)
+        content = payload["messages"][0]["content"]
+        for key, reply in self.replies.items():
+            if key in content:
+                return ModelReply(text=reply)
+        return ModelReply(text="[]")
+
+
+def test_consolidator_partial_parse_failure_keeps_other_groups(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    _write_session(
+        home, "sess_GOOD", [{"role": "user", "content": "记住：回复用中文 " + "甲" * 120}]
+    )
+    _write_session(
+        home, "sess_BAD", [{"role": "user", "content": "坏会话内容 " + "乙" * 120}]
+    )
+    provider = _RoutingProvider(
+        {
+            "sess_GOOD": '[{"text": "用户偏好：回复用中文", "target": "memory"}]',
+            "sess_BAD": "不是 JSON",
+        }
+    )
+    consolidator = Consolidator(
+        learned,
+        home=home,
+        provider=provider,
+        excerpt_chars=200,
+        max_write_attempts=2,
+    )
+
+    first = asyncio.run(consolidator.run())
+    assert first.written == 1 and first.incomplete and not first.poisoned
+    assert "用户偏好：回复用中文" in (learned / "strategy" / "memory.md").read_text(
+        encoding="utf-8"
+    )
+    cursor = load_cursor(home)
+    assert "sess_GOOD" in cursor.consumed and "sess_BAD" not in cursor.consumed
+    # 原始输出在第一次失败就落盘，便于定位模型到底回了什么
+    diagnostics = list((home / "memory" / "staging").glob("parse-error-*.json"))
+    assert diagnostics and "不是 JSON" in diagnostics[0].read_text(encoding="utf-8")
+    # 整理调用显式固定 temperature=0
+    assert provider.payloads and all(p.get("temperature") == 0 for p in provider.payloads)
+
+    # 新会话到来不应把失败计数重置为 1：sess_BAD 第二次失败即达上限落毒丸
+    _write_session(home, "sess_NEW", [{"role": "user", "content": "新会话 " + "丙" * 120}])
+    second = asyncio.run(consolidator.run())
+    assert second.poisoned and second.cursor_advanced
+    cursor = load_cursor(home)
+    assert {"sess_GOOD", "sess_BAD", "sess_NEW"} <= set(cursor.consumed)
+    poison = list((home / "memory" / "staging").glob("poison-*-parse.json"))
+    assert len(poison) == 1
+    payload = json.loads(poison[0].read_text(encoding="utf-8"))
+    assert payload["kind"] == "parse" and "不是 JSON" in payload["raw_output"]
+
+    third = asyncio.run(consolidator.run())
+    assert third.no_input
+
+
 def test_consolidator_rollback_removes_new_skill(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"

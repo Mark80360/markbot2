@@ -250,7 +250,10 @@ def _entry_alive(entry: dict[str, Any]) -> bool:
     return "markbot" in joined and ("serve" in cmdline or "gateway" in cmdline)
 
 
-def _kill_tree(pid: int) -> None:
+SERVER_STOP_TIMEOUT_S = 75.0
+
+
+def _kill_tree(pid: int, timeout_s: float = 5.0) -> None:
     if pid <= 0:
         return
     if os.name == "nt":
@@ -267,7 +270,10 @@ def _kill_tree(pid: int) -> None:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
-    for _ in range(20):
+    # serve 停机时要等在途回合收尾（最长 60s），等待时间必须覆盖它，否则 SIGKILL
+    # 会把正在回复的回合直接杀掉（2026-12-23 早报追问消息就是这样丢的）。
+    deadline = time.time() + max(0.0, timeout_s)
+    while time.time() < deadline:
         if not _is_alive(pid):
             return
         time.sleep(0.25)
@@ -681,7 +687,8 @@ def _run_locked(argv: list[str], home: Path) -> int:
             time.sleep(1.0)
     finally:
         log_line(home, "=== gateway run 停止 ===")
-        for child in reversed(children):
+        # 先停 serve（等它把在途回合收尾完，渠道仍在可投递结果），再停渠道
+        for child in children:
             if child.proc is not None and child.proc.poll() is None:
                 _terminate(child.proc)
         _clear_state(home)
@@ -737,20 +744,25 @@ def stop(argv: list[str]) -> int:
         return 0
 
     log_line(home, "=== gateway stop ===")
-    targets: list[tuple[dict[str, Any], str]] = []
+    # 先停 serve（它要等在途回合收尾，期间渠道仍在线可把结果发出去），再停渠道；
+    # 顺序反了会把正在回复的任务结果丢掉。
+    targets: list[tuple[dict[str, Any], str, float]] = [
+        (state.get("server") or {}, "markbot serve", SERVER_STOP_TIMEOUT_S)
+    ]
     channels = state.get("channels")
     if isinstance(channels, dict):
         for name, entry in channels.items():
             if isinstance(entry, dict):
-                targets.append((entry, CHANNEL_LABELS.get(name, f"{name} 渠道")))
+                targets.append(
+                    (entry, CHANNEL_LABELS.get(name, f"{name} 渠道"), 5.0)
+                )
     legacy = state.get("channel")
     if isinstance(legacy, dict):
-        targets.append((legacy, "飞书渠道"))
-    targets.append((state.get("server") or {}, "markbot serve"))
-    for entry, label in targets:
+        targets.append((legacy, "飞书渠道", 5.0))
+    for entry, label, timeout_s in targets:
         pid = int(entry.get("pid") or 0)
         if _entry_alive(entry):
-            _kill_tree(pid)
+            _kill_tree(pid, timeout_s=timeout_s)
             print(f"已停止 {label} (pid {pid})")
     _clear_state(home)
     print("gateway 已停止。")

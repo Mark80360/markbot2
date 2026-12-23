@@ -571,6 +571,12 @@ class TaskManager:
             return f"⏹ 任务已取消：{record.prompt_preview}" + (
                 f"\n\n{record.text}" if record.text else ""
             )
+        if record.stopped_reason == "stagnation" and record.text:
+            # 停滞时 text 已是面向用户的友好说明；内部技术报告保留在 error/日志里
+            return (
+                f"❌ 任务未完成：{record.prompt_preview}\n\n{record.text}"
+                "\n\n回复 /retry 可以重新执行。"
+            )
         return (
             f"❌ 任务未完成：{record.prompt_preview}\n原因：{record.error or record.stopped_reason}"
             + (f"\n\n{record.text}" if record.text else "")

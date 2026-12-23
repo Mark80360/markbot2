@@ -993,7 +993,8 @@ class AgentLoop:
                             self._logs.event("stagnation", session=session.id,
                                              reasons=list(stop_signal.reasons), level="stop")
                         result = TurnResult(
-                            text=stop_signal.report, tool_calls=tool_calls_made,
+                            # 给用户友好说明；完整尝试报告留在 error/日志里供排查
+                            text=stop_signal.user_text, tool_calls=tool_calls_made,
                             stopped_reason="stagnation", error=stop_signal.report,
                             session_id=session.id, usage=last_usage,
                         )

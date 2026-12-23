@@ -97,8 +97,10 @@ class AnthropicProvider:
             thinking = self._thinking_field(max_tokens)
             if thinking is not None:
                 body["thinking"] = thinking
-        if self.temperature is not None and "temperature" not in self._disabled_params:
-            body["temperature"] = self.temperature
+        if "temperature" not in self._disabled_params:
+            temperature = payload.get("temperature", self.temperature)
+            if temperature is not None:
+                body["temperature"] = float(temperature)
         if payload.get("system"):
             blocks = payload.get("system_blocks")
             if self._cache_on and blocks:

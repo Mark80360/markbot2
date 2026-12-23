@@ -1427,11 +1427,21 @@ def cmd_rollback(argv: list[str]) -> int:
     return 0
 
 
+MEMORY_USAGE = (
+    "用法: markbot memory status|search <词>|consolidate|"
+    "restore [--list|--to NAME|--yes]"
+)
+
+
 def cmd_memory(argv: list[str]) -> int:
+    action = argv[0] if argv else "status"
+    # 子命令 --help 只显示帮助；不能让它落到 consolidate 真的开始调模型
+    if action in {"-h", "--help"} or any(arg in {"-h", "--help"} for arg in argv[1:]):
+        print(MEMORY_USAGE)
+        return 0
     cfg = _load()
     if cfg is None:
         return 2
-    action = argv[0] if argv else "status"
     home = Path(cfg.home)
     learned = home / "learned"
     store = MemoryStore(learned)
@@ -1488,6 +1498,7 @@ def cmd_memory(argv: list[str]) -> int:
                 home=home,
                 provider=provider,
                 max_sessions=cfg.memory.max_sessions_per_run,
+                config=cfg,
             ).run()
         )
         if report.no_input:
@@ -1525,11 +1536,7 @@ def cmd_memory(argv: list[str]) -> int:
         print(f"已恢复记忆快照 {target or '（最新）'}")
         return 0
 
-    print(
-        "用法: markbot memory status|search <词>|consolidate|"
-        "restore [--list|--to NAME|--yes]",
-        file=sys.stderr,
-    )
+    print(MEMORY_USAGE, file=sys.stderr)
     return 2
 
 

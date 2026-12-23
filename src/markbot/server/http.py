@@ -233,6 +233,7 @@ def _memory_idle_loop(kernel: Kernel, run_lock: threading.Lock, idle_minutes: in
                     else kernel.provider,
                     max_sessions=kernel.config.memory.max_sessions_per_run,
                     apply_lock=run_lock,
+                    config=kernel.config,
                 ).run()
             )
             logger.info(

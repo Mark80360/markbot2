@@ -192,6 +192,21 @@ def test_environment_block_without_channel_unchanged(tmp_path):
     assert "对话渠道" not in block
 
 
+def test_cron_prompt_and_environment_require_full_deliverable(tmp_path):
+    from markbot.cron.runner import PROMPT_TEMPLATE
+    from markbot.kernel.context import cron_line
+
+    assert "必须直接包含成品全文" in PROMPT_TEMPLATE
+    assert "不能只给文件路径" in PROMPT_TEMPLATE
+
+    session = Session("x", append_request=False)
+    assert cron_line(session) == ""
+    session.metadata = {"cron": {"job_id": "job1", "job_name": "早报"}}
+    block = environment_block(LocalExecution(tmp_path), session)
+    assert "定时任务: 本次是定时任务的独立执行" in block
+    assert "必须包含成品全文" in block
+
+
 def test_guardrails_allow_user_provided_credentials_and_forbid_guessing_limits():
     assert "用户在对话里主动提供" in DEFAULT_GUARDRAILS
     assert "不要臆测" in DEFAULT_GUARDRAILS

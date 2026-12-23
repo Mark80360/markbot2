@@ -85,8 +85,11 @@ class OpenAICompatProvider:
                 body["parallel_tool_calls"] = False
         if self.reasoning_effort and "reasoning_effort" not in self._disabled_params:
             body["reasoning_effort"] = self.reasoning_effort
-        if self.temperature is not None and "temperature" not in self._disabled_params:
-            body["temperature"] = self.temperature
+        if "temperature" not in self._disabled_params:
+            # payload 里可显式覆盖（整理/压缩等结构化任务固定温度），否则用实例配置
+            temperature = payload.get("temperature", self.temperature)
+            if temperature is not None:
+                body["temperature"] = float(temperature)
         return body
 
     async def complete(
