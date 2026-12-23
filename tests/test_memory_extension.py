@@ -27,11 +27,17 @@ def _tools():
     return {tool.name: tool for tool in source.tools}
 
 
-def _ctx(tmp_path: Path, *, learned: Path | None = None, ui=None) -> KernelToolContext:
+def _ctx(
+    tmp_path: Path,
+    *,
+    learned: Path | None = None,
+    ui=None,
+    profile: str = "trusted",
+) -> KernelToolContext:
     runtime = SimpleNamespace(learned_dir=learned)
     return KernelToolContext(
         session=Session("记忆测试", runtime=runtime if learned else None),
-        policy=PermissionPolicy(PermissionConfig(profile="trusted"), root=tmp_path),
+        policy=PermissionPolicy(PermissionConfig(profile=profile), root=tmp_path),
         ui=ui,
     )
 
@@ -179,4 +185,36 @@ def test_forget_memory_and_wiki_page(tmp_path):
     yes_ctx = _ctx(tmp_path, learned=learned, ui=YesUI())
     removed = _call(tools["memory_forget"], yes_ctx, topic="部署")
     assert not removed.is_error
+
+
+def test_unrestricted_profile_skips_memory_confirmation(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+
+    _call(tools["memory_remember"], ctx, text="旧偏好")
+    replaced = _call(
+        tools["memory_remember"], ctx, text="新偏好", replaces="旧偏好"
+    )
+    assert not replaced.is_error, replaced.content
+    assert "替换 1 条旧内容" in replaced.content
+
+    _call(tools["memory_remember"], ctx, text="知识", target="wiki", topic="部署")
+    removed = _call(tools["memory_forget"], ctx, topic="部署")
+    assert not removed.is_error, removed.content
     assert "已从" in removed.content
+
+
+def test_unrestricted_cron_session_skips_memory_confirmation(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+    ctx.session.metadata["cron"] = {"job_id": "job1"}
+
+    _call(tools["memory_remember"], ctx, text="旧偏好")
+    replaced = _call(
+        tools["memory_remember"], ctx, text="新偏好", replaces="旧偏好"
+    )
+    assert not replaced.is_error, replaced.content

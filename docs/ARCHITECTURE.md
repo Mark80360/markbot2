@@ -75,7 +75,9 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
 
 - 四档 `profile`：`strict` / `standard`（默认）/ `trusted` / `unrestricted`。
   档位只决定「问不问」，能力清单（`fs.read:<glob>`、`exec:<program>` 等）、
-  工作区与受保护目录边界始终生效。
+  工作区与受保护目录边界始终生效。`unrestricted` 下 `PermissionPolicy`
+  与工具内 `ctx.confirm` 都不再询问（长期记忆覆盖/删除、技能脚本、
+  浏览器/桌面/MCP 动作等；无人值守定时任务同样适用），但硬性拒绝照旧。
 - 分发包首次加载默认拒绝，`markbot trust <name>` 按内容哈希批准；
   内容变化后重新变为未信任。`[packages] trust_repo_from_git` 默认关闭，
   打开后仓库内置包在已提交且无未提交改动时才自动信任（开发模式）。

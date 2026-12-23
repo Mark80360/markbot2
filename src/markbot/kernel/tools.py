@@ -432,6 +432,13 @@ class KernelToolContext:
         return value
 
     async def confirm(self, title: str, message: str) -> bool:
+        # unrestricted 是完全可信任档位：工具自身的确认（长期记忆覆盖/删除、
+        # 非内置技能脚本、浏览器/桌面/MCP 动作等）也一律不再询问。
+        # 只跳过「询问」；能力清单、受保护路径与 strict 拒绝仍由 PermissionPolicy 生效。
+        if getattr(self.policy, "full_trust", False) or (
+            str(getattr(self.policy, "profile", "") or "") == "unrestricted"
+        ):
+            return True
         return await self._ui.confirm(title, message)
 
 

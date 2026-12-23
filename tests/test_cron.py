@@ -119,6 +119,40 @@ def test_tool_cannot_create_cron_inside_cron(service: CronService) -> None:
     assert "定时任务内" in result.content
 
 
+def test_cron_tool_unrestricted_does_not_ask_confirmation(service: CronService, tmp_path) -> None:
+    from markbot.api.ui import NullUI
+    from markbot.kernel.config import PermissionConfig
+    from markbot.kernel.permissions import PermissionPolicy
+    from markbot.kernel.session import Session
+    from markbot.kernel.tools import KernelToolContext
+
+    class RecordingUI(NullUI):
+        def __init__(self) -> None:
+            self.asked: list[str] = []
+
+        async def confirm(self, title: str, message: str) -> bool:
+            self.asked.append(title)
+            return False
+
+    ui = RecordingUI()
+    ctx = KernelToolContext(
+        session=Session("cron", session_id="s1"),
+        policy=PermissionPolicy(
+            PermissionConfig(profile="unrestricted"), root=tmp_path
+        ),
+        ui=ui,
+    )
+    result = _call(
+        _tool(service),
+        ctx,
+        action="add",
+        message="提醒",
+        every_seconds=60,
+    )
+    assert not result.is_error, result.content
+    assert ui.asked == []
+
+
 def test_run_updates_history_and_writes_record(service: CronService) -> None:
     async def on_job(job) -> str:
         return "检查完成，一切正常"
@@ -595,4 +629,3 @@ def test_tips_updated_during_run_survive(service: CronService) -> None:
 
     assert record.status == "ok"
     assert service.get_job(job.id).tips == "本次发现：先抓列表页再按需抓正文"
-

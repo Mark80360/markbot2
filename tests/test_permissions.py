@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from pydantic import BaseModel
 
 from markbot.api.tool import Tool, ToolResult
+from markbot.api.ui import NullUI
 from markbot.kernel.config import PermissionConfig
 from markbot.kernel.permissions import (
     Capability,
@@ -13,6 +16,8 @@ from markbot.kernel.permissions import (
     parse_capabilities,
     uncovered_capabilities,
 )
+from markbot.kernel.session import Session
+from markbot.kernel.tools import KernelToolContext
 from markbot.kernel.turn import TurnContext, bind_turn
 
 
@@ -260,3 +265,30 @@ def test_unrestricted_profile_never_asks(tmp_path):
     )
     target = (tmp_path / "home" / "config.toml").as_posix()
     assert not home.check(tool, {"command": f"cat {target}"}).allowed
+
+
+def test_unrestricted_profile_approves_tool_confirmations(tmp_path):
+    class RecordingUI(NullUI):
+        def __init__(self) -> None:
+            self.asked: list[tuple[str, str]] = []
+
+        async def confirm(self, title: str, message: str) -> bool:
+            self.asked.append((title, message))
+            return False
+
+    ui = RecordingUI()
+    unlimited = KernelToolContext(
+        session=Session("t"),
+        policy=PermissionPolicy(PermissionConfig(profile="unrestricted"), root=tmp_path),
+        ui=ui,
+    )
+    assert asyncio.run(unlimited.confirm("确认", "动作")) is True
+    assert ui.asked == []
+
+    standard = KernelToolContext(
+        session=Session("t"),
+        policy=PermissionPolicy(PermissionConfig(profile="standard"), root=tmp_path),
+        ui=ui,
+    )
+    assert asyncio.run(standard.confirm("确认", "动作")) is False
+    assert len(ui.asked) == 1

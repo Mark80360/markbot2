@@ -4,7 +4,8 @@
 ``markbot.memory.store`` 的白名单（``optimizer.gate.allowed_path``）、容量检查
 与写后校验承担。工具声明 ``ui`` 能力（无能力工具 fail-closed 时不被误杀，
 只读工具另标 ``safe_readonly=True``）；strict 档位下
-记忆只读：remember/forget 在 handler 层直接拒绝。
+记忆只读：remember/forget 在 handler 层直接拒绝。unrestricted 档位下
+覆盖/删除记忆不再逐次确认。
 """
 
 from __future__ import annotations
@@ -98,6 +99,13 @@ def _strict(ctx) -> bool:
     return str(getattr(getattr(ctx, "policy", None), "profile", "") or "") == "strict"
 
 
+def _unrestricted(ctx) -> bool:
+    policy = getattr(ctx, "policy", None)
+    return bool(getattr(policy, "full_trust", False)) or str(
+        getattr(policy, "profile", "") or ""
+    ) == "unrestricted"
+
+
 def _memory_off(ctx) -> bool:
     metadata = getattr(ctx.session, "metadata", None) or {}
     return str(metadata.get("memory", "")).lower() == "off"
@@ -176,8 +184,15 @@ def setup(api: ExtensionAPI) -> None:
         store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/），无法写入")
-        if args.replaces or (args.target == "skill" and args.topic
-                             and store.skill_path(args.topic).exists()):
+        replace_existing = bool(
+            args.replaces
+            or (
+                args.target == "skill"
+                and args.topic
+                and store.skill_path(args.topic).exists()
+            )
+        )
+        if replace_existing and not _unrestricted(ctx):
             approved = await ctx.confirm(
                 "更新长期记忆",
                 f"将替换包含「{args.replaces or args.topic}」的旧内容为：\n{args.text[:200]}",
@@ -306,7 +321,7 @@ def setup(api: ExtensionAPI) -> None:
         store = _store(ctx, memory_section)
         if store is None:
             return ToolResult.error("当前会话没有长期记忆目录（learned/），无法删除")
-        if args.topic:
+        if args.topic and not _unrestricted(ctx):
             approved = await ctx.confirm(
                 "删除长期记忆页", f"将删除 wiki 页 {args.topic} 及其索引条目。"
             )
@@ -372,7 +387,7 @@ def setup(api: ExtensionAPI) -> None:
             description=(
                 "把用户明确要求记住、或已确认的稳定事实/流程写入长期记忆"
                 "（memory 常驻、wiki 知识页、skill 可复用流程）。"
-                "同一主题用 key 去重；覆盖旧条目会先征得用户确认。"
+                "同一主题用 key 去重；覆盖旧条目会先征得用户确认（unrestricted 档位除外）。"
             ),
             params=RememberIn,
             handler=remember,
@@ -402,7 +417,10 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         Tool(
             name="memory_forget",
-            description="删除常驻记忆条目，或删除整个 wiki 页（删除页面需要用户确认）",
+            description=(
+                "删除常驻记忆条目，或删除整个 wiki 页"
+                "（删除页面需要用户确认；unrestricted 档位除外）"
+            ),
             params=ForgetIn,
             handler=forget,
             capabilities=frozenset({"ui"}),
