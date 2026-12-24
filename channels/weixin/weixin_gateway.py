@@ -86,12 +86,16 @@ def _format_status(data: dict[str, Any]) -> str:
     tasks = data.get("tasks") or []
     queued = sum(1 for item in tasks if item.get("state") == "queued")
     if data.get("running"):
+        tool = data.get("current_tool")
+        activity = str(data.get("activity") or "").strip()
+        if not activity:
+            activity = "使用工具中…" if tool else "思考中…"
         lines.append(
-            f"▶️ 正在执行：第 {data.get('steps', 0)} 步，已调用工具 {data.get('tool_calls', 0)} 次，"
-            f"已用 {data.get('elapsed_s', 0)}s"
+            f"▶️ 正在执行：{activity} · 第 {data.get('steps', 0)} 步，已调用工具 "
+            f"{data.get('tool_calls', 0)} 次，已用 {data.get('elapsed_s', 0)}s"
         )
-        if data.get("current_tool"):
-            lines.append(f"当前工具：{data['current_tool']}")
+        if tool:
+            lines.append(f"当前工具：{tool}")
     else:
         lines.append("当前没有正在执行的回合。" + (f"（{queued} 个任务排队中）" if queued else ""))
     todos = data.get("todos") or []

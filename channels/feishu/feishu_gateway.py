@@ -96,12 +96,16 @@ def _format_status(data: dict[str, Any]) -> str:
     tasks = data.get("tasks") or []
     queued = sum(1 for item in tasks if item.get("state") == "queued")
     if data.get("running"):
+        tool = data.get("current_tool")
+        activity = str(data.get("activity") or "").strip()
+        if not activity:
+            activity = "使用工具中…" if tool else "思考中…"
         lines.append(
-            f"▶️ 正在执行：第 {data.get('steps', 0)} 步，已调用工具 {data.get('tool_calls', 0)} 次，"
-            f"已用 {data.get('elapsed_s', 0)}s"
+            f"▶️ 正在执行：{activity} · 第 {data.get('steps', 0)} 步，已调用工具 "
+            f"{data.get('tool_calls', 0)} 次，已用 {data.get('elapsed_s', 0)}s"
         )
-        if data.get("current_tool"):
-            lines.append(f"当前工具：{data['current_tool']}")
+        if tool:
+            lines.append(f"当前工具：{tool}")
     else:
         lines.append(
             "当前没有正在执行的回合。" + (f"（{queued} 个任务排队中）" if queued else "")
@@ -191,7 +195,7 @@ class _StreamCard:
         return f"⏳ {self._status}" if self._status else ""
 
     def set_status(self, text: str) -> None:
-        """正文还没开始输出时，用卡片显示一行进度（第几步、当前工具、已用时）。"""
+        """正文还没开始输出时，用卡片显示一行进度（当前动作、第几步、已用时）。"""
         if self._failed or not str(text or "").strip() or self._text.strip():
             return
         self._status = str(text).strip()
@@ -405,8 +409,13 @@ class _TaskPump:
                     if not isinstance(text, str) or not text:
                         step = event.get("steps") or 0
                         tool = event.get("current_tool") or ""
+                        activity = event.get("activity") or (
+                            "使用工具中…" if tool else "思考中…"
+                        )
                         elapsed = event.get("elapsed_s") or 0
-                        text = f"第 {step} 步" + (f" · {tool}" if tool else "")
+                        text = f"第 {step} 步 · {activity}"
+                        if tool:
+                            text += f"（{tool}）"
                         text += f" · 已用 {elapsed:g}s"
                     try:
                         self._on_progress(text)

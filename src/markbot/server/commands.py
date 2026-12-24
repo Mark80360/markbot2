@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from markbot.kernel.app import MAX_INJECT_CHARS
+from markbot.kernel.progress import WORKING_LABEL, tool_activity
 
 # 规范名 <- 用户输入的第一个词（不区分大小写）
 ALIASES: dict[str, str] = {
@@ -78,12 +79,16 @@ def format_status(data: dict[str, Any]) -> str:
     tasks = data.get("tasks") or []
     queued = sum(1 for item in tasks if item.get("state") == "queued")
     if data.get("running"):
+        tool = data.get("current_tool")
+        activity = str(data.get("activity") or "").strip()
+        if not activity:
+            activity = tool_activity(str(tool)) if tool else WORKING_LABEL
         lines.append(
-            f"▶️ 正在执行：第 {data.get('steps', 0)} 步，已调用工具 "
+            f"▶️ 正在执行：{activity} · 第 {data.get('steps', 0)} 步，已调用工具 "
             f"{data.get('tool_calls', 0)} 次，已用 {data.get('elapsed_s', 0)}s"
         )
-        if data.get("current_tool"):
-            lines.append(f"当前工具：{data['current_tool']}")
+        if tool:
+            lines.append(f"当前工具：{tool}")
     else:
         lines.append(
             "当前没有正在执行的回合。" + (f"（{queued} 个任务排队中）" if queued else "")

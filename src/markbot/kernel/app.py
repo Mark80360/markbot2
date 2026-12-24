@@ -952,6 +952,7 @@ class Kernel:
                 else:
                     self._running[session.id] = left
             session.current_tool = None
+            session.activity = None
             # 实际用量已计入今日已用，释放预留
             self._token_ledger.release(reservation)
 
@@ -1190,6 +1191,7 @@ class Kernel:
                 steps=getattr(session, "steps", 0),
                 tool_calls=getattr(session, "tool_call_count", 0),
                 current_tool=getattr(session, "current_tool", None) if running else None,
+                activity=getattr(session, "activity", None) if running else None,
                 messages=len(session.messages),
                 status=getattr(session, "status", ""),
                 todos=list(getattr(session, "todos", None) or []),

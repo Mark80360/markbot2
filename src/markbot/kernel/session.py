@@ -169,6 +169,9 @@ class Session:
         self.status = "running"
         self.steps = 0
         self.tool_call_count = 0
+        # 供 /status 展示的当前动作：正在思考或正在调用哪个工具（仅运行期字段）
+        self.current_tool: str | None = None
+        self.activity: str | None = None
         self.messages: list[Message] = []
         self.compaction_count = 0
         self.compacted_segments: list[list[dict[str, Any]]] = []

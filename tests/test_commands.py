@@ -82,9 +82,14 @@ def test_format_status_running_and_idle():
         }
     )
     assert "第 3 步" in text and "fetch_url" in text and "早报" in text
+    # 旧字段没有 activity 时按工具名补出可读动作
+    assert "网上找资料中…" in text
     assert "没有正在执行" in format_status({"running": False})
     assert "1 个任务排队中" in format_status(
         {"running": False, "tasks": [{"state": "queued", "prompt_preview": "x"}]}
+    )
+    assert "思考中…" in format_status(
+        {"running": True, "steps": 1, "activity": "思考中…", "elapsed_s": 1.0}
     )
 
 

@@ -48,6 +48,7 @@ from markbot.kernel.metrics import (
     usage_extras,
 )
 from markbot.kernel.permissions import PermissionPolicy
+from markbot.kernel.progress import activity_label
 from markbot.kernel.providers.base import (
     ContentRejectedError,
     ModelReply,
@@ -719,6 +720,11 @@ class AgentLoop:
                 # 只有在上一条 assistant 的 tool 结果全部写回后才消费插话，
                 # 因此不会把 user 消息插进 tool_calls 与 tool 结果之间。
                 self._apply_injections(session, injections)
+                try:
+                    session.current_tool = None
+                    session.activity = activity_label("thinking")
+                except AttributeError:
+                    pass
                 self._emit_progress(session, "thinking", step=steps)
                 payload = await self._context.build(
                     session, self._tool_schemas(session)
@@ -1313,6 +1319,9 @@ class AgentLoop:
             "step": int(getattr(session, "steps", 0) or 0),
             **fields,
         }
+        payload.setdefault(
+            "activity", activity_label(kind, str(fields.get("tool") or ""))
+        )
         try:
             callback(payload)
         except Exception:
@@ -1822,10 +1831,11 @@ class AgentLoop:
         try:
             # 供 /status 查询「正在调用哪个工具」
             session.current_tool = call.name
+            session.activity = activity_label("tool", call.name)
         except AttributeError:
             pass
         self._log("INFO", "tool call", session=session.id, tool=call.name)
-        self._status(f"调用工具 {call.name}")
+        self._status(f"调用工具 {call.name} · {activity_label('tool', call.name)}")
 
         signature = (call.name, json.dumps(call.args or {}, ensure_ascii=False, sort_keys=True))
         seen = signatures.get(signature, 0) + 1

@@ -868,7 +868,14 @@ def test_feishu_format_status(feishu):
          "tasks": [{"state": "running", "prompt_preview": "早报", "elapsed_s": 12.5}]}
     )
     assert "第 3 步" in text and "fetch_url" in text and "早报" in text
+    assert "使用工具中…" in text
+    text = feishu._format_status(
+        {"running": True, "steps": 2, "elapsed_s": 3.0, "current_tool": "fetch_url",
+         "activity": "网上找资料中…"}
+    )
+    assert "网上找资料中…" in text
     assert "没有正在执行" in feishu._format_status({"running": False})
+    assert "思考中…" in feishu._format_status({"running": True, "steps": 1, "elapsed_s": 1})
 
 
 def test_feishu_core_commands_forward_to_unified_layer(feishu):

@@ -19,6 +19,12 @@ from markbot.extensions import tools as tools_ext
 from markbot.kernel.config import PermissionConfig, load_config, with_agent
 from markbot.kernel.context import ContextBuilder, dedupe_tool_results
 from markbot.kernel.permissions import PermissionPolicy
+from markbot.kernel.progress import (
+    DEFAULT_TOOL_LABEL,
+    THINKING_LABEL,
+    activity_label,
+    tool_activity,
+)
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
 from markbot.kernel.registry import StagedExtensionAPI
@@ -216,6 +222,17 @@ def test_explore_streak_adds_single_reminder(make_kernel, home, project):
 # ------------------------------------------------------------ 进度事件透传
 
 
+def test_progress_activity_labels_map_tools_to_friendly_actions():
+    assert activity_label("thinking") == THINKING_LABEL
+    assert tool_activity("web_search") == "网上找资料中…"
+    assert tool_activity("fetch_url") == "网上找资料中…"
+    assert tool_activity("read_file") == "查看文件中…"
+    assert tool_activity("run_tests") == "运行测试中…"
+    assert tool_activity("browser_click") == "浏览网页中…"
+    assert tool_activity("mcp_some_tool") == "调用外部工具中…"
+    assert tool_activity("echo") == DEFAULT_TOOL_LABEL
+
+
 def test_kernel_emits_progress_via_on_event(make_kernel):
     provider = ScriptedProvider(
         [
@@ -228,7 +245,10 @@ def test_kernel_emits_progress_via_on_event(make_kernel):
     asyncio.run(kernel.run("你好", archive=False, on_event=events.append))
     progress = [event for event in events if getattr(event, "type", "") == "progress"]
     assert progress and progress[0].data["step"] >= 1
-    assert any(item.data.get("tool") == "echo" for item in progress)
+    assert progress[0].data["kind"] == "thinking"
+    assert progress[0].data["activity"] == THINKING_LABEL
+    tool_events = [item for item in progress if item.data.get("tool") == "echo"]
+    assert tool_events and tool_events[0].data["activity"] == DEFAULT_TOOL_LABEL
 
 
 def test_task_manager_forwards_progress_event(tmp_path):
@@ -253,8 +273,50 @@ def test_task_manager_forwards_progress_event(tmp_path):
     progress = [event for event in collected if event["type"] == "progress"]
     assert progress and progress[0]["steps"] == 2
     assert progress[0]["current_tool"] == "echo"
+    assert progress[0]["activity"] == DEFAULT_TOOL_LABEL
     assert "第 2 步" in progress[0]["text"]
+    assert DEFAULT_TOOL_LABEL in progress[0]["text"]
     assert manager.get(record.task_id).steps == 2
+
+
+def test_task_manager_progress_text_tracks_activity_and_clears_tool_while_thinking(
+    tmp_path,
+):
+    from markbot.server.tasks import TaskManager
+
+    updates = [
+        {"step": 1, "kind": "thinking", "activity": THINKING_LABEL},
+        {"step": 1, "kind": "tool", "tool": "web_search", "activity": "网上找资料中…"},
+        {"step": 2, "kind": "thinking", "activity": THINKING_LABEL},
+    ]
+
+    def runner(record, args, on_delta, on_event):
+        for payload in updates:
+            on_event(SimpleNamespace(type="progress", data=payload))
+        return SimpleNamespace(
+            text="完成", stopped_reason="completed", error=None, session_id=record.session_id
+        )
+
+    manager = TaskManager(tmp_path / "home", runner)
+    record = manager.submit(prompt="查资料", session_id="sess_activity")
+    collected: list = []
+    after = 0
+    for _ in range(20):
+        payload = manager.events(record.task_id, after=after, wait_s=1)
+        collected.extend(payload["events"])
+        after = payload["next"]
+        if any(event["type"] == "done" for event in collected):
+            break
+    progress = [event for event in collected if event["type"] == "progress"]
+    assert len(progress) == 3
+    assert progress[0]["current_tool"] is None
+    assert progress[0]["activity"] == THINKING_LABEL
+    assert "思考中…" in progress[0]["text"]
+    assert progress[1]["current_tool"] == "web_search"
+    assert progress[1]["activity"] == "网上找资料中…"
+    assert "网上找资料中…（web_search）" in progress[1]["text"]
+    assert progress[2]["current_tool"] is None
+    assert progress[2]["activity"] == THINKING_LABEL
 
 
 def test_task_manager_hides_progress_but_keeps_status_when_disabled(tmp_path):
@@ -315,8 +377,8 @@ def test_feishu_stream_card_shows_status_before_text(tmp_path, monkeypatch):
             return True
 
     stream = gateway._StreamCard(FakeClient(), "oc_1", "om_1", False)
-    stream.set_status("第 1 步 · echo · 已用 1s")
-    assert pushed and "第 1 步" in pushed[0]
+    stream.set_status("第 1 步 · 网上找资料中…（fetch_url） · 已用 1s")
+    assert pushed and "第 1 步" in pushed[0] and "网上找资料中…" in pushed[0]
     stream.feed("正在写答复")
     assert stream.finish("最终答复") is True
     assert pushed[-1] == "最终答复"

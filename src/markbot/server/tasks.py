@@ -40,6 +40,7 @@ from typing import Any
 from markbot.api.redaction import redact_secrets
 from markbot.cron.notify import NotifyGate, is_no_reply
 from markbot.kernel import local_auth
+from markbot.kernel.progress import activity_label
 
 logger = logging.getLogger("markbot.tasks")
 
@@ -157,6 +158,8 @@ class TaskRecord:
     tool_calls: int = 0
     steps: int = 0
     current_tool: str | None = None
+    # 用户可读的当前动作（思考中… / 网上找资料中…），供 /status 与旧客户端展示
+    activity: str | None = None
     # 提交时同一会话里排在它前面的任务数；大于 0 表示还没轮到它执行
     queued_ahead: int = 0
     # 幂等键（已按调用方作用域哈希）与请求指纹：只用于去重，不对外暴露
@@ -342,25 +345,41 @@ class TaskManager:
                     with self._cond:
                         record.tool_calls += len(names)
                         record.current_tool = names[-1]
+                        record.activity = activity_label("tool", names[-1])
                     self._emit(task_id, {"type": "tool", "names": names})
             elif kind == "tool_result":
                 with self._cond:
                     record.current_tool = None
+                    record.activity = None
             elif kind == "progress":
                 payload = data if isinstance(data, dict) else {}
-                tool = payload.get("tool")
+                phase = str(payload.get("kind") or "").strip()
+                tool = str(payload.get("tool") or "").strip()
+                activity = str(
+                    payload.get("activity") or payload.get("label") or ""
+                ).strip()
+                if not activity:
+                    activity = activity_label(phase, tool)
                 step = payload.get("step")
                 with self._cond:
                     if isinstance(step, int) and step > record.steps:
                         record.steps = step
-                    if tool:
-                        record.current_tool = str(tool)
+                    if phase == "thinking":
+                        record.current_tool = None
+                    elif tool:
+                        record.current_tool = tool
+                    record.activity = activity
                     elapsed = round(
                         _now() - (record.started_at or record.created_at), 1
                     )
                     text = f"第 {record.steps} 步"
+                    if activity:
+                        text += f" · {activity}"
                     if record.current_tool:
-                        text += f" · {record.current_tool}"
+                        if activity:
+                            text += f"（{record.current_tool}）"
+                        else:
+                            text += f" · {record.current_tool}"
                     text += f" · 已用 {elapsed:g}s"
                 if self._show_progress:
                     self._emit(
@@ -369,6 +388,7 @@ class TaskManager:
                             "type": "progress",
                             "steps": record.steps,
                             "current_tool": record.current_tool,
+                            "activity": record.activity,
                             "elapsed_s": elapsed,
                             "text": text,
                         },
@@ -423,6 +443,7 @@ class TaskManager:
             record.stopped_reason = stopped_reason
             record.finished_at = _now()
             record.current_tool = None
+            record.activity = None
             if session_id:
                 record.session_id = session_id
             self._args.pop(task_id, None)
