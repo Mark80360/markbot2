@@ -74,6 +74,8 @@ class AgentConfig:
     # 0 = 沿用 max_tokens 的旧行为（旧配置里两者混用，保持兼容）。
     context_window: int = 0
     max_steps: int = 30
+    # 单回合工具调用总数上限（防跑飞）；超限时只执行预算内的调用，其余跳过并收尾
+    max_tool_calls: int = 200
     tool_timeout_s: float = 60.0
     request_timeout_s: float = 120.0
     max_retries: int = 2
@@ -796,6 +798,7 @@ _PROJECT_ALLOWED: dict[str, frozenset[str]] = {
         "model", "max_tokens", "context_window", "max_steps", "tool_timeout_s",
         "request_timeout_s", "max_retries", "retry_backoff_s", "parallel_tools",
         "context_budget_ratio", "max_turn_seconds", "explore_streak_limit",
+        "max_tool_calls",
         "tool_result_max_chars", "circuit_failures", "circuit_cooldown_s",
         "prompt_cache", "vision", "vision_max_images", "prompt_style", "thinking",
         "thinking_budget_tokens", "reasoning_effort", "parallel_tool_calls",
@@ -989,6 +992,15 @@ def _validate_v2_sections(cfg: Config) -> None:
             f"margin={opt.margin!r} margin_checks={opt.margin_checks!r}"
         )
     agent = cfg.agent
+    if (
+        isinstance(agent.max_tool_calls, bool)
+        or not isinstance(agent.max_tool_calls, int)
+        or agent.max_tool_calls < 1
+    ):
+        raise ValueError(
+            "配置项 [agent].max_tool_calls 必须是 >= 1 的整数，"
+            f"收到 {agent.max_tool_calls!r}"
+        )
     if agent.turn_token_budget < 0 or agent.turn_cost_budget < 0 \
             or agent.daily_cost_budget < 0 or agent.daily_token_budget < 0:
         raise ValueError("配置项 [agent] 的 token/成本预算不能为负数（0 表示不限）")

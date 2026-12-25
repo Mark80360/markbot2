@@ -101,6 +101,7 @@ FEISHU_APP_SECRET = "..."
 
 ```toml
 prompt_style = "auto"        # auto | guided | minimal；真实模型默认 minimal（少教学、少提醒）
+max_tool_calls = 200         # 单回合工具调用总数上限；超限时只执行预算内的调用，其余跳过并收尾
 max_turn_seconds = 600       # 单回合墙钟上限（秒）；0 = 不限；>0 时向模型说明本回合时间上限
 thinking = "off"             # Anthropic：off | enabled | adaptive
 thinking_budget_tokens = 0   # enabled 时的思考预算；0 = 自动（至少 1024，且小于 max_tokens）
@@ -213,6 +214,7 @@ api_key = ""                   # 模型服务密钥
 max_tokens = 4096
 context_window = 131072        # 模型上下文窗口（token），与输出上限 max_tokens 是两回事
 max_steps = 30
+max_tool_calls = 200          # 单回合工具调用总数上限；超限时只执行预算内的调用，其余跳过并收尾
 tool_timeout_s = 60
 parallel_tools = true
 max_concurrent_turns = 4       # serve/gateway 同时执行的回合数；同一会话始终串行

@@ -21,6 +21,20 @@ def test_ui_progress_can_be_disabled(tmp_path):
     assert cfg.ui.show_progress is False
 
 
+def test_max_tool_calls_is_configurable_and_must_be_positive(tmp_path):
+    (tmp_path / "config.toml").write_text(
+        "[agent]\nmax_tool_calls = 350\n", encoding="utf-8"
+    )
+    cfg = load_config(home=tmp_path, project_root=tmp_path)
+    assert cfg.agent.max_tool_calls == 350
+
+    (tmp_path / "config.toml").write_text(
+        "[agent]\nmax_tool_calls = 0\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="max_tool_calls"):
+        load_config(home=tmp_path, project_root=tmp_path)
+
+
 def test_project_overrides_user(tmp_path):
     home = tmp_path / "home"
     project = tmp_path / "project"

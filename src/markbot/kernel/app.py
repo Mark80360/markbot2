@@ -420,6 +420,7 @@ class Kernel:
         )
         cfg = LoopConfig(
             max_steps=self.config.agent.max_steps,
+            max_tool_calls=int(self.config.agent.max_tool_calls),
             max_turn_seconds=max_turn_seconds,
             tool_timeout_s=self.config.agent.tool_timeout_s,
             parallel_tools=self.config.agent.parallel_tools,
@@ -554,6 +555,7 @@ class Kernel:
             self.policy,
             LoopConfig(
                 max_steps=steps,
+                max_tool_calls=int(self.config.agent.max_tool_calls),
                 max_turn_seconds=float(
                     getattr(self.config.agent, "max_turn_seconds", 600.0) or 0.0
                 ),

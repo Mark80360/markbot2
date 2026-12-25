@@ -340,6 +340,32 @@ def setup(api: ExtensionAPI) -> None:
 
         payload = receipt.as_dict()
         if not receipt.ok:
+            if receipt.archive_only:
+                # session 归档只读且会记录本次调用，命中归档是必然的预期残留；
+                # 可写记忆/索引/技能已经清理时不能标成 is_error，否则会触发
+                # 连败停滞保护，模型也会误以为删除失败而继续批量重试。
+                if receipt.changed:
+                    content = (
+                        f"已从长期记忆删除 {len(receipt.removed)} 处；"
+                        f"session 归档仍保留 {len(receipt.remaining)} 处历史原文"
+                        "（只读归档按设计不修改，属于正常提示，无需重试）。"
+                    )
+                else:
+                    content = (
+                        "长期记忆中没有找到可删除的条目；"
+                        f"session 归档仍保留 {len(receipt.remaining)} 处历史原文"
+                        "（只读归档按设计不修改，属于正常提示，无需重试）。"
+                    )
+                _audit(
+                    ctx,
+                    "INFO",
+                    "记忆删除完成（归档保留历史引用）",
+                    path=receipt.path,
+                    removed=len(receipt.removed),
+                    archive_remaining=len(receipt.remaining),
+                    changed=receipt.changed,
+                )
+                return ToolResult(content=content, details=payload)
             _audit(
                 ctx, "WARN", "记忆删除被拒绝", path=receipt.path, reason=receipt.message
             )
@@ -419,7 +445,9 @@ def setup(api: ExtensionAPI) -> None:
             name="memory_forget",
             description=(
                 "删除常驻记忆条目，或删除整个 wiki 页"
-                "（删除页面需要用户确认；unrestricted 档位除外）"
+                "（删除页面需要用户确认；unrestricted 档位除外）。"
+                "只清理可写的记忆、索引与技能；只读 session 归档会保留历史原文，"
+                "归档命中属于正常提示，不是删除失败，无需重试。"
             ),
             params=ForgetIn,
             handler=forget,

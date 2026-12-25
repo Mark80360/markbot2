@@ -85,6 +85,7 @@ def test_forget_remaining_honest_for_sessions_and_job_prompt(tmp_path):
 
     receipt = store.forget(text=NEEDLE)
     assert not receipt.ok and not receipt.verified
+    assert not receipt.archive_only  # 还有 cron 任务正文残留，不只是归档
     assert any(item.startswith("sessions/") for item in receipt.remaining)
     assert any("cron/jobs.json" in item for item in receipt.remaining)
     # 可删面仍然真删了

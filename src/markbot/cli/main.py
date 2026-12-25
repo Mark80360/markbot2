@@ -374,6 +374,7 @@ base_url = "{base_url}"                  # 覆盖默认接口地址；同一网�
 max_tokens = 16384             # 单次回复的输出上限（不要填成上下文窗口大小）
 # temperature = 1.0              # 采样温度（0-2）；不写则不发送、用服务端默认值
 max_steps = 100
+max_tool_calls = 200           # 单回合工具调用总数上限；超限时只执行预算内的调用，其余跳过并收尾
 max_turn_seconds = 600         # 单回合墙钟上限（秒）；到 70% 提醒收尾，到时停止并返回当前结果；0 = 不限
 explore_streak_limit = 8       # 同一工具连续调用多少步后提醒模型停止无谓试探
 tool_timeout_s = 60

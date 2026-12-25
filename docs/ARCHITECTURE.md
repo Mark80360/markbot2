@@ -117,6 +117,10 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
 - 防跑飞护栏（ADR 0019）：连续权限拒绝达到上限（默认 3 次）时停止工具调用，并把被拒调用与原因
   交给模型生成面向用户的友好说明（不再下发工具 schema，只产出最终回复）；
   说明生成失败时退回确定性兜底文案，不把原始 `permission denied` 报错直接抛给用户。
+  单回合工具调用总数上限由 `[agent].max_tool_calls` 配置（默认 200）：超限时先执行预算内的调用，
+  其余补齐 guard 结果后收尾（保持 tool_call/result 1:1 配对），不再整批拒绝。`memory_forget`
+  的可写面删除成功但仅剩只读 session 归档命中时返回正常结果并说明“无需重试”，不再计为失败；
+  只有存在非归档残留（如 cron 任务正文、可写面删除失败）时才返回 `is_error`。
 - 验证闭环（ADR 0012）：验证失败不写 `verified_at`（只记失败记录）；
   shell 工具按命令段识别真实验证命令（pytest/ruff/npm test 等），
   `echo pytest`、`pytest || true` 不算；shell 改文件用命令前后

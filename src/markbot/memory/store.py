@@ -589,6 +589,18 @@ class Receipt:
     # 写入时检出的矛盾旧条目（已标记 superseded）；非空表示不是静默共存
     conflicts: list[str] = field(default_factory=list)
 
+    @property
+    def archive_only(self) -> bool:
+        """剩余命中是否全部来自只读 session 归档。
+
+        ``forget`` 按设计不改写 session 归档（见 ADR 0007）；只要当前会话
+        记录了这次调用，归档里就必然还能搜到该词。可写面清干净后这种残留
+        属于预期提示，不是删除失败，工具层不应据此标成 is_error。
+        """
+        return bool(self.remaining) and all(
+            str(item).startswith("sessions/") for item in self.remaining
+        )
+
     def as_dict(self) -> dict:
         return {
             "action": self.action,
@@ -602,6 +614,7 @@ class Receipt:
             "message": self.message,
             "remaining": list(self.remaining),
             "conflicts": list(self.conflicts),
+            "archive_only": self.archive_only,
         }
 
 

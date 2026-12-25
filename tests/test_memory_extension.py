@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -185,6 +186,81 @@ def test_forget_memory_and_wiki_page(tmp_path):
     yes_ctx = _ctx(tmp_path, learned=learned, ui=YesUI())
     removed = _call(tools["memory_forget"], yes_ctx, topic="部署")
     assert not removed.is_error
+
+
+def test_forget_archive_only_is_not_tool_error(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+
+    wiki = _call(
+        tools["memory_remember"], ctx, text="部署使用蓝绿发布", target="wiki", topic="部署"
+    )
+    page = learned / wiki.details["path"]
+    assert page.exists()
+    archive = tmp_path / "sessions" / "sess_old" / "events.jsonl"
+    archive.parent.mkdir(parents=True)
+    archive.write_text(
+        json.dumps({"content": "之前讨论过部署细节"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    forgotten = _call(tools["memory_forget"], ctx, topic="部署")
+
+    assert not forgotten.is_error, forgotten.content
+    assert forgotten.details["archive_only"] is True
+    assert forgotten.details["changed"] is True
+    assert "已从长期记忆删除" in forgotten.content
+    assert "无需重试" in forgotten.content
+    assert "session 归档" in forgotten.content
+    assert not page.exists()
+
+
+def test_forget_archive_only_missing_topic_is_not_error(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+    archive = tmp_path / "sessions" / "sess_old" / "events.jsonl"
+    archive.parent.mkdir(parents=True)
+    archive.write_text('{"content":"提到幽灵主题"}\n', encoding="utf-8")
+
+    forgotten = _call(tools["memory_forget"], ctx, topic="幽灵主题")
+
+    assert not forgotten.is_error, forgotten.content
+    assert forgotten.details["archive_only"] is True
+    assert forgotten.details["changed"] is False
+    assert "没有找到可删除" in forgotten.content
+    assert "无需重试" in forgotten.content
+
+
+def test_forget_non_archive_residual_keeps_error(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+    _call(tools["memory_remember"], ctx, text="部署使用蓝绿发布", target="wiki", topic="部署")
+    archive = tmp_path / "sessions" / "sess_old" / "events.jsonl"
+    archive.parent.mkdir(parents=True)
+    archive.write_text('{"content":"之前讨论过部署细节"}\n', encoding="utf-8")
+    cron = tmp_path / "cron"
+    cron.mkdir()
+    (cron / "jobs.json").write_text(
+        json.dumps(
+            {"jobs": [{"id": "job1", "prompt": "每天汇报部署情况", "tips": ""}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    forgotten = _call(tools["memory_forget"], ctx, topic="部署")
+
+    # cron 任务定义不是归档，属于需要用户处理的残留，仍应报错提示。
+    assert forgotten.is_error
+    assert forgotten.details["archive_only"] is False
+    assert "session archive" in forgotten.content
+    assert any("cron/jobs.json" in item for item in forgotten.details["remaining"])
 
 
 def test_unrestricted_profile_skips_memory_confirmation(tmp_path):

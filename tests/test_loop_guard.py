@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from pydantic import BaseModel
 
 from markbot.api import Tool, ToolResult
+from markbot.kernel.config import load_config
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
 
@@ -154,3 +156,87 @@ def test_denial_summary_failure_falls_back_to_friendly_text(make_kernel):
     tools = [message for message in kernel.session.messages if message.role == "tool"]
     assert len(tools) == 3
     assert all(message.tool_call_id for message in tools)
+
+
+def test_over_budget_batch_executes_allowed_calls_then_guards_rest(
+    tmp_path, home, project, make_kernel
+):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(
+        '[agent]\nprovider = "echo"\nmodel = "echo"\nmax_tool_calls = 2\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(home=home, project_root=project)
+    assert cfg.agent.max_tool_calls == 2
+    replies = [
+        ModelReply(
+            tool_calls=[
+                ToolCall(id=f"c{index}", name="echo", args={"text": f"v{index}"})
+                for index in range(4)
+            ]
+        ),
+        "不应再被调用",
+    ]
+    kernel = make_kernel(provider=ScriptedProvider(replies), config=cfg)
+    assert kernel.loop._cfg.max_tool_calls == 2
+
+    result = asyncio.run(kernel.run("go", archive=False))
+
+    assert result.stopped_reason == "guarded"
+    assert result.tool_calls == 4
+    tools = [message for message in kernel.session.messages if message.role == "tool"]
+    assert [message.tool_call_id for message in tools] == [
+        "c0", "c1", "c2", "c3"
+    ]
+    # 预算内前 2 个正常执行，其余补齐 guard 结果；整批不再全部丢弃
+    assert not tools[0].is_error and not tools[1].is_error
+    assert tools[2].is_error and tools[3].is_error
+    assert all("超过上限" in message.content for message in tools[2:])
+
+
+def test_archive_only_memory_forget_does_not_trip_stagnation(make_kernel, home):
+    """连续多次 memory_forget 仅剩只读归档命中时，应作为成功进展而非连败。"""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(
+        '[agent]\nprovider = "echo"\nmodel = "echo"\n'
+        '[permissions]\nprofile = "unrestricted"\n',
+        encoding="utf-8",
+    )
+    wiki = home / "learned" / "memory" / "wiki"
+    wiki.mkdir(parents=True)
+    topics = [f"archive-topic-{index}" for index in range(10)]
+    for topic in topics:
+        (wiki / f"{topic}.md").write_text(f"# {topic}\n\n内容\n", encoding="utf-8")
+    archive = home / "sessions" / "sess_old" / "events.jsonl"
+    archive.parent.mkdir(parents=True)
+    archive.write_text(
+        "\n".join(
+            json.dumps({"content": f"之前讨论过 {topic}"}, ensure_ascii=False)
+            for topic in topics
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    replies = [
+        ModelReply(
+            tool_calls=[ToolCall(id=f"f{index}", name="memory_forget", args={"topic": topic})]
+        )
+        for index, topic in enumerate(topics)
+    ] + ["整理完成"]
+    kernel = make_kernel(provider=ScriptedProvider(replies))
+
+    result = asyncio.run(kernel.run("go", archive=False))
+
+    assert result.stopped_reason == "completed", result.error
+    assert result.text == "整理完成"
+    assert all(not (wiki / f"{topic}.md").exists() for topic in topics)
+    tools = [message for message in kernel.session.messages if message.role == "tool"]
+    assert len(tools) == len(topics)
+    assert all(not message.is_error for message in tools)
+    assert all("无需重试" in message.content for message in tools)
+    reminders = [
+        str(message.content)
+        for message in kernel.session.messages
+        if message.role == "user"
+    ]
+    assert not any("检测到停滞迹象" in text for text in reminders)

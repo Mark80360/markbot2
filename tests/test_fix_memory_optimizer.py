@@ -99,6 +99,7 @@ def test_forget_true_delete_covers_all_stores_and_reports_session_archive(tmp_pa
 
     # session archive 不能删：明确返回未完全删除，而不是假装成功
     assert not receipt.ok and receipt.changed and not receipt.verified
+    assert receipt.archive_only  # 残留仅在只读 session 归档
     assert any(item.startswith("sessions/") for item in receipt.remaining)
     assert "session archive" in receipt.message and "不能" in receipt.message
     # 可删范围全部真删除，且回执/归档都不保留原文

@@ -237,7 +237,7 @@ class LoopConfig:
     moderation_max_probes: int = 24
     # 防跑飞护栏：重复调用、总调用数、连续权限拒绝、同工具连续探索。
     repeat_tool_limit: int = 3
-    max_tool_calls: int = 100
+    max_tool_calls: int = 200
     permission_denial_limit: int = 3
     explore_streak_limit: int = 8
     # 改了代码却没验证就要结束时，提醒模型验证一次（ADR 0012）
@@ -922,18 +922,45 @@ class AgentLoop:
                 if reply.text.strip():
                     self._status(f"模型: {reply.text.strip()}")
                 if tool_calls_made + len(reply.tool_calls) > self._cfg.max_tool_calls:
+                    # 超限时不再整批丢弃：预算内允许的调用照常执行，其余补齐
+                    # guard 结果后结束回合。调用/结果仍严格 1:1 配对。
+                    remaining_budget = max(
+                        0, self._cfg.max_tool_calls - tool_calls_made
+                    )
+                    allowed_calls = list(reply.tool_calls[:remaining_budget])
+                    skipped_calls = list(reply.tool_calls[remaining_budget:])
                     tool_calls_made += len(reply.tool_calls)
                     session.append_assistant(
                         reply.text,
                         tool_calls=reply.tool_calls,
                         native_blocks=reply.native_blocks,
                     )
-                    # 即使拒绝执行也要补齐 tool result，保持调用/结果配对。
-                    guarded = [
+                    allowed_results: list[ToolResult] = []
+                    if allowed_calls:
+                        allowed_slots: list[ToolResult | None] = [None] * len(allowed_calls)
+                        try:
+                            await self._execute_tools(
+                                session, allowed_calls, allowed_slots, call_signatures
+                            )
+                        except BaseException:
+                            # 取消/异常也要补齐整批结果，保持配对不变量。
+                            results = self._finalize_tool_slots(allowed_slots) + [
+                                ToolResult.error(
+                                    "guard: 工具调用总数超过上限，已跳过", guard=True
+                                )
+                                for _ in skipped_calls
+                            ]
+                            session.append_tool_results(reply.tool_calls, results)
+                            raise
+                        allowed_results = self._finalize_tool_slots(allowed_slots)
+                        allowed_results = self._spill_large_results(
+                            session, allowed_calls, allowed_results
+                        )
+                    results = allowed_results + [
                         ToolResult.error("guard: 工具调用总数超过上限，已跳过", guard=True)
-                        for _ in reply.tool_calls
+                        for _ in skipped_calls
                     ]
-                    session.append_tool_results(reply.tool_calls, guarded)
+                    session.append_tool_results(reply.tool_calls, results)
                     result = TurnResult(
                         tool_calls=tool_calls_made,
                         stopped_reason="guarded",
@@ -941,7 +968,13 @@ class AgentLoop:
                         session_id=session.id,
                         usage=last_usage,
                     )
-                    self._log("WARN", "tool call budget exhausted", session=session.id)
+                    self._log(
+                        "WARN",
+                        "tool call budget exhausted",
+                        session=session.id,
+                        executed=len(allowed_calls),
+                        skipped=len(skipped_calls),
+                    )
                     break
 
                 tool_calls_made += len(reply.tool_calls)
