@@ -51,7 +51,9 @@ CONFIRM_TTL_S = 180.0
 
 # 出站媒体按扩展名决定飞书消息类型（与 markbot 对齐）。
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tiff", ".tif"}
+# 飞书语音消息要求上传 file_type=opus；这些后缀都是 Ogg/Opus 容器。
 AUDIO_EXTS = {".opus", ".ogg", ".oga"}
+# 飞书视频消息（media）只接受 mp4 上传类型；mov/avi 走普通文件（file）。
 VIDEO_EXTS = {".mp4", ".mov", ".avi"}
 FILE_TYPE_MAP = {
     ".opus": "opus",
@@ -64,6 +66,29 @@ FILE_TYPE_MAP = {
     ".ppt": "ppt",
     ".pptx": "ppt",
 }
+# 音频后缀统一按 opus 上传，避免 .ogg/.oga 回落成 stream 后与 audio 消息类型不匹配。
+FILE_TYPE_MAP.update({ext: "opus" for ext in AUDIO_EXTS})
+
+
+def media_msg_type(ext: str) -> str:
+    """扩展名 -> 飞书消息 msg_type；视频消息（media）只支持 mp4。"""
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in VIDEO_EXTS and ext == ".mp4":
+        return "media"
+    return "file"
+
+
+def media_upload_type(ext: str) -> str:
+    """扩展名 -> 飞书上传 file_type，与 :func:`media_msg_type` 保持匹配。"""
+    if ext in AUDIO_EXTS:
+        return "opus"
+    if ext in VIDEO_EXTS and ext == ".mp4":
+        return "mp4"
+    return FILE_TYPE_MAP.get(ext, "stream")
+
 
 # CardKit 流式卡片：元素 id 固定，按增量覆盖内容。
 STREAM_ELEMENT_ID = "streaming_md"

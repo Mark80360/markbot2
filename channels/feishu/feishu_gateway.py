@@ -259,17 +259,22 @@ class _StreamCard:
             self._failed = True
             return False
 
-    def finish(self, text: str) -> bool:
-        """把卡片定稿为最终答复并关闭流式模式；返回是否已展示答复。"""
+    def finish(self, text: str | None = None) -> bool:
+        """把卡片定稿为最终答复并关闭流式模式；返回是否已展示答复。
+
+        ``text`` 是最终展示文本，空串也是有效结果（例如答复只有本地媒体，
+        媒体已单独发送），必须用它覆盖流式过程中推送过的半截 Markdown；
+        仅当调用方完全不传（``None``）时才回退到累积的流式内容。
+        """
         if self._card_id is None or self._failed:
             return False
-        final = (text or "").strip() or self._render().strip()
+        final = self._render().strip() if text is None else text.strip()
         if len(final) > CARD_TEXT_LIMIT:
             self._sequence += 1
             self._client.close_stream_card(self._card_id, self._sequence)
             return False
         ok = True
-        if final and final != self._pushed:
+        if final != self._pushed:
             if not self._refresh_stream_mode():
                 return False
             self._sequence += 1

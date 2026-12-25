@@ -45,14 +45,14 @@ from _shared import strip_local_media_markdown as _shared_strip
 from feishu_common import (
     AUDIO_EXTS,
     CARD_TEXT_LIMIT,
-    FILE_TYPE_MAP,
     IMAGE_EXTS,
     STREAM_ELEMENT_ID,
     TEXT_LIMIT,
-    VIDEO_EXTS,
     _preview,
     log,
     markbot_home,
+    media_msg_type,
+    media_upload_type,
 )
 from feishu_parse import (
     _content_text,
@@ -211,36 +211,70 @@ class FeishuClient:
         on_progress=None,
         session_id: str | None = None,
     ) -> bool:
-        """先发媒体，再按内容复杂度选择 text / post / 卡片发送；全部成功返回 True。
+        """先发媒体，再按内容复杂度选择 text / post / 卡片发送。
+
+        媒体发送失败（包括未通过出站校验）会先单独发一条明确的未送达提示
+        （不暴露本地路径）；提示送达后媒体失败按终态处理，不再自动重发。
 
         ``progress`` / ``on_progress`` 是发件箱分片进度：0=未发送，1=媒体阶段
         完成，>1 表示已送达 progress-1 个文本单元；重试时跳过已送达部分。
+        失败提示没送达时不推进进度并返回 False，交给发件箱重试。
         """
         roots = media_roots_for(self._settings, markbot_home(), session_id=session_id)
+        media_items = [str(item) for item in (media or []) if str(item).strip()]
         valid_media = [
             str(path)
-            for raw in (media or [])
+            for raw in media_items
             if (path := validate_outbound_media(raw, roots)) is not None
         ]
         if progress >= 1:
             # 媒体阶段此前已完成（重试续发），只剥离引用不再重发
             if not reply_in_thread:
                 reply_to = None
-        elif valid_media:
-            try:
-                self.send_media(
+        else:
+            media_failures = max(0, len(media_items) - len(valid_media))
+            if media_failures:
+                log(f"媒体未通过出站校验 chat={chat_id} 数量={media_failures}")
+            if valid_media:
+                sent_media: list[str] = []
+                try:
+                    sent_media = self.send_media(
+                        chat_id,
+                        valid_media,
+                        reply_to=reply_to,
+                        reply_in_thread=reply_in_thread,
+                        roots=roots,
+                    ) or []
+                except RuntimeError as exc:
+                    log(f"发送媒体失败 chat={chat_id}: {exc}")
+                sent_set = {str(Path(item).resolve()) for item in sent_media}
+                missed = [
+                    Path(item)
+                    for item in valid_media
+                    if str(Path(item).resolve()) not in sent_set
+                ]
+                if missed:
+                    log(f"媒体未能送达 chat={chat_id} 数量={len(missed)}")
+                media_failures += len(missed)
+            if media_failures:
+                # 不能静默吞掉媒体失败：单独发一条不含本地路径的提示
+                note = f"⚠️ 有 {media_failures} 个附件未能发送，请重试。"
+                delivered = self._deliver(
                     chat_id,
-                    valid_media,
-                    reply_to=reply_to,
-                    reply_in_thread=reply_in_thread,
-                    roots=roots,
+                    "text",
+                    json.dumps({"text": note}, ensure_ascii=False),
+                    reply_to,
+                    reply_in_thread if reply_to else False,
                 )
-            except RuntimeError as exc:
-                log(f"发送媒体失败 chat={chat_id}: {exc}")
+                if not delivered:
+                    log(f"媒体失败提示发送失败 chat={chat_id}")
+                    return False
+                log(f"媒体失败提示已发送 chat={chat_id} 数量={media_failures}")
+            # 媒体阶段（含失败提示）到此结束；后续文本分片失败重试时不再重发媒体或提示
+            if on_progress is not None:
+                on_progress(1)
             if not reply_in_thread:
                 reply_to = None
-        if progress < 1 and on_progress is not None:
-            on_progress(1)
         text = (text or "").strip()
         stripped = strip_local_media_markdown(text)
         if stripped != text:
@@ -466,12 +500,17 @@ class FeishuClient:
         log(f"图片已上传 {file_path.name} -> {key}")
         return str(key)
 
-    def upload_file(self, file_path: Path) -> str | None:
-        file_type = FILE_TYPE_MAP.get(file_path.suffix.lower(), "stream")
+    def upload_file(self, file_path: Path, *, file_type: str | None = None) -> str | None:
+        suffix = file_path.suffix.lower()
+        kind = file_type or media_upload_type(suffix)
+        file_name = file_path.name
+        if kind == "opus" and suffix in AUDIO_EXTS and suffix != ".opus":
+            # 飞书按 .opus 识别 opus 音频；Ogg/Opus 容器只是换个上传名，内容不变
+            file_name = f"{file_path.stem}.opus"
         try:
             data = self._upload(
                 "/open-apis/im/v1/files",
-                {"file_type": file_type, "file_name": file_path.name},
+                {"file_type": kind, "file_name": file_name},
                 "file",
                 file_path,
             )
@@ -485,6 +524,26 @@ class FeishuClient:
         log(f"文件已上传 {file_path.name} -> {key}")
         return str(key)
 
+    def _deliver_media(
+        self,
+        chat_id: str,
+        msg_type: str,
+        content: dict[str, Any],
+        reply_to: str | None,
+        reply_in_thread: bool,
+        path: Path,
+    ) -> bool:
+        ok = self._deliver(
+            chat_id,
+            msg_type,
+            json.dumps(content, ensure_ascii=False),
+            reply_to,
+            reply_in_thread,
+        )
+        if not ok:
+            log(f"媒体消息未送达 type={msg_type} path={path}")
+        return ok
+
     def send_media(
         self,
         chat_id: str,
@@ -494,7 +553,11 @@ class FeishuClient:
         reply_in_thread: bool = False,
         roots=None,
     ) -> list[str]:
-        """按扩展名选择 image / audio / media / file 消息逐条发送，返回发送成功的本地路径。"""
+        """按扩展名选择 image / audio / media / file 消息逐条发送，返回发送成功的本地路径。
+
+        飞书对 audio/media 的上传 file_type 与消息 msg_type 做严格匹配；按首选类型
+        发送失败时降级为普通文件（stream 上传 + file 消息），避免附件静默丢失。
+        """
         sent: list[str] = []
         first = True
         if roots is None:
@@ -506,34 +569,29 @@ class FeishuClient:
                 continue
             path = validated
             ext = path.suffix.lower()
+            target = reply_to if (first or reply_in_thread) else None
+            thread = reply_in_thread if target else False
+            ok = False
             if ext in IMAGE_EXTS:
                 key = self.upload_image(path)
-                msg_type = "image"
-                content = {"image_key": key}
+                if key:
+                    ok = self._deliver_media(
+                        chat_id, "image", {"image_key": key}, target, thread, path
+                    )
             else:
+                msg_type = media_msg_type(ext)
                 key = self.upload_file(path)
-                if ext in AUDIO_EXTS:
-                    msg_type = "audio"
-                elif ext in VIDEO_EXTS:
-                    # 飞书把视频消息命名为 media
-                    msg_type = "media"
-                else:
-                    msg_type = "file"
-                content = {"file_key": key}
-            if not key:
-                continue
-            target = reply_to if (first or reply_in_thread) else None
-            try:
-                ok = self._deliver(
-                    chat_id,
-                    msg_type,
-                    json.dumps(content, ensure_ascii=False),
-                    target,
-                    reply_in_thread if target else False,
-                )
-            except RuntimeError as exc:
-                log(f"发送媒体消息失败 type={msg_type} path={path}: {exc}")
-                continue
+                if key:
+                    ok = self._deliver_media(
+                        chat_id, msg_type, {"file_key": key}, target, thread, path
+                    )
+                if not ok and msg_type != "file":
+                    log(f"媒体按 {msg_type} 发送失败，降级为文件发送 path={path}")
+                    key = self.upload_file(path, file_type="stream")
+                    if key:
+                        ok = self._deliver_media(
+                            chat_id, "file", {"file_key": key}, target, thread, path
+                        )
             if not ok:
                 continue
             sent.append(str(path.resolve()))

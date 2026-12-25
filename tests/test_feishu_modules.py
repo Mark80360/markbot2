@@ -232,12 +232,15 @@ def test_send_answer_keeps_thread_after_media(channel_path, tmp_path, monkeypatc
     client_module = importlib.import_module("feishu_client")
     client = client_module.FeishuClient(_settings(tmp_path))
     calls: list[tuple] = []
+
+    def fake_send_media(chat_id, media, **kwargs):
+        calls.append(("media", kwargs.get("reply_to"), kwargs.get("reply_in_thread")))
+        return [str(Path(item).resolve()) for item in media]
+
     monkeypatch.setattr(
         client,
         "send_media",
-        lambda chat_id, media, **kwargs: calls.append(
-            ("media", kwargs.get("reply_to"), kwargs.get("reply_in_thread"))
-        ),
+        fake_send_media,
     )
     monkeypatch.setattr(
         client,
@@ -316,6 +319,139 @@ def test_extract_local_media_skips_code_fences(channel_path, tmp_path):
     ]
 
 
+def test_upload_file_declares_audio_as_opus(channel_path, tmp_path, monkeypatch):
+    """飞书语音消息要求上传 file_type=opus；.ogg/.oga 不能再落成 stream。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        client,
+        "_upload",
+        lambda path, fields, field, file_path: (
+            calls.append((path, fields)),
+            {"data": {"file_key": "fk"}},
+        )[1],
+    )
+
+    for name, kind, upload_name in [
+        ("a.opus", "opus", "a.opus"),
+        ("a.ogg", "opus", "a.opus"),
+        ("a.oga", "opus", "a.opus"),
+        ("a.mp4", "mp4", "a.mp4"),
+        ("a.mov", "stream", "a.mov"),
+        ("a.pdf", "pdf", "a.pdf"),
+        ("a.txt", "stream", "a.txt"),
+    ]:
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        assert client.upload_file(path) == "fk"
+        assert calls[-1][1]["file_type"] == kind
+        assert calls[-1][1]["file_name"] == upload_name
+
+    # 降级为普通文件上传时保留原文件名
+    ogg = tmp_path / "reply.ogg"
+    ogg.write_bytes(b"x")
+    assert client.upload_file(ogg, file_type="stream") == "fk"
+    assert calls[-1][1] == {"file_type": "stream", "file_name": "reply.ogg"}
+
+
+def test_send_media_falls_back_to_file_when_audio_rejected(
+    channel_path, tmp_path, monkeypatch
+):
+    """audio 消息被飞书拒绝（如 230055）时降级为普通文件，不能静默丢附件。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    audio = tmp_path / "reply.ogg"
+    audio.write_bytes(b"OggS")
+    uploads: list[str | None] = []
+    deliveries: list[str] = []
+
+    def fake_upload(path, *, file_type=None):
+        uploads.append(file_type)
+        return f"key-{len(uploads)}"
+
+    def fake_deliver(chat_id, msg_type, content, reply_to, reply_in_thread):
+        deliveries.append(msg_type)
+        return msg_type == "file"
+
+    monkeypatch.setattr(client, "upload_file", fake_upload)
+    monkeypatch.setattr(client, "_deliver", fake_deliver)
+
+    sent = client.send_media("oc_1", [str(audio)], roots=(tmp_path,))
+    assert sent == [str(audio.resolve())]
+    assert uploads == [None, "stream"]
+    assert deliveries == ["audio", "file"]
+
+
+def test_send_media_audio_upload_matches_message_type(
+    channel_path, tmp_path, monkeypatch
+):
+    """复现 22:47 事故：.ogg 必须按 opus 上传并以 audio 消息发出，不触发降级。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    audio = tmp_path / "weather-20261226.ogg"
+    audio.write_bytes(b"OggS")
+    uploads: list[dict] = []
+    deliveries: list[str] = []
+    monkeypatch.setattr(
+        client,
+        "_upload",
+        lambda path, fields, field, file_path: (
+            uploads.append(fields),
+            {"data": {"file_key": "fk"}},
+        )[1],
+    )
+    monkeypatch.setattr(
+        client,
+        "_deliver",
+        lambda chat_id, msg_type, content, reply_to, reply_in_thread: (
+            deliveries.append(msg_type),
+            True,
+        )[1],
+    )
+
+    sent = client.send_media("oc_1", [str(audio)], roots=(tmp_path,))
+    assert sent == [str(audio.resolve())]
+    assert uploads == [{"file_type": "opus", "file_name": "weather-20261226.opus"}]
+    assert deliveries == ["audio"]
+
+
+def test_send_media_video_message_only_for_mp4(channel_path, tmp_path, monkeypatch):
+    """飞书 media（视频）消息只支持 mp4 上传类型；mov/avi 按普通文件发送。"""
+    client_module = importlib.import_module("feishu_client")
+    common_module = importlib.import_module("feishu_common")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    uploads: list[str | None] = []
+    deliveries: list[str] = []
+
+    def fake_upload(path, *, file_type=None):
+        uploads.append(file_type or common_module.media_upload_type(path.suffix.lower()))
+        return "fk"
+
+    monkeypatch.setattr(
+        client,
+        "upload_file",
+        fake_upload,
+    )
+    monkeypatch.setattr(
+        client,
+        "_deliver",
+        lambda chat_id, msg_type, content, reply_to, reply_in_thread: (
+            deliveries.append(msg_type),
+            True,
+        )[1],
+    )
+
+    for name in ("clip.mp4", "clip.mov", "clip.avi"):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        assert client.send_media("oc_1", [str(path)], roots=(tmp_path,)) == [
+            str(path.resolve())
+        ]
+    assert uploads == ["mp4", "stream", "stream"]
+    assert deliveries == ["media", "file", "file"]
+
+
 def test_send_answer_strips_media_ref_after_successful_send(
     channel_path, tmp_path, monkeypatch
 ):
@@ -365,6 +501,188 @@ def test_send_answer_never_exposes_local_media_ref(
     assert delivered
     assert all(str(picture) not in content for content in delivered)
     assert all("![" not in json.loads(content)["text"] for content in delivered)
+
+
+def test_send_answer_sends_separate_warning_on_media_failure(
+    channel_path, tmp_path, monkeypatch
+):
+    """媒体失败必须单独发明确提示（不暴露本地路径），提示送达后按终态收尾。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    audio = tmp_path / "reply.ogg"
+    audio.write_bytes(b"OggS")
+    delivered: list[tuple[str, str]] = []
+    progress: list[int] = []
+    monkeypatch.setattr(client, "send_media", lambda *a, **k: [])
+    monkeypatch.setattr(
+        client,
+        "_deliver",
+        lambda chat_id, msg_type, content, reply_to, reply_in_thread: (
+            delivered.append((msg_type, content)),
+            True,
+        )[1],
+    )
+
+    ok = client.send_answer(
+        "oc_1", f"![语音]({audio})", media=[str(audio)], on_progress=progress.append
+    )
+    assert ok is True
+    assert progress == [1]  # 失败提示送达后媒体阶段收尾
+    assert len(delivered) == 1
+    msg_type, content = delivered[0]
+    assert msg_type == "text"
+    note = json.loads(content)["text"]
+    assert "附件未能发送" in note
+    assert str(audio) not in note
+    assert "![" not in note
+
+
+def test_send_answer_retries_when_media_failure_warning_fails(
+    channel_path, tmp_path, monkeypatch
+):
+    """失败提示没送达时返回 False 且不推进进度，重试会重发媒体，成功则不再提示。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    audio = tmp_path / "reply.ogg"
+    audio.write_bytes(b"OggS")
+    delivered: list[tuple[str, str]] = []
+    progress: list[int] = []
+    media_results = [[], [str(audio.resolve())]]
+    state = {"media": 0, "deliver": 0}
+
+    def fake_send_media(*args, **kwargs):
+        result = media_results[state["media"]]
+        state["media"] += 1
+        return result
+
+    def fake_deliver(chat_id, msg_type, content, reply_to, reply_in_thread):
+        state["deliver"] += 1
+        delivered.append((msg_type, content))
+        return state["deliver"] > 1  # 首次失败提示没送达
+
+    monkeypatch.setattr(client, "send_media", fake_send_media)
+    monkeypatch.setattr(client, "_deliver", fake_deliver)
+
+    assert (
+        client.send_answer(
+            "oc_1", f"![语音]({audio})", media=[str(audio)], on_progress=progress.append
+        )
+        is False
+    )
+    assert progress == []
+    assert delivered and "附件未能发送" in json.loads(delivered[0][1])["text"]
+
+    # 重试：媒体这次发送成功，不再发失败提示
+    assert (
+        client.send_answer(
+            "oc_1", f"![语音]({audio})", media=[str(audio)], on_progress=progress.append
+        )
+        is True
+    )
+    assert progress == [1]
+    assert state["media"] == 2
+    assert len(delivered) == 1  # 只有第一次的失败提示尝试
+
+
+def test_send_answer_warns_only_for_failed_media_on_partial_failure(
+    channel_path, tmp_path, monkeypatch
+):
+    """多附件只失败一部分时，提示数量要准确，文本照发且不泄露本地路径。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    first = tmp_path / "one.png"
+    second = tmp_path / "two.png"
+    first.write_bytes(b"png")
+    second.write_bytes(b"png")
+    delivered: list[tuple[str, str]] = []
+    progress: list[int] = []
+    monkeypatch.setattr(client, "send_media", lambda *a, **k: [str(first.resolve())])
+    monkeypatch.setattr(
+        client,
+        "_deliver",
+        lambda chat_id, msg_type, content, reply_to, reply_in_thread: (
+            delivered.append((msg_type, content)),
+            True,
+        )[1],
+    )
+
+    ok = client.send_answer(
+        "oc_1",
+        f"见附件：\n![一]({first})\n![二]({second})",
+        media=[str(first), str(second)],
+        on_progress=progress.append,
+    )
+    assert ok is True
+    assert progress == [1, 2]
+    assert len(delivered) == 2
+    note = json.loads(delivered[0][1])["text"]
+    assert "有 1 个附件未能发送" in note
+    body = json.loads(delivered[1][1])["text"]
+    assert body.strip() == "见附件："
+    assert all(str(first) not in content and str(second) not in content for _t, content in delivered)
+    assert all("![" not in content for _t, content in delivered)
+
+
+def test_send_answer_retry_after_media_failure_keeps_warning_and_text(
+    channel_path, tmp_path, monkeypatch
+):
+    """媒体失败提示已送达后，长卡片分片失败重试时不得重发媒体或提示。"""
+    client_module = importlib.import_module("feishu_client")
+    client = client_module.FeishuClient(_settings(tmp_path))
+    audio = tmp_path / "reply.ogg"
+    audio.write_bytes(b"OggS")
+    delivered: list[tuple[str, str]] = []
+    progress: list[int] = []
+    media_calls = 0
+    state = {"fail_card": True}
+
+    def fake_send_media(*args, **kwargs):
+        nonlocal media_calls
+        media_calls += 1
+        return []
+
+    def fake_deliver(chat_id, msg_type, content, reply_to, reply_in_thread):
+        delivered.append((msg_type, content))
+        if msg_type == "text":
+            return True  # 失败提示
+        if state["fail_card"]:
+            state["fail_card"] = False
+            return False
+        return True
+
+    monkeypatch.setattr(client, "send_media", fake_send_media)
+    monkeypatch.setattr(client, "_deliver", fake_deliver)
+
+    text = f"开头\n![语音]({audio})\n" + ("长" * 12500)
+    assert (
+        client.send_answer(
+            "oc_1", text, media=[str(audio)], on_progress=progress.append
+        )
+        is False
+    )
+    assert progress == [1]  # 失败提示已送达
+    assert delivered[0][0] == "text"
+    assert "附件未能发送" in json.loads(delivered[0][1])["text"]
+
+    assert (
+        client.send_answer(
+            "oc_1",
+            text,
+            media=[str(audio)],
+            progress=progress[-1],
+            on_progress=progress.append,
+        )
+        is True
+    )
+    assert media_calls == 1
+    assert (
+        sum(
+            msg_type == "text" and "附件未能发送" in json.loads(content)["text"]
+            for msg_type, content in delivered
+        )
+        == 1
+    )
+    assert len([content for msg_type, content in delivered if msg_type == "interactive"]) >= 2
 
 
 def test_process_stream_card_omits_local_media_markdown(
@@ -504,8 +822,43 @@ def test_stream_card_feed_drops_local_media_markdown(channel_path, tmp_path):
     assert pushed and str(picture) not in pushed[0]
     assert "完成。" in pushed[0]
     # 没有最终文本时用累积内容兜底，同样不能带回原始路径
-    assert stream.finish("") is True
+    assert stream.finish(None) is True
     assert str(picture) not in pushed[-1]
+
+
+def test_stream_card_finish_clears_stale_partial_media_prefix(
+    channel_path, tmp_path, monkeypatch
+):
+    """答复只有本地媒体时，最终空文本必须覆盖流式中推出的半截链接前缀。"""
+    gateway_module = importlib.import_module("feishu_gateway")
+    now = [1000.0]
+    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: now[0])
+    audio = tmp_path / "weather-20261226.ogg"
+    audio.write_bytes(b"OggS")
+    answer = f"[weather-20261226.ogg]({audio})"
+    prefix = answer[: answer.index("/", answer.index("](")) + 1]
+    pushed: list[str] = []
+
+    class FakeClient:
+        def create_stream_card(self, *_args, **_kwargs):
+            return "card_1"
+
+        def update_stream_card(self, card_id, text, sequence):
+            pushed.append(text)
+            return True
+
+        def close_stream_card(self, card_id, sequence):
+            return True
+
+    stream = gateway_module._StreamCard(FakeClient(), "oc_1", "om_1", False)
+    stream.feed(prefix)
+    assert prefix == "[weather-20261226.ogg](/"
+    assert pushed[-1] == prefix  # 未闭合的链接前缀会被原样推上卡片
+    now[0] += 0.1
+    stream.feed(answer[len(prefix) :])  # 节流窗口内补齐完整链接
+    assert stream.finish("") is True
+    assert pushed[-1] == ""
+    assert stream._pushed == ""
 
 
 def test_stream_card_reopens_before_feishu_ten_minute_close(channel_path, monkeypatch):
