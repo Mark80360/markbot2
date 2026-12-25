@@ -68,6 +68,8 @@ FILE_TYPE_MAP = {
 # CardKit 流式卡片：元素 id 固定，按增量覆盖内容。
 STREAM_ELEMENT_ID = "streaming_md"
 STREAM_EDIT_INTERVAL = 0.5
+# 飞书流式更新模式在开启 10 分钟后自动关闭；提前重开，避免长回合卡片冻结。
+STREAM_REOPEN_INTERVAL = 8 * 60
 
 
 def log_path() -> Path:

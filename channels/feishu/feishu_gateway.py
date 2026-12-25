@@ -56,6 +56,7 @@ from feishu_common import (
     CARD_TEXT_LIMIT,
     CONFIRM_TTL_S,
     STREAM_EDIT_INTERVAL,
+    STREAM_REOPEN_INTERVAL,
     _auth_token,
     _preview,
     log,
@@ -183,10 +184,11 @@ class _StreamCard:
         self._text = ""
         self._pushed = ""
         self._card_id: str | None = None
-        self._sequence = 1
+        self._sequence = 0  # 已用的最大序号；每次卡片操作前递增
         self._last_edit = 0.0
         self._failed = False
         self._status = ""
+        self._opened_at = 0.0
 
     def _render(self) -> str:
         """卡片不接受本地图片路径（飞书要求 image_key），推送前先剔除媒体 Markdown。"""
@@ -201,28 +203,9 @@ class _StreamCard:
         self._status = str(text).strip()
         content = self._render()
         now = time.monotonic()
-        if self._card_id is None:
-            card_id = self._client.create_stream_card(
-                self._chat_id, self._reply_to, self._reply_in_thread
-            )
-            if not card_id:
-                self._failed = True
-                return
-            self._card_id = card_id
-            if self._client.update_stream_card(card_id, content, self._sequence):
-                self._last_edit = now
-                self._pushed = content
-            else:
-                self._failed = True
+        if self._card_id is not None and now - self._last_edit < STREAM_EDIT_INTERVAL:
             return
-        if now - self._last_edit < STREAM_EDIT_INTERVAL:
-            return
-        self._sequence += 1
-        if self._client.update_stream_card(self._card_id, content, self._sequence):
-            self._last_edit = now
-            self._pushed = content
-        else:
-            self._failed = True
+        self._push(content, now)
 
     def feed(self, delta: str) -> None:
         """收到一段增量文本：必要时创建卡片，并按节流更新内容。"""
@@ -234,28 +217,47 @@ class _StreamCard:
             return
         content = self._render()
         now = time.monotonic()
+        if self._card_id is not None and now - self._last_edit < STREAM_EDIT_INTERVAL:
+            return
+        self._push(content, now)
+
+    def _refresh_stream_mode(self) -> bool:
+        """临近飞书 10 分钟自动关闭时限时重开流式模式，沿用同一张卡片。
+
+        飞书按「上次开启」计时；流式模式还开着时直接再设 true 不会续期，
+        所以先关再开（仍关闭时关的操作可能报错，不影响随后重开）。
+        """
+        if time.monotonic() - self._opened_at < STREAM_REOPEN_INTERVAL:
+            return True
+        self._sequence += 1
+        self._client.close_stream_card(self._card_id, self._sequence)
+        self._sequence += 1
+        if not self._client.reopen_stream_card(self._card_id, self._sequence):
+            return False
+        self._opened_at = time.monotonic()
+        return True
+
+    def _push(self, content: str, now: float) -> bool:
         if self._card_id is None:
             card_id = self._client.create_stream_card(
                 self._chat_id, self._reply_to, self._reply_in_thread
             )
             if not card_id:
                 self._failed = True
-                return
+                return False
             self._card_id = card_id
-            if self._client.update_stream_card(card_id, content, self._sequence):
-                self._last_edit = now
-                self._pushed = content
-            else:
-                self._failed = True
-            return
-        if now - self._last_edit < STREAM_EDIT_INTERVAL:
-            return
+            self._opened_at = now
+        elif not self._refresh_stream_mode():
+            self._failed = True
+            return False
         self._sequence += 1
         if self._client.update_stream_card(self._card_id, content, self._sequence):
             self._last_edit = now
             self._pushed = content
+            return True
         else:
             self._failed = True
+            return False
 
     def finish(self, text: str) -> bool:
         """把卡片定稿为最终答复并关闭流式模式；返回是否已展示答复。"""
@@ -268,6 +270,8 @@ class _StreamCard:
             return False
         ok = True
         if final and final != self._pushed:
+            if not self._refresh_stream_mode():
+                return False
             self._sequence += 1
             ok = self._client.update_stream_card(
                 self._card_id, final, self._sequence

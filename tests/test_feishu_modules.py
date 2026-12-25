@@ -507,3 +507,94 @@ def test_stream_card_feed_drops_local_media_markdown(channel_path, tmp_path):
     assert stream.finish("") is True
     assert str(picture) not in pushed[-1]
 
+
+def test_stream_card_reopens_before_feishu_ten_minute_close(channel_path, monkeypatch):
+    """飞书流式模式 10 分钟自动关闭：长回合要原地重开，后续进度和最终答复仍写同一张卡。"""
+    gateway_module = importlib.import_module("feishu_gateway")
+    now = [1000.0]
+    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: now[0])
+    calls: list[tuple] = []
+
+    class FakeClient:
+        def create_stream_card(self, *_args, **_kwargs):
+            calls.append(("create",))
+            return "card_1"
+
+        def reopen_stream_card(self, card_id, sequence):
+            calls.append(("reopen", card_id, sequence))
+            return True
+
+        def update_stream_card(self, card_id, text, sequence):
+            calls.append(("update", card_id, text, sequence))
+            return True
+
+        def close_stream_card(self, card_id, sequence):
+            calls.append(("close", card_id, sequence))
+            return True
+
+    stream = gateway_module._StreamCard(FakeClient(), "oc_1", "om_1", False)
+    stream.set_status("第 56 步 · 管理进程中…（process_read） · 已用 580s")
+    now[0] += gateway_module.STREAM_REOPEN_INTERVAL + 1
+    stream.set_status("第 57 步 · 思考中… · 已用 601s")
+    assert stream.finish("最终答复") is True
+
+    assert [call[0] for call in calls] == [
+        "create", "update", "close", "reopen", "update", "update", "close",
+    ]
+    assert [call[-1] for call in calls if call[0] != "create"] == [1, 2, 3, 4, 5, 6]
+    assert calls[1][2].startswith("⏳ 第 56 步")
+    assert calls[4][2].startswith("⏳ 第 57 步")
+    assert calls[5][2] == "最终答复"
+
+
+def test_stream_card_finish_reopens_after_long_tool_wait(channel_path, monkeypatch):
+    """状态更新后若长时间无进度，定稿前也要先重开，不能把最终答复另发一条消息。"""
+    gateway_module = importlib.import_module("feishu_gateway")
+    now = [1000.0]
+    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: now[0])
+    calls: list[tuple] = []
+
+    class FakeClient:
+        def create_stream_card(self, *_args, **_kwargs):
+            return "card_1"
+
+        def reopen_stream_card(self, card_id, sequence):
+            calls.append(("reopen", card_id, sequence))
+            return True
+
+        def update_stream_card(self, card_id, text, sequence):
+            calls.append(("update", card_id, text, sequence))
+            return True
+
+        def close_stream_card(self, card_id, sequence):
+            calls.append(("close", card_id, sequence))
+            return True
+
+    stream = gateway_module._StreamCard(FakeClient(), "oc_1", "om_1", False)
+    stream.set_status("第 56 步 · 管理进程中…（process_read）")
+    now[0] += 601
+    assert stream.finish("达到最大步数 120") is True
+
+    assert [call[0] for call in calls] == ["update", "close", "reopen", "update", "close"]
+    assert [call[-1] for call in calls] == [1, 2, 3, 4, 5]
+    assert calls[-2][2] == "达到最大步数 120"
+
+
+def test_reopen_stream_card_enables_streaming_mode(channel_path, monkeypatch):
+    client_module = importlib.import_module("feishu_client")
+    client = object.__new__(client_module.FeishuClient)
+    calls: list[tuple] = []
+
+    def fake_api(method, path, payload=None, **_kwargs):
+        calls.append((method, path, payload))
+        return {}
+
+    monkeypatch.setattr(client, "_api", fake_api)
+    assert client.reopen_stream_card("card_1", 7) is True
+
+    method, path, payload = calls[-1]
+    assert method == "PATCH"
+    assert path.endswith("/open-apis/cardkit/v1/cards/card_1/settings")
+    assert json.loads(payload["settings"]) == {"config": {"streaming_mode": True}}
+    assert payload["sequence"] == 7
+    assert payload["uuid"]

@@ -608,8 +608,10 @@ class FeishuClient:
             log(f"更新流式卡片失败 card={card_id}: {exc}")
             return False
 
-    def close_stream_card(self, card_id: str, sequence: int) -> bool:
-        settings = json.dumps({"config": {"streaming_mode": False}}, ensure_ascii=False)
+    def _set_stream_mode(self, card_id: str, enabled: bool, sequence: int) -> bool:
+        settings = json.dumps(
+            {"config": {"streaming_mode": enabled}}, ensure_ascii=False
+        )
         try:
             self._api(
                 "PATCH",
@@ -618,8 +620,15 @@ class FeishuClient:
             )
             return True
         except RuntimeError as exc:
-            log(f"关闭流式模式失败 card={card_id}: {exc}")
+            log(f"{'开启' if enabled else '关闭'}流式模式失败 card={card_id}: {exc}")
             return False
+
+    def reopen_stream_card(self, card_id: str, sequence: int) -> bool:
+        """重新开启流式更新模式（飞书开启 10 分钟后会自动关闭）。"""
+        return self._set_stream_mode(card_id, True, sequence)
+
+    def close_stream_card(self, card_id: str, sequence: int) -> bool:
+        return self._set_stream_mode(card_id, False, sequence)
 
 
 # ---------------------------------------------------------------- 纯文本工具
