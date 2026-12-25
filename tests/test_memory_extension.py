@@ -254,7 +254,8 @@ def test_forget_non_archive_residual_keeps_error(tmp_path):
         encoding="utf-8",
     )
 
-    forgotten = _call(tools["memory_forget"], ctx, topic="部署")
+    # 这里验证的是 text 清理模式：cron 任务定义不可删，残留应如实报错。
+    forgotten = _call(tools["memory_forget"], ctx, text="部署")
 
     # cron 任务定义不是归档，属于需要用户处理的残留，仍应报错提示。
     assert forgotten.is_error

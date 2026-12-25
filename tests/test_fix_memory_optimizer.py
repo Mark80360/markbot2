@@ -125,6 +125,63 @@ def test_forget_topic_deletes_page_index_and_skill(tmp_path):
     assert "deploy" not in index["entries"]
 
 
+def test_forget_topic_is_page_scoped_not_a_substring_sweep(tmp_path):
+    """forget(topic=...) 只删精确目标页；不能误删提到同名子串的其他页/常驻条目。"""
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    store.remember("noca 旧页事实", target="wiki", topic="noca")
+    store.remember(
+        "本机常驻服务：tangmao-lab-serve 监听 9091；另有 noca 进程监听 8090",
+        target="wiki",
+        topic="local-services-ports",
+    )
+    store.remember(
+        "本机常驻服务端口：8080=noca gateway（未跑通时不监听）",
+        target="wiki",
+        topic="voice-service-ports",
+    )
+    store.remember("noca-cli 的独立事实（不应被 noca 页删除波及）", target="wiki", topic="noca-cli")
+    store.remember("常驻条目提到 noca，但不属于 noca 页面")
+
+    wiki = learned / "memory" / "wiki"
+    keep_pages = {
+        name: (wiki / f"{name}.md").read_text(encoding="utf-8")
+        for name in ("local-services-ports", "voice-service-ports", "noca-cli")
+    }
+    receipt = store.forget(topic="noca")
+
+    assert receipt.ok and receipt.changed and receipt.verified
+    assert not (wiki / "noca.md").exists()
+    for name, before in keep_pages.items():
+        assert (wiki / f"{name}.md").read_text(encoding="utf-8") == before
+    assert "常驻条目提到 noca，但不属于 noca 页面" in store.resident_path.read_text(
+        encoding="utf-8"
+    )
+    assert "noca" not in store.read_index()
+    assert "local-services-ports" in store.read_index()
+
+
+def test_forget_topic_does_not_delete_other_page_that_would_become_hollow(tmp_path):
+    """回归：旧实现会删掉 ``markbot-memory-idle-loop`` 这类只含子串引用的页面。"""
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    store.remember("markbot-memory-idle 的旧页事实", target="wiki", topic="markbot-memory-idle")
+    store.remember(
+        "补充：markbot-memory-idle 循环对应 sv-memory-idle",
+        target="wiki",
+        topic="markbot-memory-idle-loop",
+    )
+    loop_page = learned / "memory" / "wiki" / "markbot-memory-idle-loop.md"
+    before = loop_page.read_text(encoding="utf-8")
+
+    receipt = store.forget(topic="markbot-memory-idle")
+
+    assert receipt.ok and receipt.changed
+    assert not (learned / "memory" / "wiki" / "markbot-memory-idle.md").exists()
+    assert loop_page.read_text(encoding="utf-8") == before
+    assert "markbot-memory-idle-loop" in store.read_index()
+
+
 # ---------------------------------------------------------------- consolidator
 def test_consolidator_shards_truncated_excerpt_and_advances_only_when_complete(tmp_path):
     home = tmp_path / "home"

@@ -1366,22 +1366,28 @@ class MemoryStore:
 
     @_learned_locked
     def forget(self, *, text: str = "", topic: str = "", session_id: str = "") -> Receipt:
-        """真删除：覆盖全部已知副本面。
+        """删除长期记忆，按 ``text`` / ``topic`` 区分作用域。
 
-        resident/wiki/index/archive/skills、learned 其余文件
-        （tool_notes/strategy/sub_agents/manifest）、staging、记忆与
-        优化器快照、optimizer 整树（runs/rejected/pending 等）、
-        logs/interaction 与 logs/runtime、cron/runs、cron/jobs.json
-        的 tips 字段、usage 计数与向量索引（无原文，同步删向量）。
+        - ``text``：真删除内容，覆盖全部已知副本面。resident/wiki/index/archive/skills、
+          learned 其余文件（tool_notes/strategy/sub_agents/manifest）、staging、记忆与
+          优化器快照、optimizer 整树（runs/rejected/pending 等）、logs/interaction 与
+          logs/runtime、cron/runs、cron/jobs.json 的 tips 字段、usage 计数与向量索引
+          （无原文，同步删向量）都会按片段清理。
+        - ``topic``：只删除精确匹配的 wiki 页、索引项与同名 skill；不再按子串扫描
+          其他页面、常驻记忆、archive、日志或快照。短 topic（如 ``noca``）曾因全局
+          ``contains`` 把其他页面的正文行删空并整页误删，这里保持页面级作用域。
+
         删除的原文不进 archive、不进回执（``removed`` 只记位置标签）。
-        清不掉的（如 session archive 原始会话、jobs.json 非 tips 字段）
-        明确返回 ``ok=False`` 并在 ``remaining`` 列出残留；
-        ``verified`` 只在写后全扫描面复查干净时为 True。
+        ``text`` 模式下清不掉的（如 session archive 原始会话、jobs.json 非 tips 字段）
+        明确返回 ``ok=False`` 并在 ``remaining`` 列出残留；``verified`` 在写后复查干净时为 True。
+        session archive 两种模式都只查不删，命中会如实返回。
         """
         topic = _normalize(topic)
         needle = _normalize(text)
         if not topic and not needle:
             return self._refuse("forget", "需要提供 text 或 topic", "", session_id)
+        # topic-only 是页面级删除；显式给 text 时才走全副本内容清理。
+        topic_only = bool(topic) and not needle
         slug = parse_entity_topic(topic)[2] if topic else ""
         needles = [item for item in dict.fromkeys([needle, topic, slug]) if item]
         home = self.root.parent
@@ -1450,16 +1456,23 @@ class MemoryStore:
 
         # 删除前记下命中 doc 的 key，事后同步清 usage/向量（两者只存哈希）
         try:
+            docs = self._corpus("all").docs
+        except Exception:  # noqa: BLE001 - 语料不可读时仍继续删文件面
+            docs = []
+        if topic_only:
+            target_rel = f"{WIKI_REL}/{slug}.md"
+            matching_doc_keys = {
+                doc.doc_key for doc in docs if doc.path == target_rel
+            }
+        else:
             matching_doc_keys = {
                 doc.doc_key
-                for doc in self._corpus("all").docs
+                for doc in docs
                 if contains(doc.body) or contains(doc.title) or contains(doc.path)
             }
-        except Exception:  # noqa: BLE001 - 语料不可读时仍继续删文件面
-            matching_doc_keys = set()
 
         # resident
-        if self.resident_path.exists():
+        if not topic_only and self.resident_path.exists():
             plan_lines(self.resident_path, RESIDENT_REL, delete_if_hollow=False)
         # wiki pages + archive
         if self.wiki_dir.exists():
@@ -1468,29 +1481,34 @@ class MemoryStore:
                 if topic and page.stem == slug:
                     plan.append((page, None, rel))
                     deleted_pages.add(page.stem)
-                elif plan_lines(page, rel, delete_if_hollow=True):
+                elif not topic_only and plan_lines(page, rel, delete_if_hollow=True):
                     if plan and plan[-1][0] == page and plan[-1][1] is None:
                         deleted_pages.add(page.stem)
             archive_dir = self.wiki_dir / "archive"
-            if archive_dir.exists():
+            if not topic_only and archive_dir.exists():
                 for page in sorted(archive_dir.glob("*.md")):
                     plan_lines(
                         page, f"{WIKI_REL}/archive/{page.name}", delete_if_hollow=True
                     )
         # index entries
         index = self._read_index()
-        kept_index = {
-            key: entry
-            for key, entry in index.items()
-            if key not in deleted_pages
-            and not (topic and key == slug)
-            and not contains(key)
-            and not (
+
+        def index_hit(key: str, entry: object) -> bool:
+            if key in deleted_pages or (topic and key == slug):
+                return True
+            if topic_only:
+                return False
+            return contains(key) or (
                 isinstance(entry, dict)
                 and contains(
                     f"{entry.get('title') or ''} {entry.get('summary') or ''}"
                 )
             )
+
+        kept_index = {
+            key: entry
+            for key, entry in index.items()
+            if not index_hit(key, entry)
         }
         if kept_index != index:
             plan.append((self.index_path, self._dump_index(kept_index), INDEX_REL))
@@ -1500,7 +1518,7 @@ class MemoryStore:
             for skill_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
                 skill_md = skill_dir / "SKILL.md"
                 whole = bool(topic and skill_dir.name == slug)
-                if not whole and skill_md.exists():
+                if not whole and not topic_only and skill_md.exists():
                     try:
                         body = skill_md.read_text(encoding="utf-8", errors="replace")
                     except OSError:
@@ -1515,76 +1533,79 @@ class MemoryStore:
                 if whole:
                     plan.append((skill_dir, None, f"skills/{skill_dir.name}"))
                     continue
+                if topic_only:
+                    continue
                 for rel, path in iter_tree_files(skill_dir):
                     plan_lines(
                         path,
                         f"skills/{skill_dir.name}/{rel}",
                         delete_if_hollow=True,
                     )
-        # staging（整理器候选计划等运行时暂存）：JSON 按结构剪枝，其余逐行
-        plan_tree(home / "memory" / "staging", "memory/staging")
-        # 索引损坏备份也可能含原文，一并清除
-        memory_home = home / "memory"
-        if memory_home.exists():
-            for backup in sorted(memory_home.glob("index-corrupt-*.json")):
-                if contains(backup.read_bytes().decode("utf-8", errors="ignore")):
-                    plan.append((backup, None, f"memory/{backup.name}"))
-        # 快照里是 learned/ 的整份副本：留着等于没删，整份快照一并清除
-        for snapshots_root, label_prefix in (
-            (home / "memory" / "snapshots", "memory/snapshots"),
-            (home / "snapshots", "snapshots"),
-        ):
-            if not snapshots_root.exists():
-                continue
-            for snap in sorted(p for p in snapshots_root.iterdir() if p.is_dir()):
-                if any(
-                    contains(path.read_bytes().decode("utf-8", errors="ignore"))
-                    for _rel, path in iter_tree_files(snap)
-                ):
-                    plan.append((snap, None, f"{label_prefix}/{snap.name}"))
-
-        # learned 其余副本：tool_notes / strategy 其它文件 / sub_agents /
-        # manifest 等（已计划的 resident/wiki/skills 自动跳过）
-        plan_tree(self.root, "learned")
-        # optimizer 整树副本：runs / rejected / pending 及其它（副本保留
-        # 上限归 D 线，这里只保证 forget 扫描面覆盖整树）
-        plan_tree(home / "optimizer", "optimizer")
-        # 交互/运行日志里的报文副本
-        plan_tree(home / "logs" / "interaction", "logs/interaction")
-        plan_tree(home / "logs" / "runtime", "logs/runtime")
-        # cron 运行明细副本
-        plan_tree(home / "cron" / "runs", "cron/runs")
-        # home/memory 其余运行时文件（cursor/usage/失败状态等）
-        if memory_home.exists():
-            for path in sorted(memory_home.glob("*.json")):
-                if path.name.startswith("index-corrupt-"):
-                    continue
-                plan_json_file(path, f"memory/{path.name}")
-        # cron tips：只清 jobs.json 的 tips 字段；非 tips 字段命中
-        # （如任务 prompt 本身）不擅自改任务定义，如实列 remaining。
         remaining: list[str] = []
-        jobs_path = home / "cron" / "jobs.json"
-        if jobs_path.exists():
-            try:
-                jobs_data = json.loads(jobs_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                jobs_data = None
-            if jobs_data is not None:
-                cleaned, tips_changed, other_hits = _prune_cron_tips(
-                    jobs_data, needles
-                )
-                if tips_changed:
-                    plan.append(
-                        (
-                            jobs_path,
-                            json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n",
-                            "cron/jobs.json:tips",
-                        )
+        memory_home = home / "memory"
+        if not topic_only:
+            # staging（整理器候选计划等运行时暂存）：JSON 按结构剪枝，其余逐行
+            plan_tree(home / "memory" / "staging", "memory/staging")
+            # 索引损坏备份也可能含原文，一并清除
+            if memory_home.exists():
+                for backup in sorted(memory_home.glob("index-corrupt-*.json")):
+                    if contains(backup.read_bytes().decode("utf-8", errors="ignore")):
+                        plan.append((backup, None, f"memory/{backup.name}"))
+            # 快照里是 learned/ 的整份副本：留着等于没删，整份快照一并清除
+            for snapshots_root, label_prefix in (
+                (home / "memory" / "snapshots", "memory/snapshots"),
+                (home / "snapshots", "snapshots"),
+            ):
+                if not snapshots_root.exists():
+                    continue
+                for snap in sorted(p for p in snapshots_root.iterdir() if p.is_dir()):
+                    if any(
+                        contains(path.read_bytes().decode("utf-8", errors="ignore"))
+                        for _rel, path in iter_tree_files(snap)
+                    ):
+                        plan.append((snap, None, f"{label_prefix}/{snap.name}"))
+
+            # learned 其余副本：tool_notes / strategy 其它文件 / sub_agents /
+            # manifest 等（已计划的 resident/wiki/skills 自动跳过）
+            plan_tree(self.root, "learned")
+            # optimizer 整树副本：runs / rejected / pending 及其它（副本保留
+            # 上限归 D 线，这里只保证 forget 扫描面覆盖整树）
+            plan_tree(home / "optimizer", "optimizer")
+            # 交互/运行日志里的报文副本
+            plan_tree(home / "logs" / "interaction", "logs/interaction")
+            plan_tree(home / "logs" / "runtime", "logs/runtime")
+            # cron 运行明细副本
+            plan_tree(home / "cron" / "runs", "cron/runs")
+            # home/memory 其余运行时文件（cursor/usage/失败状态等）
+            if memory_home.exists():
+                for path in sorted(memory_home.glob("*.json")):
+                    if path.name.startswith("index-corrupt-"):
+                        continue
+                    plan_json_file(path, f"memory/{path.name}")
+            # cron tips：只清 jobs.json 的 tips 字段；非 tips 字段命中
+            # （如任务 prompt 本身）不擅自改任务定义，如实列 remaining。
+            jobs_path = home / "cron" / "jobs.json"
+            if jobs_path.exists():
+                try:
+                    jobs_data = json.loads(jobs_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    jobs_data = None
+                if jobs_data is not None:
+                    cleaned, tips_changed, other_hits = _prune_cron_tips(
+                        jobs_data, needles
                     )
-                if other_hits:
-                    remaining.append("cron/jobs.json（非 tips 字段）")
-            elif contains(jobs_path.read_bytes().decode("utf-8", errors="ignore")):
-                remaining.append("cron/jobs.json（无法解析）")
+                    if tips_changed:
+                        plan.append(
+                            (
+                                jobs_path,
+                                json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n",
+                                "cron/jobs.json:tips",
+                            )
+                        )
+                    if other_hits:
+                        remaining.append("cron/jobs.json（非 tips 字段）")
+                elif contains(jobs_path.read_bytes().decode("utf-8", errors="ignore")):
+                    remaining.append("cron/jobs.json（无法解析）")
 
         # session archive：只查不删，命中必须明确返回
         sessions = home / "sessions"
@@ -1638,13 +1659,20 @@ class MemoryStore:
         if self._vector_index_path.exists():
             vector_index = self._load_vector_index()
             entries = vector_index.get("entries") or {}
-            kept_entries = {
-                key: entry
-                for key, entry in entries.items()
-                if key not in matching_doc_keys
-                and key in live_keys
-                and not contains(str((entry or {}).get("path") or ""))
-            }
+            if topic_only:
+                kept_entries = {
+                    key: entry
+                    for key, entry in entries.items()
+                    if key not in matching_doc_keys and key in live_keys
+                }
+            else:
+                kept_entries = {
+                    key: entry
+                    for key, entry in entries.items()
+                    if key not in matching_doc_keys
+                    and key in live_keys
+                    and not contains(str((entry or {}).get("path") or ""))
+                }
             if kept_entries != entries:
                 vector_index["entries"] = kept_entries
                 try:
@@ -1654,12 +1682,23 @@ class MemoryStore:
                     remaining.append(f"vector_index/index.json（{exc}）")
 
         # 写后校验：可删范围内不应再有残留
-        mutable_remaining = [
-            label
-            for label, path in self._forget_scan_paths()
-            if path.is_file()
-            and contains(path.read_bytes().decode("utf-8", errors="ignore"))
-        ]
+        if topic_only:
+            mutable_remaining: list[str] = []
+            target_page = self.root / f"{WIKI_REL}/{slug}.md"
+            if target_page.exists():
+                mutable_remaining.append(f"{WIKI_REL}/{slug}.md")
+            if slug in self._read_index():
+                mutable_remaining.append(INDEX_REL)
+            skill_dir = self.root / "skills" / slug
+            if skill_dir.is_dir():
+                mutable_remaining.append(f"skills/{slug}")
+        else:
+            mutable_remaining = [
+                label
+                for label, path in self._forget_scan_paths()
+                if path.is_file()
+                and contains(path.read_bytes().decode("utf-8", errors="ignore"))
+            ]
         remaining.extend(mutable_remaining)
         changed = bool(removed_labels)
         first_path = (
@@ -1713,10 +1752,11 @@ class MemoryStore:
         )
 
     def _forget_scan_paths(self) -> list[tuple[str, Path]]:
-        """forget 可删范围内的文件（写后校验用），与删除覆盖面一致。
+        """``forget(text=...)`` 可删范围内的文件（写后校验用），与删除覆盖面一致。
 
         cron/jobs.json 不在此列：非 tips 字段命中已单独列 remaining，
         tips 清理结果由计划本身保证；其余面全扫描复查。
+        ``forget(topic=...)`` 不做全库子串扫描，改在调用处按目标页/索引/技能精确复查。
         """
         home = self.root.parent
         out: list[tuple[str, Path]] = []

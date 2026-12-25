@@ -121,6 +121,8 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
   其余补齐 guard 结果后收尾（保持 tool_call/result 1:1 配对），不再整批拒绝。`memory_forget`
   的可写面删除成功但仅剩只读 session 归档命中时返回正常结果并说明“无需重试”，不再计为失败；
   只有存在非归档残留（如 cron 任务正文、可写面删除失败）时才返回 `is_error`。
+  `memory_forget(topic=...)` 是页面级删除（精确 slug 的 wiki 页 + 索引项 + 同名 skill），
+  不扫其他页面/常驻记忆里的子串提及；`memory_forget(text=...)` 才走全副本内容清理。
 - 验证闭环（ADR 0012）：验证失败不写 `verified_at`（只记失败记录）；
   shell 工具按命令段识别真实验证命令（pytest/ruff/npm test 等），
   `echo pytest`、`pytest || true` 不算；shell 改文件用命令前后
