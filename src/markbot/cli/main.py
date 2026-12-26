@@ -264,6 +264,7 @@ _STOP_REASONS = {
     "cancelled": "已取消",
     "blocked": "被事件拦截",
     "guarded": "被守卫拦截",
+    "empty": "模型未返回内容",
     "error": "出错",
 }
 
@@ -1631,10 +1632,10 @@ def cmd_serve(argv: list[str]) -> int:
 
     install_log_context()
     logger = logging.getLogger("markbot.serve")
-    logger.info("HTTP 入口启动 %s:%d，日志: %s", host, port, log_file)
     kernel = _build(ui=NullUI(), gateway_logs=True, enforce_secrets=True)
     if kernel is None:
         return 2
+    logger.info("HTTP 入口启动 %s:%d，日志: %s", host, port, log_file)
     return run_server(
         kernel, host=host, port=port, log_file=log_file, auth_token=auth_token
     )

@@ -1054,7 +1054,10 @@ class Gateway:
         answer = str(result.get("text") or "").strip()
         error = result.get("error")
         if not answer:
-            answer = f"处理失败：{error or result.get('stopped_reason') or '未返回内容'}"
+            reason = str(result.get("stopped_reason") or "")
+            if reason == "completed":
+                reason = ""  # 正常结束却无正文时不要显示「处理失败：completed」
+            answer = f"处理失败：{error or reason or '未返回内容'}"
         elif error:
             answer += f"\n\n[错误] {error}"
         log(

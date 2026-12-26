@@ -43,7 +43,8 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
 
 | 目录 | 内容 |
 |---|---|
-| `channels/feishu/`、`channels/weixin/` | 独立进程的渠道网关，只经本机 HTTP（带 `X-MarkBot-Token`）调用 `markbot serve`；例外是日志复用 `markbot.kernel.gateway_log`。收件箱/发件箱落库，重启不丢消息。 |
+| `channels/feishu/`、`channels/weixin/`、`channels/esp32/` | 独立进程的渠道网关，只经本机 HTTP（带 `X-MarkBot-Token`）调用 `markbot serve`；例外是日志复用 `markbot.kernel.gateway_log`。收件箱/发件箱落库，重启不丢消息。每个渠道目录含 `channel.py` 入口与 `channel.toml` 清单（`label` / `note` / `requires`）；复制进仓库 `channels/` 或用户级 `<home>/channels/` 即可被发现、启动并注入渠道说明，无需改主程序。`channels/esp32` 额外在局域网提供设备 HTTP 接口，转写/合成在桥接层完成，MarkBot 只收发文本。 |
+| `firmware/esp32/` | 独立 PlatformIO 工程（不属于 Python 包）：按键说话、WAV 上传、事件长轮询、TTS 播放、屏幕与确认按键；只持有桥接地址和每设备令牌。 |
 | `capabilities/` | 随仓库分发的能力包（clawhub、cron、github、office、skill-creator、tmux、weather），每个含 `markbot.toml` manifest；加载受能力上限与信任表约束。 |
 | `evals/` | 评测集：`cases/`（优化器回归集）、`coding/`、`browser/`、`fixtures/`、`baselines.json`（各套件最低通过率）。 |
 | `scripts/` | `lint_strict.sh`（严格 lint 棘轮）、`bootstrap_git.sh`（git 初始化与提交前门禁）。 |

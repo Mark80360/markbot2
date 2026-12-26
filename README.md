@@ -687,6 +687,26 @@ markbot gateway start                         # 配置了 [channels.weixin] 后�
 
 细节与限制见 [channels/weixin/README.md](channels/weixin/README.md)。
 
+### ESP32 语音终端渠道
+
+`channels/esp32` 是局域网 ESP32 语音设备的桥接进程：设备上传 WAV → 固定流程转写
+（顶层 `[transcription]`）→ MarkBot `/tasks` → 按句切分调用顶层 `[tts]`（OpenAI 兼容
+`/audio/speech`，返回 WAV）→ 设备同时上屏文字并播放音频。设备只通过本渠道访问，
+MarkBot 本身不对局域网暴露；工具确认与主动通知走本机回调进入设备事件流。
+
+```toml
+[channels.esp32]
+host = "0.0.0.0"
+port = 8792
+allow_from = ["kitchen"]
+
+[channels.esp32.devices]
+kitchen = "env:ESP32_KITCHEN_TOKEN"   # 设备令牌，至少 16 字符
+```
+
+固件是独立工程，不在 `src/markbot` 内：[firmware/esp32/README.md](firmware/esp32/README.md)。
+配置示例、设备协议、安全约定与限制见 [channels/esp32/README.md](channels/esp32/README.md)。
+
 ## 运行环境、网络与启动检查（ADR 0009）
 
 ```toml
@@ -793,7 +813,7 @@ markbot trust office --revoke
 ├── notify.db          # 通知去重与延迟队列（免打扰时段）
 ├── workspace/         # 默认可读写工作区
 ├── media/             # 渠道收到的图片/文件（工具只读）
-├── channels/          # 渠道收件箱/发件箱（feishu/feishu.db、weixin/weixin.db）
+├── channels/          # 渠道状态（feishu/feishu.db、weixin/weixin.db、esp32/esp32.db）
 ├── packages/          # 用户安装的包
 ├── learned/           # 学习层（仅写入方持锁修改）
 ├── snapshots/         # 学习层快照

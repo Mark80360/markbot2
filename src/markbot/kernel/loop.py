@@ -294,6 +294,11 @@ _FINISH_NOTICES = {
     "pause_turn": ("paused", "模型暂停了本轮输出，未完成。"),
 }
 LENGTH_NOTICE = "回复达到输出 token 上限被截断；请调大 [agent].max_tokens 或把任务拆小。"
+EMPTY_REPLY_ERROR = "模型返回为空：没有正文也没有工具调用"
+EMPTY_REPLY_HINT = (
+    "（系统提示：你上一条回复为空，既没有正文也没有工具调用。"
+    "如果需要调用尚未加载的工具，请先调用 load_tools；否则请直接给出回答。）"
+)
 
 INJECTION_PREFIX = "[用户插话]"
 INJECTION_HINT = (
@@ -305,6 +310,13 @@ INJECTION_HINT = (
 def format_injection(text: str) -> str:
     """把用户插话包装成一条明确的 user 消息，模型能看出它不是新回合。"""
     return f"{INJECTION_PREFIX} {text.strip()}\n{INJECTION_HINT}"
+
+
+def _payload_with_empty_hint(payload: dict[str, Any]) -> dict[str, Any]:
+    """在请求副本末尾补一条临时提示；不写入会话历史。"""
+    messages = list(payload.get("messages") or [])
+    messages.append({"role": "user", "content": EMPTY_REPLY_HINT})
+    return {**payload, "messages": messages}
 
 
 def drain_injections(injections: Any) -> list[str]:
@@ -644,6 +656,8 @@ class AgentLoop:
         denied_calls: list[dict[str, str]] = []
         reminded = False
         verify_attempts = 0
+        empty_retry = False
+        empty_retried = False
         eff_cfg = getattr(self._cfg, "efficiency", None)
         eff_enabled = bool(getattr(eff_cfg, "enabled", True))
         tracker = StagnationTracker.from_config(eff_cfg) if eff_enabled else None
@@ -731,6 +745,9 @@ class AgentLoop:
                 )
                 payload = await self._maybe_compact(session, payload)
                 self._observe_context(session, payload)
+                if empty_retry:
+                    empty_retry = False
+                    payload = _payload_with_empty_hint(payload)
                 budget = int(getattr(self._cfg, "turn_token_budget", 0) or 0)
                 if budget > 0:
                     # 累计用量含旁路调用（压缩/探测/视觉经 add_turn_usage 入账）
@@ -841,6 +858,36 @@ class AgentLoop:
                     self._log(
                         "WARN", "工具调用处输出达到 max_tokens 上限", session=session.id
                     )
+
+                if not reply.tool_calls and not reply.text.strip():
+                    # 模型只输出推理、正文与工具调用都为空（常见于尝试调用未加载的工具
+                    # 被上游网关丢弃）：不能当成正常完成，先补提示重试一次，仍为空则报错
+                    if not empty_retried and steps < self._cfg.max_steps:
+                        empty_retried = True
+                        empty_retry = True
+                        self._log(
+                            "WARN",
+                            "模型返回为空，补充提示后重试一次",
+                            session=session.id,
+                            finish_reason=finish or "-",
+                        )
+                        self._status("模型未返回内容，重试一次")
+                        continue
+                    self._log(
+                        "WARN",
+                        "模型返回为空（无正文、无工具调用）",
+                        session=session.id,
+                        finish_reason=finish or "-",
+                    )
+                    result = TurnResult(
+                        tool_calls=tool_calls_made,
+                        stopped_reason="empty",
+                        error=EMPTY_REPLY_ERROR,
+                        session_id=session.id,
+                        usage=last_usage,
+                    )
+                    self._status("模型未返回内容")
+                    break
 
                 if not reply.tool_calls and steps < self._cfg.max_steps - 1:
                     # 强制验证闭环：改了代码声称完成时先验证，失败注入继续修

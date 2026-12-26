@@ -64,3 +64,8 @@ desktop.ini
 .eval-home/
 .eval-trend/
 eval-*.json
+
+firmware/
+firmware-*.bin
+firmware-*.hex
+

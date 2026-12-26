@@ -78,6 +78,18 @@ def _ctx(module, stream=None, reaction_id=None):
     )
 
 
+def test_deliver_turn_empty_text_does_not_show_completed(feishu, monkeypatch):
+    """正常结束但正文为空：提示「未返回内容」，不要把 completed 当成失败原因。"""
+    module, _settings, gateway = feishu
+    replies: list[str] = []
+    monkeypatch.setattr(gateway, "_reply", lambda chat_id, text, **kw: replies.append(text))
+    gateway._deliver_turn(
+        {"text": "", "stopped_reason": "completed", "error": None, "session_id": ""},
+        _ctx(module),
+    )
+    assert replies == ["处理失败：未返回内容"]
+
+
 def test_task_wait_hands_off_streaming_task(feishu, monkeypatch):
     """流式任务到点：返回 handoff，不调 detach，已输出的增量不丢。"""
     module, settings, gateway = feishu

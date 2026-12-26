@@ -4,6 +4,7 @@ import asyncio
 import json
 
 from markbot.kernel.config import with_agent
+from markbot.kernel.loop import EMPTY_REPLY_ERROR
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
 from markbot.schema.session_log import SessionLog, trajectory_text
@@ -81,6 +82,41 @@ def test_unknown_tool_is_recoverable(make_kernel):
     assert result.text == "已改用其他路径"
     trajectory = trajectory_text(kernel.home / "sessions" / result.session_id)
     assert "unknown tool: nope" in trajectory
+
+
+def test_empty_reply_retries_with_hint_then_completes(make_kernel):
+    """模型只输出推理、正文和工具调用都为空：补提示重试一次，临时提示不写进历史。"""
+    empty = ModelReply(
+        text="",
+        native_blocks=[{"type": "reasoning", "field": "reasoning_content", "text": "先查端口"}],
+    )
+    provider = ScriptedProvider([empty, "这是回答"])
+    kernel = make_kernel(provider=provider)
+    result = asyncio.run(kernel.run("查一下端口"))
+    assert result.stopped_reason == "completed"
+    assert result.text == "这是回答"
+    assert len(provider.calls) == 2
+    hint = provider.calls[1]["messages"][-1]
+    assert hint["role"] == "user"
+    assert "上一条回复为空" in hint["content"]
+    assert [m.role for m in kernel.session.messages] == ["user", "assistant"]
+    assert [m.content for m in kernel.session.messages if m.role == "user"] == ["查一下端口"]
+
+
+def test_empty_reply_twice_fails_with_error(make_kernel):
+    empty = ModelReply(
+        text="",
+        native_blocks=[{"type": "reasoning", "field": "reasoning_content", "text": "先查端口"}],
+    )
+    provider = ScriptedProvider([empty, ModelReply(text="   ")])
+    kernel = make_kernel(provider=provider)
+    result = asyncio.run(kernel.run("查一下端口"))
+    assert result.stopped_reason == "empty"
+    assert result.error == EMPTY_REPLY_ERROR
+    assert result.text == ""
+    assert len(provider.calls) == 2
+    # 空回复不写回会话，避免历史里留下空白 assistant
+    assert [m.role for m in kernel.session.messages] == ["user"]
 
 
 def test_provider_failure_returns_error(make_kernel):

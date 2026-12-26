@@ -1,4 +1,4 @@
-"""后台托管 MarkBot HTTP 入口与渠道（飞书 / 微信）。
+"""后台托管 MarkBot HTTP 入口与已配置的渠道。
 
 命令：
 
@@ -28,6 +28,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from markbot._channels import (
+    channel_label,
+    channel_requires,
+    channel_script,
+    discover_channels,
+)
 from markbot.kernel import gateway_log
 from markbot.kernel.config import (
     PlaintextSecretsError,
@@ -406,7 +412,17 @@ def _tail(home: Path, lines: int = 15) -> list[str]:
     return content.splitlines()[-lines:]
 
 
-CHANNEL_LABELS = {"feishu": "飞书渠道", "weixin": "微信渠道"}
+def _start_error(home: Path, offset: int) -> str:
+    """从本次启动新增的日志里取子进程自己报的 `error:` 行，避免把缺配置误报成端口占用。"""
+    try:
+        data = log_path(home).read_bytes()[offset:]
+    except OSError:
+        return ""
+    for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("error:"):
+            return stripped[len("error:"):].strip()
+    return ""
 
 
 def _channel_sections(home: Path) -> dict[str, Any]:
@@ -421,28 +437,36 @@ def _channel_sections(home: Path) -> dict[str, Any]:
     return channels if isinstance(channels, dict) else {}
 
 
-def _enabled_channels(home: Path) -> list[str]:
-    """按配置决定启动哪些渠道：飞书要有 app_id，微信只要有 [channels.weixin]。
+def _nonempty(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
 
-    微信首次启动会打印二维码等待扫码；这是有意的——否则用户会以为渠道没启动。
+
+def _enabled_channels(home: Path) -> list[str]:
+    """按渠道目录的 channel.toml 与 [channels.<name>] 配置决定启动哪些渠道。
+
+    渠道目录可以随时复制进仓库 channels/ 或用户级 <home>/channels/：只要存在
+    [channels.<name>] 且清单 requires 声明的字段非空就启用，不在主程序维护名单。
     """
     sections = _channel_sections(home)
     names: list[str] = []
-    if str((sections.get("feishu") or {}).get("app_id") or "").strip():
-        names.append("feishu")
-    if isinstance(sections.get("weixin"), dict):
-        names.append("weixin")
+    for name in discover_channels(home):
+        section = sections.get(name)
+        if not isinstance(section, dict):
+            continue
+        if all(_nonempty(section.get(key)) for key in channel_requires(name, home)):
+            names.append(name)
     return names
 
 
-def _channel_script(name: str) -> Path | None:
-    # 只认仓库内脚本：回退 cwd 会执行当前目录里被植入的 channels/*/channel.py
-    if name not in CHANNEL_LABELS:
-        return None
-    from markbot._resources import bundled_path
+def _channel_script(name: str, home: Path | None = None) -> Path | None:
+    # 只认渠道目录里的入口：不回退 cwd，避免执行当前目录里被植入的脚本
+    return channel_script(name, home)
 
-    candidate = bundled_path("channels", name, "channel.py")
-    return candidate if candidate.is_file() else None
+
+def _channel_label(name: str, home: Path | None = None) -> str:
+    return channel_label(name, home)
 
 
 def _alive_pids(state: dict[str, Any]) -> list[int]:
@@ -527,9 +551,9 @@ def _start_locked(argv: list[str], home: Path) -> int:
 
     scripts: dict[str, Path] = {}
     for name in _enabled_channels(home):
-        script = _channel_script(name)
+        script = _channel_script(name, home)
         if script is None:
-            label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+            label = _channel_label(name, home)
             print(f"error: 未找到 channels/{name}/channel.py，无法启动{label}。", file=sys.stderr)
             return 1
         scripts[name] = script
@@ -537,6 +561,10 @@ def _start_locked(argv: list[str], home: Path) -> int:
     gateway_dir(home).mkdir(parents=True, exist_ok=True)
     log_file = log_path(home)
     log_line(home, "=== gateway start ===")
+    try:
+        log_offset = log_file.stat().st_size
+    except OSError:
+        log_offset = 0
 
     server = _spawn(
         ["-m", "markbot", "serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
@@ -546,9 +574,12 @@ def _start_locked(argv: list[str], home: Path) -> int:
     health = _wait_health(server)
     if health is None:
         _kill_tree(server.pid)
+        error = _start_error(home, log_offset)
         return _fail(
             home,
-            f"markbot serve 启动失败（端口 {DEFAULT_PORT} 可能被占用）。",
+            f"markbot serve 启动失败：{error}"
+            if error
+            else f"markbot serve 启动失败（端口 {DEFAULT_PORT} 可能被占用）。",
         )
 
     channels: dict[str, subprocess.Popen] = {}
@@ -559,7 +590,7 @@ def _start_locked(argv: list[str], home: Path) -> int:
             for started in channels.values():
                 _kill_tree(started.pid)
             _kill_tree(server.pid)
-            label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+            label = _channel_label(name, home)
             return _fail(home, f"{label}启动失败，请检查 config.toml 的 [channels.{name}]。")
         channels[name] = channel
 
@@ -583,7 +614,7 @@ def _start_locked(argv: list[str], home: Path) -> int:
     print("gateway 已启动")
     print(f"  markbot serve: pid {server.pid}  http://{DEFAULT_HOST}:{DEFAULT_PORT}")
     for name, channel in channels.items():
-        label = CHANNEL_LABELS.get(name, f"{name} 渠道")
+        label = _channel_label(name, home)
         print(f"  {label}: pid {channel.pid}  {scripts[name]}")
     if not channels:
         print("  渠道: 未配置（仅启动 HTTP 入口）")
@@ -677,7 +708,7 @@ def _run_locked(argv: list[str], home: Path) -> int:
     ]
     scripts: dict[str, Path] = {}
     for name in _enabled_channels(home):
-        script = _channel_script(name)
+        script = _channel_script(name, home)
         if script is None:
             log_line(home, f"未找到 channels/{name}/channel.py，跳过该渠道")
             continue
@@ -822,11 +853,11 @@ def stop(argv: list[str]) -> int:
         for name, entry in channels.items():
             if isinstance(entry, dict):
                 targets.append(
-                    (entry, CHANNEL_LABELS.get(name, f"{name} 渠道"), 5.0)
+                    (entry, _channel_label(name, home), 5.0)
                 )
     legacy = state.get("channel")
     if isinstance(legacy, dict):
-        targets.append((legacy, "飞书渠道", 5.0))
+        targets.append((legacy, _channel_label("feishu", home), 5.0))
     for entry, label, timeout_s in targets:
         pid = int(entry.get("pid") or 0)
         if _entry_alive(entry):
@@ -875,13 +906,13 @@ def status(argv: list[str]) -> int:
     channels = state.get("channels")
     if isinstance(channels, dict):
         entries.extend(
-            (CHANNEL_LABELS.get(name, f"{name} 渠道"), entry)
+            (_channel_label(name, home), entry)
             for name, entry in channels.items()
             if isinstance(entry, dict)
         )
     legacy = state.get("channel")
     if isinstance(legacy, dict):
-        entries.append(("飞书渠道", legacy))
+        entries.append((_channel_label("feishu", home), legacy))
     all_alive = True
     for label, entry in entries:
         channel_pid = int(entry.get("pid") or 0)
