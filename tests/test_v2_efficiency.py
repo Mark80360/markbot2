@@ -78,6 +78,28 @@ def test_deferred_activation_retained_across_turns(make_kernel):
     assert "git_diff" in last_tools  # 跨回合保留，不清零
 
 
+def test_deferred_activation_survives_archive_restore(make_kernel, home):
+    """gateway 重启后会话从归档恢复，load_tools 激活记录不能丢。"""
+    import json
+
+    provider = ScriptedProvider([
+        ModelReply(tool_calls=[ToolCall(
+            id="c1", name="load_tools", args={"names": ["git_diff"]})]),
+        "第一轮",
+    ])
+    first = make_kernel(provider=provider)
+    result = asyncio.run(first.run("帮我看看代码改动并修复测试失败的问题"))
+    sid = result.session_id
+    meta = json.loads((home / "sessions" / sid / "meta.json").read_text(encoding="utf-8"))
+    assert "git_diff" in meta["active_tools"]
+
+    restarted_provider = ScriptedProvider(["第二轮"])
+    restarted = make_kernel(provider=restarted_provider)
+    asyncio.run(restarted.run("继续刚才的编码任务，把测试跑完", session_id=sid))
+    last_tools = {tool["name"] for tool in restarted_provider.calls[-1]["tools"]}
+    assert "git_diff" in last_tools
+
+
 def test_schema_cache_identity_and_invalidation(make_kernel):
     kernel = make_kernel(["hi"])
     registry = kernel.runtime.tools

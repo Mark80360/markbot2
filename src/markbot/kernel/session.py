@@ -40,6 +40,14 @@ from markbot.schema.session_log import (
 from markbot.schema.session_log import redacted_message as _redacted_message
 
 _FINAL_NAME = "final.md"
+# Session.metadata 里保存 load_tools 激活工具名的键；归档写入 SessionMeta.active_tools
+ACTIVE_TOOLS_KEY = "_active_tools"
+
+
+def _clean_active_tools(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return []
+    return sorted({str(item) for item in value if isinstance(item, str) and item.strip()})
 
 
 def now_iso() -> str:
@@ -370,6 +378,9 @@ class Session:
         session.steps = int(meta.get("steps") or 0)
         session.tool_call_count = int(meta.get("tool_calls") or 0)
         session.compaction_count = int(meta.get("compactions") or 0)
+        active_tools = _clean_active_tools(meta.get("active_tools"))
+        if active_tools:
+            session.metadata[ACTIVE_TOOLS_KEY] = active_tools
         session.archive_dir = target
         return session
 
@@ -574,6 +585,7 @@ class Session:
         return ""
 
     def meta(self, *, harness_snapshot: str | None = None) -> SessionMeta:
+        metadata = self.metadata if isinstance(self.metadata, dict) else {}
         return SessionMeta(
             id=self.id,
             started_at=self.started_at,
@@ -585,6 +597,7 @@ class Session:
             tool_calls=self.tool_call_count,
             request=self.request,
             compactions=self.compaction_count,
+            active_tools=_clean_active_tools(metadata.get(ACTIVE_TOOLS_KEY)),
         )
 
     # 是否继续写派生文件 trajectory.jsonl / compacted.jsonl（ADR 0007）。默认不写：

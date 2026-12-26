@@ -15,6 +15,7 @@ from markbot.api.tool import Tool
 from markbot.api.ui import UI, NullUI
 from markbot.kernel.execution import LocalExecution
 from markbot.kernel.permissions import PermissionPolicy
+from markbot.kernel.session import ACTIVE_TOOLS_KEY
 
 # 按 routing category 的工具子集（固定开销降档）：simple_qa 只带少量只读
 # 工具 + load_tools 逃生口（被子集挡住的 direct 工具与 deferred 工具都可
@@ -197,11 +198,12 @@ class SessionToolCatalog:
     逃生口：误分类时模型仍能按名加载 write_file 等）。激活状态放在
     ``session.metadata['_active_tools']`` 并按会话保留、跨回合不清零
     （旧实现每回合清零，模型每轮都要重新 load_tools，白费一步）；
+    归档时写入 ``SessionMeta.active_tools``，``Session.load`` 恢复后继续生效；
     上限 MAX_ACTIVE 防无限膨胀。目录排序可注入 ranker（工具学习
     成功率+延迟加权），缺省按名。
     """
 
-    ACTIVE_KEY = "_active_tools"
+    ACTIVE_KEY = ACTIVE_TOOLS_KEY
     MAX_ACTIVE = 64
 
     def __init__(

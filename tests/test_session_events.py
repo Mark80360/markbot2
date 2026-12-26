@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from markbot.kernel.session import (
+    ACTIVE_TOOLS_KEY,
     COMPACTION_PREFIX,
     Session,
     project_messages,
@@ -102,6 +103,20 @@ def test_load_prefers_events_and_restores_compaction(tmp_path):
     assert restored.messages[1].content == "最近问题"
     assert restored.compacted_segments[0][0]["content"] == "旧问题"
     assert restored.seq == len(restored.events)
+
+
+def test_active_tools_survive_archive_and_load(tmp_path):
+    session = Session("继续任务", events_dir=tmp_path)
+    session.metadata[ACTIVE_TOOLS_KEY] = ["run_command", "browser_open"]
+    session.append_assistant("好")
+    target = session.archive(tmp_path)
+
+    meta = json.loads((target / "meta.json").read_text(encoding="utf-8"))
+    assert meta["active_tools"] == ["browser_open", "run_command"]
+
+    restored = Session.load(tmp_path, session.id)
+    assert restored is not None
+    assert restored.metadata[ACTIVE_TOOLS_KEY] == ["browser_open", "run_command"]
 
 
 def test_load_falls_back_to_trajectory_and_backfills_events(tmp_path):

@@ -62,6 +62,9 @@ class SessionMeta(_Model):
     tool_calls: int = 0
     compactions: int = 0
     request: str = ""
+    # 按需加载（load_tools）激活的工具名：Session.archive 写入、Session.load 恢复，
+    # 避免重启后模型仍直接调用未下发 schema 的工具
+    active_tools: list[str] = Field(default_factory=list)
 
 
 class SnapshotEntry(_Model):
