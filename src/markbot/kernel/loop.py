@@ -67,7 +67,6 @@ from markbot.kernel.tools import (
     KernelToolContext,
     SessionToolCatalog,
     ToolRegistry,
-    tool_subset_for_category,
 )
 from markbot.kernel.turn import turn_ui
 
@@ -83,10 +82,6 @@ _TURN_USAGE_KEYS = (
 
 _TURN_PROVIDER: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "markbot_turn_provider", default=None
-)
-# 本回合 routing category（工具子集按它选）；子代理回合各自设置/恢复
-_TURN_CATEGORY: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "markbot_turn_category", default=""
 )
 
 
@@ -295,6 +290,7 @@ _FINISH_NOTICES = {
 }
 LENGTH_NOTICE = "回复达到输出 token 上限被截断；请调大 [agent].max_tokens 或把任务拆小。"
 EMPTY_REPLY_ERROR = "模型返回为空：没有正文也没有工具调用"
+REASONING_ONLY_ERROR = "模型仅输出推理、未产生回复/工具调用"
 EMPTY_REPLY_HINT = (
     "（系统提示：你上一条回复为空，既没有正文也没有工具调用。"
     "如果需要调用尚未加载的工具，请先调用 load_tools；否则请直接给出回答。）"
@@ -415,6 +411,44 @@ def _changed_files(session: Any, limit: int = 5) -> str:
     names = [Path(path).name for path in (getattr(session, "file_changes", None) or {})]
     shown = "、".join(names[:limit])
     return shown + (f" 等 {len(names)} 个文件" if len(names) > limit else "")
+
+
+def _reasoning_text(reply: Any) -> str:
+    """提取回复里的推理文本（OpenAI reasoning / Anthropic thinking），供空回复诊断。"""
+    parts: list[str] = []
+    for block in getattr(reply, "native_blocks", None) or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "reasoning":
+            text = block.get("text")
+        elif kind == "thinking":
+            text = block.get("thinking")
+        elif kind == "redacted_thinking":
+            text = "[redacted_thinking]"
+        else:
+            continue
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+    return "\n".join(parts)
+
+
+# 只在空回复告警里记推理：截断避免单条运行日志被超长思考撑爆，完整报文仍不落盘
+_REASONING_LOG_LIMIT = 2000
+
+
+def _reasoning_log_fields(reply: Any) -> dict[str, Any]:
+    reasoning = _reasoning_text(reply)
+    if not reasoning:
+        return {}
+    if len(reasoning) > _REASONING_LOG_LIMIT:
+        shown = (
+            reasoning[:_REASONING_LOG_LIMIT]
+            + f"…（已截断，共 {len(reasoning)} 字符）"
+        )
+    else:
+        shown = reasoning
+    return {"reasoning_chars": len(reasoning), "reasoning": shown}
 
 
 def _log_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -582,9 +616,7 @@ class AgentLoop:
             request = session.messages[-1].content if session.messages else session.request
             self._logs.begin_turn(session.id, request)
         # 模型分级路由：每回合决策一次（中途换模型破坏 thinking 连续性）。
-        # category 同时决定工具子集（simple_qa 降档）；路由关闭时仍做
-        # 一次确定性复杂度评估拿 category，子集开关见 [efficiency]
-        # tool_subsets_enabled（[efficiency]，默认开）。
+        # 路由关闭时仍做一次确定性复杂度评估拿 category，供下轮 previous_category。
         provider_token = None
         routing_cfg = getattr(self._cfg, "routing", None)
         last_msg = session.messages[-1] if session.messages else None
@@ -639,7 +671,6 @@ class AgentLoop:
                 ).category
             except Exception:  # noqa: BLE001 - 评估失败给全集，不挡回合
                 category = ""
-        category_token = _TURN_CATEGORY.set(category)
         try:
             meta = getattr(session, "metadata", None)
             if isinstance(meta, dict):
@@ -862,6 +893,8 @@ class AgentLoop:
                 if not reply.tool_calls and not reply.text.strip():
                     # 模型只输出推理、正文与工具调用都为空（常见于尝试调用未加载的工具
                     # 被上游网关丢弃）：不能当成正常完成，先补提示重试一次，仍为空则报错
+                    reasoning_only = bool(_reasoning_text(reply))
+                    diag = _reasoning_log_fields(reply)
                     if not empty_retried and steps < self._cfg.max_steps:
                         empty_retried = True
                         empty_retry = True
@@ -870,6 +903,8 @@ class AgentLoop:
                             "模型返回为空，补充提示后重试一次",
                             session=session.id,
                             finish_reason=finish or "-",
+                            reasoning_only=reasoning_only,
+                            **diag,
                         )
                         self._status("模型未返回内容，重试一次")
                         continue
@@ -878,11 +913,16 @@ class AgentLoop:
                         "模型返回为空（无正文、无工具调用）",
                         session=session.id,
                         finish_reason=finish or "-",
+                        reasoning_only=reasoning_only,
+                        **diag,
                     )
                     result = TurnResult(
                         tool_calls=tool_calls_made,
                         stopped_reason="empty",
-                        error=EMPTY_REPLY_ERROR,
+                        error=(
+                            REASONING_ONLY_ERROR if reasoning_only
+                            else EMPTY_REPLY_ERROR
+                        ),
                         session_id=session.id,
                         usage=last_usage,
                     )
@@ -1195,7 +1235,6 @@ class AgentLoop:
             _TURN_USAGE.reset(usage_token)
             if provider_token is not None:
                 _TURN_PROVIDER.reset(provider_token)
-            _TURN_CATEGORY.reset(category_token)
             try:
                 meta = getattr(session, "metadata", None)
                 if isinstance(meta, dict):
@@ -1407,19 +1446,12 @@ class AgentLoop:
         except Exception:
             _logger.debug("进度回调失败", exc_info=True)
 
-    def _tool_subset(self) -> Any:
-        """本回合工具子集：simple_qa 降档，其余全集；配置可关。"""
-        eff = getattr(self._cfg, "efficiency", None)
-        if not getattr(eff, "tool_subsets_enabled", True):
-            return None
-        return tool_subset_for_category(_TURN_CATEGORY.get())
-
     def _tool_schemas(self, session: Any) -> list[dict[str, Any]]:
         metadata = getattr(session, "metadata", None)
         active = ()
         if isinstance(metadata, dict):
             active = metadata.get(SessionToolCatalog.ACTIVE_KEY) or ()
-        schemas = self._tools.schemas(active=active, only=self._tool_subset())
+        schemas = self._tools.schemas(active=active)
         if not self._cfg.expose_debug_tools:
             schemas = [schema for schema in schemas if schema.get("name") != "echo"]
         return schemas
@@ -1889,6 +1921,19 @@ class AgentLoop:
     async def _execute_one(self, session, call, signatures: dict[tuple[str, str], int]) -> ToolResult:
         started = time.monotonic()
         result = await self._execute_one_inner(session, call, signatures)
+        if not result.is_error:
+            tool = self._tools.get(call.name)
+            if (
+                tool is not None
+                and tool.expose == "deferred"
+                and SessionToolCatalog(self._tools, session).retain(call.name)
+            ):
+                self._log(
+                    "INFO",
+                    "deferred 工具成功调用，已加入会话激活名单",
+                    session=session.id,
+                    tool=call.name,
+                )
         # 工具选择学习：成功/失败/延迟入账（deferred 排序与推荐据此加权）
         self._tool_learning.record(
             call.name, ok=not result.is_error,
@@ -1993,8 +2038,7 @@ class AgentLoop:
             subagent=self._subagent,
             vision=self._vision,
             tool_catalog=SessionToolCatalog(
-                self._tools, session, only=self._tool_subset(),
-                ranker=self._tool_learning.rank,
+                self._tools, session, ranker=self._tool_learning.rank,
             ),
         )
         ctx.main_vision = bool(getattr(self._context, "vision", False))

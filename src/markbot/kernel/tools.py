@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import threading
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,30 +16,6 @@ from markbot.api.ui import UI, NullUI
 from markbot.kernel.execution import LocalExecution
 from markbot.kernel.permissions import PermissionPolicy
 from markbot.kernel.session import ACTIVE_TOOLS_KEY
-
-# 按 routing category 的工具子集（固定开销降档）：simple_qa 只带少量只读
-# 工具 + load_tools 逃生口（被子集挡住的 direct 工具与 deferred 工具都可
-# 经 load_tools 按名激活，见 SessionToolCatalog）；编码/评审/长任务等
-# 其余类别给全集，避免误分类把干活工具藏起来。None = 全集。
-SIMPLE_QA_TOOLS = frozenset({
-    "load_tools", "read_file", "list_dir", "glob_files", "grep_search",
-    "memory_search", "memory_read", "list_skills", "read_skill",
-    "fetch_url", "web_search", "todo_read",
-    "echo",  # 诊断工具；非 debug 档由 loop 的 expose_debug_tools 过滤
-})
-CATEGORY_TOOL_SUBSETS: dict[str, frozenset[str] | None] = {
-    "simple_qa": SIMPLE_QA_TOOLS,
-    "coding": None,
-    "review": None,
-    "long_task": None,
-    "multi_step": None,
-    "general": None,
-}
-
-
-def tool_subset_for_category(category: str | None) -> frozenset[str] | None:
-    """类别 -> 工具子集；未知类别给全集（fail-open，不藏工具）。"""
-    return CATEGORY_TOOL_SUBSETS.get(str(category or ""))
 
 
 @dataclass
@@ -93,50 +69,41 @@ class ToolRegistry:
         self,
         expose: tuple[str, ...] = ("direct",),
         active: Any = (),
-        only: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """返回发给模型的工具 schema（带缓存，注册表变更时失效）。
 
         ``expose="deferred"`` 的工具不常驻提示词，只有被本会话 ``load_tools`` 激活后
-        才出现在后续请求里；``hidden`` 永不下发。``only`` 是类别工具子集：
-        direct 工具只下发子集内的，被挡住的 direct 工具经 load_tools 激活
-        后同样追加在末尾（逃生口）。常驻工具保持排序稳定，激活工具追加在
-        末尾：中途加载不改变已缓存前缀里的工具顺序。返回列表副本，
+        才出现在后续请求里；``hidden`` 永不下发。常驻工具保持排序稳定，激活工具
+        追加在末尾：中途加载不改变已缓存前缀里的工具顺序。返回列表副本，
         schema dict 本体共享（调用方不得改写）。
         """
-        return list(self._schemas_cached(expose, active, only)[0])
+        return list(self._schemas_cached(expose, active)[0])
 
     def schemas_chars(
         self,
         expose: tuple[str, ...] = ("direct",),
         active: Any = (),
-        only: Collection[str] | None = None,
     ) -> int:
         """schemas() 的 JSON 字符数（与缓存同生命周期，不重复序列化）。"""
-        return self._schemas_cached(expose, active, only)[1]
+        return self._schemas_cached(expose, active)[1]
 
     def _schemas_cached(
-        self, expose: tuple[str, ...], active: Any, only: Collection[str] | None
+        self, expose: tuple[str, ...], active: Any
     ) -> tuple[list[dict[str, Any]], int]:
         active_names = frozenset(str(name) for name in (active or ()))
-        only_names = None if only is None else frozenset(str(name) for name in only)
-        key = (self._version, tuple(expose), active_names, only_names)
+        key = (self._version, tuple(expose), active_names)
         hit = self._schema_cache.get(key)
         if hit is not None:
             return hit
         tools = self.all()
-        selected = [
-            tool for tool in tools
-            if tool.expose in expose and (only_names is None or tool.name in only_names)
-        ]
+        selected = [tool for tool in tools if tool.expose in expose]
         names = {tool.name for tool in selected}
         selected.extend(
             tool
             for tool in tools
             if tool.name in active_names
             and tool.name not in names
-            and tool.expose != "hidden"
-            and (tool.expose == "deferred" or only_names is not None)
+            and tool.expose == "deferred"
         )
         schemas = [tool.schema() for tool in selected]
         chars = len(json.dumps(schemas, ensure_ascii=False))
@@ -194,8 +161,7 @@ def tool_summary(tool: Tool, limit: int = 96) -> str:
 class SessionToolCatalog:
     """会话级按需工具目录：让模型用 ``load_tools`` 激活未常驻工具。
 
-    可激活范围 = deferred 工具 + 被类别子集挡住的 direct 工具（simple_qa
-    逃生口：误分类时模型仍能按名加载 write_file 等）。激活状态放在
+    可激活范围 = deferred 工具。激活状态放在
     ``session.metadata['_active_tools']`` 并按会话保留、跨回合不清零
     （旧实现每回合清零，模型每轮都要重新 load_tools，白费一步）；
     归档时写入 ``SessionMeta.active_tools``，``Session.load`` 恢复后继续生效；
@@ -211,12 +177,10 @@ class SessionToolCatalog:
         registry: ToolRegistry,
         session: Any,
         *,
-        only: Collection[str] | None = None,
         ranker: Callable[[list[str]], list[str]] | None = None,
     ) -> None:
         self.registry = registry
         self.session = session
-        self._only = None if only is None else {str(name) for name in only}
         self._ranker = ranker
 
     def active(self) -> list[str]:
@@ -232,19 +196,30 @@ class SessionToolCatalog:
             return
         metadata[self.ACTIVE_KEY] = sorted(set(names))[: self.MAX_ACTIVE]
 
+    def retain(self, name: str) -> bool:
+        """记录本会话成功执行过的 deferred 工具，后续请求继续下发。
+
+        模型偶尔会直接调用尚未经 ``load_tools`` 激活的工具；这次调用一旦成功，
+        说明该工具在本会话确实可用，把它写入同一激活名单，避免下一轮 schema
+        里工具又消失。返回是否新增。
+        """
+        tool = self.registry.get(name)
+        if tool is None or tool.expose != "deferred":
+            return False
+        active = set(self.active())
+        if name in active:
+            return False
+        active.add(name)
+        self._store(list(active))
+        return name in self.active()
+
     def _loadable(self) -> dict[str, Tool]:
-        """当前未常驻、可经 load_tools 激活的工具（deferred + 子集挡住的 direct）。"""
-        out: dict[str, Tool] = {}
-        for tool in self.registry.all():
-            if tool.expose == "deferred":
-                out[tool.name] = tool
-            elif (
-                tool.expose == "direct"
-                and self._only is not None
-                and tool.name not in self._only
-            ):
-                out[tool.name] = tool
-        return out
+        """当前未常驻、可经 load_tools 激活的工具（deferred）。"""
+        return {
+            tool.name: tool
+            for tool in self.registry.all()
+            if tool.expose == "deferred"
+        }
 
     def _ranked(self, names: list[str]) -> list[str]:
         if self._ranker is None:
@@ -276,7 +251,6 @@ class SessionToolCatalog:
             tool.name
             for tool in self.registry.all()
             if tool.expose == "direct"
-            and (self._only is None or tool.name in self._only)
         }
         active = set(self.active())
         activated: list[str] = []
@@ -445,14 +419,11 @@ class KernelToolContext:
 
 
 __all__ = [
-    "CATEGORY_TOOL_SUBSETS",
-    "SIMPLE_QA_TOOLS",
     "CommandRegistry",
     "Conflict",
     "KernelToolContext",
     "SessionToolCatalog",
     "ToolCancelled",
     "ToolRegistry",
-    "tool_subset_for_category",
     "tool_summary",
 ]

@@ -4,7 +4,7 @@ import asyncio
 import json
 
 from markbot.kernel.config import with_agent
-from markbot.kernel.loop import EMPTY_REPLY_ERROR
+from markbot.kernel.loop import EMPTY_REPLY_ERROR, REASONING_ONLY_ERROR
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
 from markbot.schema.session_log import SessionLog, trajectory_text
@@ -108,15 +108,39 @@ def test_empty_reply_twice_fails_with_error(make_kernel):
         text="",
         native_blocks=[{"type": "reasoning", "field": "reasoning_content", "text": "先查端口"}],
     )
-    provider = ScriptedProvider([empty, ModelReply(text="   ")])
+    provider = ScriptedProvider([
+        empty,
+        ModelReply(
+            text="   ",
+            native_blocks=[
+                {"type": "reasoning", "field": "reasoning_content", "text": "还是缺工具"}
+            ],
+        ),
+    ])
     kernel = make_kernel(provider=provider)
     result = asyncio.run(kernel.run("查一下端口"))
     assert result.stopped_reason == "empty"
-    assert result.error == EMPTY_REPLY_ERROR
+    assert result.error == REASONING_ONLY_ERROR
     assert result.text == ""
     assert len(provider.calls) == 2
     # 空回复不写回会话，避免历史里留下空白 assistant
     assert [m.role for m in kernel.session.messages] == ["user"]
+    runtime = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (kernel.home / "logs" / "runtime").glob("*.md")
+    )
+    assert "先查端口" in runtime  # 推理留在运行日志便于排查
+    assert "还是缺工具" in runtime
+    assert "reasoning_only" in runtime
+
+
+def test_empty_reply_without_reasoning_keeps_generic_error(make_kernel):
+    provider = ScriptedProvider([ModelReply(text="   "), ModelReply(text="")])
+    kernel = make_kernel(provider=provider)
+    result = asyncio.run(kernel.run("查一下端口"))
+    assert result.stopped_reason == "empty"
+    assert result.error == EMPTY_REPLY_ERROR
+    assert len(provider.calls) == 2
 
 
 def test_provider_failure_returns_error(make_kernel):

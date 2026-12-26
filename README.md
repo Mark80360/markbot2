@@ -113,7 +113,8 @@ history_dedupe = false       # 改写历史去重会破坏 prompt cache，默认
 
 `prompt_style = "guided"` 保留面向较弱模型的教学规则与验证/探索提醒；
 `"minimal"` 只保留环境/工具事实与安全硬契约（使用精简版 guardrails），不注入教学式工作规则和重复提醒，
-模型工具循环中的推理状态会在当前进程内原样回传，但不会写入会话归档或交互日志。
+模型工具循环中的推理状态会在当前进程内原样回传，但不会写入会话归档或交互日志；
+模型只输出推理导致空回复时，会把推理摘要记入运行日志便于排查。
 
 真实模型默认隐藏 `echo` 等测试工具；激活 deferred 工具时新 schema 追加在列表末尾，
 不重排已缓存的常驻工具前缀。
@@ -576,17 +577,17 @@ moderation_new_session = true           # 审核拒绝且无法恢复时自动�
 
 ### 智能与效率（路由 / 验证 / 记忆检索 / 度量）
 
-模型分级路由按任务复杂度确定性选已配置的角色模型（不额外调模型）：简单问答与
-总结/改写/起草/翻译等轻任务走 `fast`、编码/审查走 `coder`、长/复杂任务走主模型并
-提高推理档位；没配对应角色时行为不变。长历史里的短追问不会降到 `fast`；角色下
-声明了 `context_window` / `vision` 时，装不下当前上下文或带图片的请求不会路由到
-该角色。注意 fast 现在也会承接简单问答的完整工具循环，若 fast 是不支持工具调用
-的小模型，把 `fast_role` 设为 `""` 关闭该档。项目 `.markbot/settings.toml` 不能改本节。
+模型分级路由按任务复杂度确定性选已配置的角色模型（不额外调模型）：总结/改写/
+起草/翻译等轻任务走 `fast`、编码/审查走 `coder`、长/复杂任务走主模型并提高推理
+档位；普通问答及其余任务走主模型且不覆盖推理档位；没配对应角色时行为不变。长
+历史里的短追问不会降到 `fast`；角色下声明了 `context_window` / `vision` 时，装不
+下当前上下文或带图片的请求不会路由到该角色。注意 fast 会承接轻任务的完整工具
+循环，若 fast 是不支持工具调用的小模型，把 `fast_role` 设为 `""` 关闭该档。项目
+`.markbot/settings.toml` 不能改本节。
 
 ```toml
 [agent.routing]
 enabled = true
-simple_max_score = 20
 complex_min_score = 60
 long_history_chars = 20000     # 历史达到该字符数时短追问不降 fast；0 关闭
 light_task_max_chars = 12000   # 轻任务降 fast 的 prompt 上限；0 关闭
@@ -605,9 +606,9 @@ verify_max_attempts = 2
 ```
 
 停滞检测（同工具同参数重复、连续失败、无进展）、只读工具短 TTL 缓存、相同
-工具结果去重、按路由类别裁剪工具子集（简单问答默认只带核心工具，被挡工具可用
-`load_tools` 激活）都在 `[efficiency]` 配置（默认开，阈值 0 或
-`tool_subsets_enabled = false` 关闭对应项，`enabled = false` 全关）。
+工具结果去重都在 `[efficiency]` 配置（默认开，阈值 0 或 `enabled = false`
+关闭对应项）。所有 direct 工具始终下发，deferred 工具经 `load_tools` 按需激活；
+本会话成功调用过的 deferred 工具会自动保留，后续回合继续下发。
 
 记忆检索为 FTS5 BM25 + 中文二元组 + 标题/时效/重要性加权的统一排序（常驻与 wiki
 同池），索引内存现建、不落盘，`forget` 后立即可见。可选开启向量混合检索（默认关闭）：

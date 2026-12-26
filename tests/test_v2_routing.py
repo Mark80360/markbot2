@@ -1,7 +1,7 @@
 """v2 路由质量回归：误路由样本、轻任务降档、长历史、失败计数、角色硬约束。
 
 标注样本集 SAMPLES：(prompt, 期望 category, 期望 role)，available_roles
-固定为 fast+coder。含任务点名的四类误路由与正常编码/问答/翻译/审查。
+固定为 fast+coder。普通问答走主模型；轻任务走 fast；编码/审查走 coder。
 """
 
 from __future__ import annotations
@@ -23,20 +23,21 @@ from markbot.kernel.routing import (
 ROLES = ("fast", "coder")
 
 SAMPLES: list[tuple[str, str, str | None]] = [
-    # ---- 点名误路由
-    ("Python 函数和类有什么区别", "simple_qa", "fast"),
+    # ---- 通用与轻任务
     ("审查合同", "general", None),
     ("请把下面这段长文翻译成英文：" + "这是一个句子。" * 300, "light_task", "fast"),
-    # ---- 问答（弱编码信号不抢问答）
-    ("什么是光合作用？", "simple_qa", "fast"),
-    ("什么是 Python？", "simple_qa", "fast"),
-    ("Java 和 Python 有什么区别？", "simple_qa", "fast"),
-    ("解释一下什么是递归函数", "simple_qa", "fast"),
-    ("这个 API 接口怎么用？", "simple_qa", "fast"),
-    ("为什么天空是蓝色的？", "simple_qa", "fast"),
-    ("What is a class in Python?", "simple_qa", "fast"),
-    ("字符编码是什么", "simple_qa", "fast"),
-    ("你好，谢谢", "simple_qa", "fast"),
+    # ---- 含两个以上弱编码信号的问句按现有规则归 coding
+    ("Python 函数和类有什么区别", "coding", "coder"),
+    ("Java 和 Python 有什么区别？", "coding", "coder"),
+    ("这个 API 接口怎么用？", "coding", "coder"),
+    ("What is a class in Python?", "coding", "coder"),
+    # ---- 普通问答走主模型
+    ("什么是光合作用？", "general", None),
+    ("什么是 Python？", "general", None),
+    ("解释一下什么是递归函数", "general", None),
+    ("为什么天空是蓝色的？", "general", None),
+    ("字符编码是什么", "general", None),
+    ("你好，谢谢", "general", None),
     # ---- 轻任务降档
     ("翻译：hello world", "light_task", "fast"),
     ("把这段话翻译成中文：" + "Hello world. " * 200, "light_task", "fast"),
@@ -81,10 +82,11 @@ def test_sample_set_size():
 
 
 def test_greeting_with_history_failures_not_escalated():
-    # 「你好」+ 历史失败曾误升 high：寒暄不升档，仍走 fast 低档
+    # 「你好」+ 历史失败曾误升 high：寒暄不升档，普通问答走主模型且不覆盖档位
     decision = route("你好", available_roles=ROLES, history_failures=5)
-    assert decision.role == "fast"
-    assert decision.reasoning_effort == "low"
+    assert decision.category == "general"
+    assert decision.role is None
+    assert decision.reasoning_effort is None
     assert "trivial_greeting" in decision.signals
 
 
@@ -107,17 +109,19 @@ def test_very_long_light_task_primary_low():
 
 def test_long_history_short_followup_not_fast():
     decision = route(
-        "什么是光合作用？", available_roles=ROLES, history_chars=50_000,
+        "总结一下", available_roles=ROLES, history_chars=50_000,
     )
     assert decision.role is None
-    assert decision.reason == "simple_qa_long_history->primary"
+    assert decision.reason == "light_task_long_history->primary"
     assert "long_history" in decision.signals
-    # 历史不长时照常 fast
-    assert route("什么是光合作用？", available_roles=ROLES,
-                 history_chars=1_000).role == "fast"
-    # 轻任务同理
+    # 历史不长时轻任务照常 fast
     assert route("总结一下", available_roles=ROLES,
-                 history_chars=50_000).role is None
+                 history_chars=1_000).role == "fast"
+    # 普通问答始终走主模型
+    question = route("什么是光合作用？", available_roles=ROLES,
+                     history_chars=1_000)
+    assert question.role is None
+    assert question.reason == "general->primary"
 
 
 def test_previous_category_inherited_by_short_followup():
@@ -131,7 +135,8 @@ def test_previous_category_inherited_by_short_followup():
     decision = route(
         "什么是光合作用？", available_roles=ROLES, previous_category="coding",
     )
-    assert decision.category == "simple_qa"
+    assert decision.category == "general"
+    assert decision.role is None
     # 寒暄与普通短句不继承上一轮编码/审查语境
     for prompt in ("谢谢", "你好", "今天天气怎么样"):
         decision = route(prompt, available_roles=ROLES, previous_category="coding")
@@ -147,7 +152,7 @@ def test_kernel_routing_applies_role_capabilities(make_kernel, home, project):
     fast = ScriptedProvider(["fast 回答"])
     kernel = make_kernel(provider=main, config=cfg)
     kernel.loop._role_providers = {"fast": fast}
-    result = asyncio.run(kernel.run("什么是光合作用？", archive=False))
+    result = asyncio.run(kernel.run("总结一下这份材料", archive=False))
     assert result.text == "主模型回答"  # fast 窗口装不下，不选 fast
 
 
@@ -159,7 +164,7 @@ def test_failure_count_excludes_cancel_and_budget():
     ) == 1
     # 取消/预算类不触发升档
     decision = route(
-        "什么是光合作用？", available_roles=ROLES,
+        "总结一下这份材料", available_roles=ROLES,
         failure_reasons=["cancelled", "token_budget", "cancelled"],
     )
     assert decision.role == "fast"
@@ -178,7 +183,7 @@ def test_role_hard_constraints():
     }
     # 历史装不下 fast 的窗口：不选 fast
     decision = route(
-        "什么是光合作用？", available_roles=ROLES,
+        "总结一下这份材料", available_roles=ROLES,
         history_chars=10_000, role_capabilities=caps,
     )
     assert decision.role is None
@@ -194,7 +199,7 @@ def test_role_hard_constraints():
     assert role_ineligibility(
         "fast", role_capabilities={}, required_chars=10**9, needs_vision=True,
     ) is None
-    assert route("什么是光合作用？", available_roles=ROLES).role == "fast"
+    assert route("总结一下这份材料", available_roles=ROLES).role == "fast"
 
 
 def test_assess_carries_history_and_previous():
@@ -219,7 +224,7 @@ def test_routing_config_new_keys_and_validation(tmp_path):
     assert cfg.agent.routing.failure_high_threshold == 3
     # route_for_config 从 [agent.roles] 取硬约束声明
     cfg.agent.roles = {"fast": {"model": "m", "context_window": 10}}
-    decision = route_for_config(cfg, "什么是光合作用？", history_chars=10_000)
+    decision = route_for_config(cfg, "总结一下这份材料", history_chars=100)
     assert decision.role is None
     # 非法阈值报错
     (tmp_path / "config.toml").write_text(

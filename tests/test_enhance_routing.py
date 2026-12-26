@@ -1,8 +1,8 @@
 """模型分级路由（kernel.routing + [agent.routing] 配置）。
 
-覆盖：简单问答走 fast、编码/审查走 coder、长/复杂走主模型高档、无角色配置
-行为不变、disabled 不变、阈值可调、配置类型/取值错误报错、项目配置不能改
-routing、apply_decision 不改共享 provider。
+覆盖：轻任务走 fast、编码/审查走 coder、普通问答与长/复杂任务走主模型、
+无角色配置行为不变、disabled 不变、阈值可调、配置类型/取值错误报错、项目配置
+不能改 routing、apply_decision 不改共享 provider。
 """
 
 from __future__ import annotations
@@ -19,25 +19,32 @@ from markbot.kernel.routing import (
 
 ROLES = ("fast", "coder", "vision")
 SIMPLE = "什么是光合作用？"
+LIGHT = "翻译：hello world"
 CODING = "用 Python 写一个函数实现快速排序，并写单元测试"
 REVIEW = "审查这段代码有没有安全漏洞"
 LONG = "请详细分析这个行业的发展趋势。" + "背景材料。" * 900  # >4000 字
 
 
-def test_simple_qa_routes_to_fast_with_low_effort():
-    decision = route(SIMPLE, available_roles=ROLES)
+def test_light_task_routes_to_fast_with_low_effort():
+    decision = route(LIGHT, available_roles=ROLES)
     assert decision.role == "fast"
-    assert decision.category == "simple_qa"
+    assert decision.category == "light_task"
     assert decision.reasoning_effort == "low"
     assert decision.thinking == "off"
-    assert decision.score <= RoutingConfig().simple_max_score
 
 
-def test_simple_qa_english_and_translation():
-    assert route("What is photosynthesis?", available_roles=ROLES).role == "fast"
-    assert route("翻译：hello world", available_roles=ROLES).role == "fast"
-    # 弱编码信号单个出现不算编码任务
-    assert route("什么是 Python？", available_roles=ROLES).role == "fast"
+def test_plain_question_routes_to_primary_without_override():
+    for prompt in (SIMPLE, "What is photosynthesis?", "什么是 Python？"):
+        decision = route(prompt, available_roles=ROLES)
+        assert decision.category == "general", prompt
+        assert decision.role is None, prompt
+        assert decision.reasoning_effort is None
+        assert decision.thinking is None
+
+
+def test_light_task_english_and_translation():
+    assert route("Summarize this article", available_roles=ROLES).role == "fast"
+    assert route(LIGHT, available_roles=ROLES).role == "fast"
 
 
 def test_coding_and_review_route_to_coder():
@@ -81,16 +88,17 @@ def test_complex_coding_stays_on_coder_with_high_effort():
 
 
 def test_no_roles_configured_behavior_unchanged():
-    # 无角色：简单/编码都回退主模型且不覆盖档位；复杂任务仍升推理档位
+    # 无角色：普通任务回退主模型且不覆盖档位；复杂任务仍升推理档位
     for prompt in (SIMPLE, CODING, REVIEW):
         decision = route(prompt, available_roles=())
         assert decision.role is None
         assert decision.reasoning_effort is None
         assert decision.thinking is None
+    assert route(LIGHT, available_roles=()).role is None
     assert route(LONG, available_roles=()).reasoning_effort == "high"
     # 只配了 fast 时编码回退主模型，反之亦然
     assert route(CODING, available_roles=("fast",)).role is None
-    assert route(SIMPLE, available_roles=("coder",)).role is None
+    assert route(LIGHT, available_roles=("coder",)).role is None
 
 
 def test_disabled_routing_is_noop():
@@ -104,9 +112,6 @@ def test_disabled_routing_is_noop():
 
 
 def test_thresholds_are_tunable():
-    # simple_max_score 调到 0：简单问答也不再降级到 fast
-    strict = RoutingConfig(simple_max_score=0)
-    assert route(SIMPLE, routing=strict, available_roles=ROLES).role is None
     # complex_min_score 调低：普通任务也升到高档
     eager = RoutingConfig(complex_min_score=30)
     decision = route("帮我写一封请假邮件，说明下周三家里有事需要请假一天。" * 20,
@@ -119,19 +124,25 @@ def test_thresholds_are_tunable():
 
 def test_role_names_configurable_and_empty_disables_tier():
     cfg = RoutingConfig(fast_role="vision", coder_role="")
-    assert route(SIMPLE, routing=cfg, available_roles=ROLES).role == "vision"
+    assert route(LIGHT, routing=cfg, available_roles=ROLES).role == "vision"
     assert route(CODING, routing=cfg, available_roles=ROLES).role is None
     # 配置的角色名不在已构建集合里时不选它（不构造新 endpoint）
-    assert route(SIMPLE, routing=cfg, available_roles=("fast",)).role is None
+    assert route(LIGHT, routing=cfg, available_roles=("fast",)).role is None
 
 
 def test_attachments_and_history_failures_escalate():
-    # 带附件的简单问答不降级到 fast（fast 未必能看图）
+    # 普通问答始终走主模型，带附件也不改变
     decision = route(SIMPLE, available_roles=ROLES, has_attachments=True)
     assert decision.role is None
     assert "attachments" in decision.signals
-    # 历史失败一次：简单问答不再走 fast；两次：直接高档
-    assert route(SIMPLE, available_roles=ROLES, history_failures=1).role is None
+    # 轻任务历史失败一次仍走 fast；达到阈值后回退主模型但保持低档
+    light = route(LIGHT, available_roles=ROLES, history_failures=1)
+    assert light.role == "fast"
+    light_failed = route(LIGHT, available_roles=ROLES, history_failures=2)
+    assert light_failed.role is None
+    assert light_failed.reasoning_effort == "low"
+    assert light_failed.reason == "light_task_history_failure->primary"
+    # 编码类两次失败升高档；普通任务两次失败也升高档
     failed = route(CODING, available_roles=ROLES, history_failures=2)
     assert failed.role == "coder"
     assert failed.reasoning_effort == "high"
@@ -203,10 +214,10 @@ def test_routing_config_defaults_and_override(tmp_path):
     cfg = _load(tmp_path, "")
     assert cfg.agent.routing.enabled is True
     assert cfg.agent.routing.fast_role == "fast"
-    cfg = _load(tmp_path, "[agent.routing]\nenabled = false\nsimple_max_score = 10\n"
+    cfg = _load(tmp_path, "[agent.routing]\nenabled = false\nlight_task_max_chars = 8000\n"
                           "complex_min_score = 70\nfast_role = \"cheap\"\n")
     assert cfg.agent.routing.enabled is False
-    assert cfg.agent.routing.simple_max_score == 10
+    assert cfg.agent.routing.light_task_max_chars == 8000
     assert cfg.agent.routing.complex_min_score == 70
     assert cfg.agent.routing.fast_role == "cheap"
     # 原始树保留 routing（扩展读 raw 时不丢）
@@ -215,18 +226,19 @@ def test_routing_config_defaults_and_override(tmp_path):
 
 def test_route_for_config_uses_configured_roles(tmp_path):
     cfg = _load(tmp_path, '[agent.roles.fast]\nmodel = "cheap-model"\n')
-    assert route_for_config(cfg, SIMPLE).role == "fast"
+    assert route_for_config(cfg, LIGHT).role == "fast"
+    assert route_for_config(cfg, SIMPLE).role is None
     # 显式传实际构建成功的集合时以它为准
-    assert route_for_config(cfg, SIMPLE, available_roles=()).role is None
+    assert route_for_config(cfg, LIGHT, available_roles=()).role is None
 
 
 @pytest.mark.parametrize("text", [
     "[agent.routing]\nenabled = \"yes\"\n",
-    "[agent.routing]\nsimple_max_score = \"low\"\n",
+    "[agent.routing]\ncomplex_min_score = \"low\"\n",
     "[agent.routing]\nfast_role = 3\n",
     "[agent]\nrouting = true\n",
-    "[agent.routing]\nsimple_max_score = 101\n",
-    "[agent.routing]\nsimple_max_score = 60\ncomplex_min_score = 60\n",
+    "[agent.routing]\ncomplex_min_score = 101\n",
+    "[agent.routing]\nlight_task_max_chars = -1\n",
     "[agent.routing]\nlong_prompt_chars = -1\n",
     "[agent.routing]\ncomplex_reasoning_effort = \"max\"\n",
     "[agent.routing]\ncomplex_thinking = \"deep\"\n",
@@ -237,8 +249,8 @@ def test_routing_config_type_and_value_errors(tmp_path, text):
 
 
 def test_routing_unknown_key_warns_not_fails(tmp_path):
-    cfg = _load(tmp_path, "[agent.routing]\nsimple_max_scor = 10\n")
-    assert any("[agent.routing].simple_max_scor" in w for w in cfg.warnings)
+    cfg = _load(tmp_path, "[agent.routing]\ncomplex_min_scor = 10\n")
+    assert any("[agent.routing].complex_min_scor" in w for w in cfg.warnings)
 
 
 def test_project_settings_cannot_change_routing(tmp_path):
@@ -252,11 +264,11 @@ def test_project_settings_cannot_change_routing(tmp_path):
     project = tmp_path / "project"
     (project / ".markbot").mkdir(parents=True)
     home.mkdir()
-    (home / "config.toml").write_text("[agent.routing]\nsimple_max_score = 15\n", encoding="utf-8")
+    (home / "config.toml").write_text("[agent.routing]\nlight_task_max_chars = 1500\n", encoding="utf-8")
     (project / ".markbot" / "settings.toml").write_text(
-        "[agent.routing]\nenabled = false\nsimple_max_score = 99\n", encoding="utf-8"
+        "[agent.routing]\nenabled = false\nlight_task_max_chars = 99\n", encoding="utf-8"
     )
     cfg = load_config(home=home, project_root=project)
     assert cfg.agent.routing.enabled is True
-    assert cfg.agent.routing.simple_max_score == 15
+    assert cfg.agent.routing.light_task_max_chars == 1500
     assert any("agent.routing" in w for w in cfg.warnings)

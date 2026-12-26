@@ -126,7 +126,7 @@ def test_role_provider_wrapped_falls_back_to_primary():
 def test_select_routed_provider():
     primary = _Stub("anthropic", "main")
     fast = _Stub("anthropic", "fast", fail=True)
-    decision = route("什么是光合作用？", available_roles=("fast", "coder"))
+    decision = route("翻译：hello world", available_roles=("fast", "coder"))
     provider = select_routed_provider(decision, {"fast": fast}, primary)
     assert isinstance(provider, FallbackProvider)
     assert asyncio.run(provider.complete({"messages": []})).model == "main"

@@ -14,7 +14,7 @@ from markbot.kernel import efficiency as eff
 from markbot.kernel.context import _append_todos_tail
 from markbot.kernel.providers.base import ModelReply, ToolCall
 from markbot.kernel.providers.echo import ScriptedProvider
-from markbot.kernel.tools import SessionToolCatalog, tool_subset_for_category
+from markbot.kernel.tools import SessionToolCatalog
 
 
 class _Args(BaseModel):
@@ -30,38 +30,70 @@ def make_tool(name="read_file", caps=frozenset({"fs.read:./**"}), readonly=True,
     )
 
 
-# ---------------------------------------------------------- 工具子集降档
-def test_simple_qa_subset_chars_drop(make_kernel):
-    kernel = make_kernel(["hi"])
-    registry = kernel.runtime.tools
-    full_chars = registry.schemas_chars()
-    subset = tool_subset_for_category("simple_qa")
-    subset_schemas = registry.schemas(only=subset)
-    subset_chars = registry.schemas_chars(only=subset)
-    names = {schema["name"] for schema in subset_schemas}
-    assert "load_tools" in names  # 逃生口
-    assert "write_file" not in names and "spawn_agent" not in names
-    assert len(subset_schemas) < len(registry.schemas())
-    # 基线 31 工具 ~14966 字符；子集应降到一半以下
-    assert subset_chars < full_chars // 2
-    assert tool_subset_for_category("coding") is None
-    assert tool_subset_for_category("unknown-cat") is None
+# ---------------------------------------------------------- 工具集不随分类裁剪
+def test_question_turn_sends_all_direct_tools(make_kernel):
+    """问句不再触发按分类裁剪工具集：direct 工具（含 run_command）始终可见。"""
+    provider = ScriptedProvider(["好的"])
+    kernel = make_kernel(provider=provider)
+    result = asyncio.run(kernel.run("浦建路的巴黎春天有啥好吃的？", archive=False))
+    assert result.stopped_reason == "completed"
+    registry_names = {tool.name for tool in kernel.runtime.tools.all()}
+    sent = {tool["name"] for tool in provider.calls[0]["tools"]}
+    assert "load_tools" in sent
+    assert "run_command" in sent and "write_file" in sent
+    assert sent == {
+        name for name in registry_names
+        if kernel.runtime.tools.get(name).expose == "direct"
+    }
 
 
-def test_simple_qa_turn_sends_subset_and_escape_hatch_works(make_kernel):
+def test_deferred_tool_success_retained_without_load_tools(make_kernel):
+    """模型绕过 load_tools 直接调用 deferred 工具成功，后续回合也必须继续下发。"""
+
+    class EmptyIn(BaseModel):
+        pass
+
+    async def handler(ctx, args):
+        return ToolResult(content="ok")
+
     provider = ScriptedProvider([
-        ModelReply(tool_calls=[ToolCall(
-            id="c1", name="load_tools", args={"names": ["write_file"]})]),
-        "好的",
+        ModelReply(tool_calls=[ToolCall(id="c1", name="late_tool", args={})]),
+        ModelReply(tool_calls=[ToolCall(id="c2", name="late_tool", args={})]),
+        "完成",
     ])
     kernel = make_kernel(provider=provider)
-    result = asyncio.run(kernel.run("你好，今天天气怎么样？", archive=False))
+    kernel.runtime.tools.register(Tool(
+        name="late_tool", description="", params=EmptyIn, handler=handler,
+        expose="deferred", safe_readonly=True,
+    ))
+    result = asyncio.run(kernel.run("直接调用未加载工具", archive=False))
     assert result.stopped_reason == "completed"
-    first_tools = {tool["name"] for tool in provider.calls[0]["tools"]}
-    assert "load_tools" in first_tools and "write_file" not in first_tools
-    # load_tools 激活被子集挡住的 direct 工具后，下一步 schema 出现
-    second_tools = {tool["name"] for tool in provider.calls[1]["tools"]}
-    assert "write_file" in second_tools
+    assert "late_tool" not in {t["name"] for t in provider.calls[0]["tools"]}
+    assert "late_tool" in {t["name"] for t in provider.calls[1]["tools"]}
+    assert "late_tool" in kernel.session.metadata[SessionToolCatalog.ACTIVE_KEY]
+
+
+def test_deferred_tool_failure_not_retained(make_kernel):
+    class EmptyIn(BaseModel):
+        pass
+
+    async def handler(ctx, args):
+        return ToolResult.error("boom")
+
+    provider = ScriptedProvider([
+        ModelReply(tool_calls=[ToolCall(id="c1", name="bad_tool", args={})]),
+        "完成",
+    ])
+    kernel = make_kernel(provider=provider)
+    kernel.runtime.tools.register(Tool(
+        name="bad_tool", description="", params=EmptyIn, handler=handler,
+        expose="deferred", safe_readonly=True,
+    ))
+    result = asyncio.run(kernel.run("调用会失败的工具", archive=False))
+    assert result.stopped_reason == "completed"
+    assert "bad_tool" not in {t["name"] for t in provider.calls[1]["tools"]}
+    assert "bad_tool" not in (kernel.session.metadata.get(
+        SessionToolCatalog.ACTIVE_KEY) or [])
 
 
 def test_deferred_activation_retained_across_turns(make_kernel):

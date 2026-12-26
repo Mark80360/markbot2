@@ -69,8 +69,9 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
   `<project>/.markbot/`（`settings.toml`、扩展、技能、信任表）。
 - 会话归档以 `events.jsonl` 为唯一事实来源；`messages` 是其投影缓存，
   读归档一律经 `schema.session_log.SessionLog`（ADR 0007）。按需加载工具
-  （`load_tools`）的激活名单写入 `meta.json` 的 `SessionMeta.active_tools`，
-  `Session.load()` 恢复会话时一并读回，重启后不会丢失已下发过的工具 schema。
+  （`load_tools`）激活或本会话成功调用过的 deferred 工具名单写入 `meta.json` 的
+  `SessionMeta.active_tools`，`Session.load()` 恢复会话时一并读回，重启后不会丢失
+  已下发过的工具 schema。
 - 密钥只放 `secrets.toml` 或 `env:NAME` 引用，只在工具边界经 `ctx.secret()`
   获取，不进模型上下文；归档与日志写入前统一 `redact_secrets`。
 

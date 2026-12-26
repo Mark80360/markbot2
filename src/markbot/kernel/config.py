@@ -29,19 +29,16 @@ class RoutingConfig:
 
     enabled: bool = True
     # 复杂度评分（0-100，kernel.routing.assess_complexity）阈值：
-    # 简单问答且评分 <= simple_max_score 才走 fast；评分 >= complex_min_score 走高档。
-    simple_max_score: int = 20
+    # 评分 >= complex_min_score 走高档。
     complex_min_score: int = 60
     # prompt 达到该字符数按长任务计（额外加分并归类 long_task）；0 = 不按长度归类
     long_prompt_chars: int = 4000
-    # 简单问答 / 编码审查分别选哪个已配置角色；写空字符串表示该档不路由、始终用主模型
+    # 轻任务 / 编码审查分别选哪个已配置角色；写空字符串表示该档不路由、始终用主模型
     fast_role: str = "fast"
     coder_role: str = "coder"
     # 各档的推理强度覆盖（None 语义由 routing 决定：不覆盖用户已配置的值）。
     # reasoning_effort 给 OpenAI 兼容网关，thinking 给 Anthropic；接线时按 provider
     # 实际支持的属性二选一应用，另一个忽略。
-    simple_reasoning_effort: str = "low"
-    simple_thinking: str = "off"
     complex_reasoning_effort: str = "high"
     complex_thinking: str = "adaptive"
     # ---- v2 路由质量阈值 ----
@@ -51,7 +48,7 @@ class RoutingConfig:
     # 轻任务（总结/改写/起草/翻译）降档到 fast 的 prompt 上限；超过仍降推理档位，
     # 但改用主模型（输入太长时 fast 的窗口/质量不可靠）。0 = 轻任务不走 fast
     light_task_max_chars: int = 12_000
-    # 轻任务的推理档位（与 simple_* 分开调；留空 = 不覆盖）
+    # 轻任务的推理档位（留空 = 不覆盖）
     light_reasoning_effort: str = "low"
     light_thinking: str = "off"
     # 历史有效失败（不含取消/预算类，见 routing.count_history_failures）达到该次数升到高档
@@ -99,7 +96,7 @@ class AgentConfig:
     # 按用途路由模型（ADR 0011）：[agent.roles.fast] 用于上下文压缩与记忆整理。
     # 只写 model 时沿用主模型的 provider/base_url/api_key（同一网关的另一个模型）。
     roles: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # 模型分级路由（[agent.routing]）：简单问答走 fast、编码/审查走 coder、
+    # 模型分级路由（[agent.routing]）：轻任务走 fast、编码/审查走 coder、
     # 长/复杂任务用主模型 + 高推理档位；见 RoutingConfig 与 kernel.routing
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     # 每日 token 上限（输入+输出，所有回合合计）；超过后拒绝新回合直到次日。0 表示不限
@@ -229,9 +226,6 @@ class EfficiencyConfig:
     cache_max_entry_chars: int = 200_000
     # 相同工具结果去重（保留第一份，后续引用标记）
     dedupe_enabled: bool = True
-    # 按路由类别下发工具子集（simple_qa 降档）；关掉则每轮下发全集。
-    # 本节不在项目 settings 白名单内，项目文件不能改（见 _PROJECT_ALLOWED）
-    tool_subsets_enabled: bool = True
     dedupe_min_chars: int = 500
     dedupe_max_seen: int = 256
 
@@ -855,14 +849,10 @@ _ROUTING_THINKING = frozenset({"", "off", "enabled", "adaptive"})
 
 def _validate_routing(routing: RoutingConfig) -> None:
     """[agent.routing] 取值校验：写错直接报错，不静默降级（与 model_profile 一致）。"""
-    for key in ("simple_max_score", "complex_min_score"):
-        value = getattr(routing, key)
-        if not 0 <= value <= 100:
-            raise ValueError(f"配置项 [agent.routing].{key} 必须在 0-100 之间，收到 {value!r}")
-    if routing.simple_max_score >= routing.complex_min_score:
+    if not 0 <= routing.complex_min_score <= 100:
         raise ValueError(
-            "配置项 [agent.routing].simple_max_score 必须小于 complex_min_score，"
-            f"收到 {routing.simple_max_score} >= {routing.complex_min_score}"
+            "配置项 [agent.routing].complex_min_score 必须在 0-100 之间，"
+            f"收到 {routing.complex_min_score!r}"
         )
     if routing.long_prompt_chars < 0:
         raise ValueError(
@@ -883,8 +873,7 @@ def _validate_routing(routing: RoutingConfig) -> None:
             "配置项 [agent.routing].chars_per_token 必须在 0.5-10 之间，"
             f"收到 {routing.chars_per_token!r}"
         )
-    for key in ("simple_reasoning_effort", "complex_reasoning_effort",
-                "light_reasoning_effort"):
+    for key in ("complex_reasoning_effort", "light_reasoning_effort"):
         value = str(getattr(routing, key) or "").strip().lower()
         if value not in _ROUTING_EFFORTS:
             raise ValueError(
@@ -892,7 +881,7 @@ def _validate_routing(routing: RoutingConfig) -> None:
                 "（可选 minimal | low | medium | high | xhigh，留空表示不覆盖）"
             )
         setattr(routing, key, value)
-    for key in ("simple_thinking", "complex_thinking", "light_thinking"):
+    for key in ("complex_thinking", "light_thinking"):
         value = str(getattr(routing, key) or "").strip().lower()
         if value not in _ROUTING_THINKING:
             raise ValueError(

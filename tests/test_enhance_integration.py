@@ -19,12 +19,12 @@ class _PathIn(BaseModel):
     path: str
 
 
-def test_routing_simple_question_uses_fast_role(make_kernel):
+def test_routing_light_task_uses_fast_role(make_kernel):
     main = ScriptedProvider(["主模型回答"])
     fast = ScriptedProvider(["fast 回答"])
     kernel = make_kernel(provider=main)
     kernel.loop._role_providers = {"fast": fast}
-    result = asyncio.run(kernel.run("什么是 Python？", archive=False))
+    result = asyncio.run(kernel.run("翻译：hello world", archive=False))
     assert result.text == "fast 回答"
 
 

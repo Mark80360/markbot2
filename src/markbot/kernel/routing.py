@@ -2,13 +2,12 @@
 
 分工（配置见 [agent.routing] / config.RoutingConfig，角色见 [agent.roles]）：
 
-- 简单问答 / 轻任务（总结、改写、起草、翻译）-> fast 角色 + 低推理档位；
+- 轻任务（总结、改写、起草、翻译）-> fast 角色 + 低推理档位；
 - 编码 / 代码审查 -> coder 角色（若已配置，否则主模型）；
 - 长 / 复杂 / 多步 / 历史多次有效失败 -> 主模型（编码类仍走 coder）+ 高推理档位；
-- 其余 -> 主模型，不覆盖用户已配置的 reasoning_effort / thinking。
+- 其余（含普通问答）-> 主模型，不覆盖用户已配置的 reasoning_effort / thinking。
 
 分类优先级（v2，针对实测误路由）：
-问答信号优先于弱编码信号（「Python 函数和类有什么区别」是问答不是编码）；
 审查类动词必须带代码语境（文件路径/代码词/仓库语境）才走 coder，
 「审查合同」是通用任务；轻任务即使文本较长也降档，不因「长文」升到高档；
 纯寒暄不因历史失败升档。历史很长时短追问至少用主模型（fast 要重读长历史）；
@@ -38,7 +37,7 @@ from typing import Any
 from markbot.kernel.config import Config, RoutingConfig
 
 CATEGORIES = (
-    "simple_qa", "light_task", "coding", "review",
+    "light_task", "coding", "review",
     "long_task", "multi_step", "general",
 )
 
@@ -92,13 +91,6 @@ _LIGHT_TASK = (
     "summarize", "summarise", "rewrite", "polish", "draft", "translate",
     "proofread",
 )
-_SIMPLE_QA = (
-    "什么是", "是什么", "为什么", "什么意思", "怎么读", "怎么用", "如何理解", "区别是什么",
-    "有什么区别", "有何区别", "区别", "哪个好", "有哪些", "介绍一下", "简单说",
-    "解释一下", "说明一下", "讲讲", "说说",
-    "what is", "what's", "why is", "why does", "how does", "who is", "when is",
-    "where is", "difference between",
-)
 _GREETINGS = ("你好", "您好", "谢谢", "hi", "hello", "hey", "thanks", "thank you")
 # 短追问标记：本轮本身没有足够信号时继承上轮类别
 _FOLLOWUP = (
@@ -109,7 +101,6 @@ _FILE_REF = re.compile(
     r"[\w./\\-]+\.(?:py|js|ts|tsx|jsx|java|go|rs|c|cpp|h|rb|php|sql|sh|toml|yaml|yml|json|md)\b"
 )
 _NUMBERED_LINE = re.compile(r"(?m)^\s*(?:\d+[.、)]|[-*])\s+\S")
-_SIMPLE_MAX_CHARS = 600
 _FOLLOWUP_MAX_CHARS = 80
 
 # 不算「历史失败」的原因：用户取消与预算硬停不是模型搞不定，升档只会更贵/更慢
@@ -194,7 +185,7 @@ class RoutingDecision:
     role: str | None
     reasoning_effort: str | None
     thinking: str | None
-    reason: str  # 稳定代码，如 "simple_qa->fast" / "complex->primary_high" / "disabled"
+    reason: str  # 稳定代码，如 "light_task->fast" / "complex->primary_high" / "disabled"
     score: int
     category: str
     signals: tuple[str, ...] = ()
@@ -274,7 +265,6 @@ def assess_complexity(
 
     strong_coding = _hits(low, _CODING_STRONG)
     weak_coding = _hits(low, _CODING_WEAK)
-    qa = _hits(low, _SIMPLE_QA)
     greeting = _hits(low, _GREETINGS)
     light = _hits(low, _LIGHT_TASK)
     code_context = has_code_block or has_file_ref or bool(_hits(low, _CODE_CONTEXT))
@@ -286,8 +276,6 @@ def assess_complexity(
     )
     if trivial:
         signals.append("trivial_greeting")
-    if qa:
-        signals.append("qa_signal")
     if light:
         signals.append("light_task_signal")
     if review_generic and not code_context and not review_code:
@@ -303,17 +291,10 @@ def assess_complexity(
         category = "light_task"
     elif _hits(low, _MULTI_STEP) or numbered >= 3:
         category = "multi_step"
-    elif qa or trivial:
-        # 问答信号优先于弱编码信号：弱信号再多也是在「问」而不是「做」
-        category = "simple_qa" if chars <= _SIMPLE_MAX_CHARS or trivial else "general"
-        if category == "general" and weak_coding >= 2 and not has_file_ref:
-            category = "simple_qa"  # 长问句仍是问答，不送 coder
     elif weak_coding >= 2 or (weak_coding >= 1 and has_file_ref):
         category = "coding"
     elif _hits(low, _LONG_TASK) or long_prompt:
         category = "long_task"
-    elif chars <= _SIMPLE_MAX_CHARS and (questions >= 1 or greeting):
-        category = "simple_qa"
     else:
         category = "general"
 
@@ -321,7 +302,7 @@ def assess_complexity(
     # 只认显式追问词：寒暄和普通短问句（「谢谢」「今天天气怎么样」）不继承，
     # 否则上一轮写过代码后随口一句话都会被送进 coder。
     if (
-        category in ("general", "simple_qa")
+        category == "general"
         and prev in ("coding", "review")
         and chars <= _FOLLOWUP_MAX_CHARS
         and not trivial
@@ -339,7 +320,7 @@ def assess_complexity(
             break
     score += {
         "review": 35, "coding": 30, "multi_step": 25, "long_task": 25,
-        "general": 10, "light_task": 0, "simple_qa": 0,
+        "general": 10, "light_task": 0,
     }[category]
     if category == "light_task":
         # 轻任务的长度只反映输入量，不反映推理难度：封顶在复杂阈值之下，
@@ -353,7 +334,7 @@ def assess_complexity(
         score += 10
     if questions >= 3:
         score += 10
-    if long_prompt and category not in ("light_task", "simple_qa"):
+    if long_prompt and category != "light_task":
         score += 20
     if attachments:
         score += 15 + 5 * min(attachments - 1, 2)
@@ -526,34 +507,6 @@ def route(
                                **with_blocked(reason, blocked))
     if complex_task and not trivial:
         return RoutingDecision(role=None, reason="complex->primary_high", **high, **base)
-    if category == "simple_qa" and assessment.score <= cfg.simple_max_score:
-        if vision_needed and not trivial:
-            # fast 角色未必能看附件（图片走 vision/主模型），带附件不降级
-            return RoutingDecision(role=None, reasoning_effort=None, thinking=None,
-                                   reason="simple_qa_attachments->primary", **base)
-        if failures and not trivial:
-            return RoutingDecision(role=None, reasoning_effort=None, thinking=None,
-                                   reason="simple_qa_history_failure->primary", **base)
-        if long_history and not trivial:
-            # 长历史短追问：fast 要重读整段历史，至少用主模型
-            return RoutingDecision(role=None, reasoning_effort=None, thinking=None,
-                                   reason="simple_qa_long_history->primary", **base)
-        role, blocked = pick(cfg.fast_role)
-        if role:
-            return RoutingDecision(
-                role=role,
-                reasoning_effort=_override(cfg.simple_reasoning_effort),
-                thinking=_override(cfg.simple_thinking),
-                reason=f"simple_qa->{role}", **base,
-            )
-        reason = f"simple_qa_role_ineligible:{blocked}->primary" if blocked \
-            else "simple_qa_no_fast_role->primary"
-        return RoutingDecision(
-            role=None,
-            reasoning_effort=_override(cfg.simple_reasoning_effort) if trivial else None,
-            thinking=_override(cfg.simple_thinking) if trivial else None,
-            reason=reason, **with_blocked(reason, blocked),
-        )
     return RoutingDecision(role=None, reasoning_effort=None, thinking=None,
                            reason=f"{category}->primary", **base)
 
