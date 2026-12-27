@@ -111,6 +111,9 @@ def format_status(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_SESSION_COMMANDS = frozenset({"stop", "status", "btw"})
+
+
 class SessionCommands:
     """核心命令注册表；Kernel/TaskManager 由服务端注入。"""
 
@@ -119,21 +122,82 @@ class SessionCommands:
         self.tasks = tasks
 
     # ------------------------------------------------------------------ 入口
-    def execute_line(self, text: str, *, session_id: str | None = None) -> CommandResult | None:
+    def execute_line(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        chat_id: str | None = None,
+    ) -> CommandResult | None:
         parsed = parse_command(text)
         if parsed is None:
             return None
         name, args = parsed
-        return self.execute(name, args, session_id=session_id)
+        return self.execute(name, args, session_id=session_id, chat_id=chat_id)
 
     def execute(
-        self, name: str, args: str = "", *, session_id: str | None = None
+        self,
+        name: str,
+        args: str = "",
+        *,
+        session_id: str | None = None,
+        chat_id: str | None = None,
     ) -> CommandResult | None:
         canonical = ALIASES.get(str(name or "").strip().lower(), str(name or "").strip().lower())
         handler = getattr(self, f"_cmd_{canonical}", None)
         if handler is None:
             return None
+        if canonical in _SESSION_COMMANDS and not session_id and chat_id:
+            session_id, error = self._resolve_session_for_chat(chat_id)
+            if error is not None:
+                return error
         return handler(args, session_id)
+
+    def _resolve_session_for_chat(
+        self, chat_id: str
+    ) -> tuple[str | None, CommandResult | None]:
+        """没有本地会话映射时，按 chat_id 在活跃任务里定位会话。
+
+        话题隔离下同一聊天的不同话题/顶层消息各自是独立 chat_key；控制命令
+        另发顶层消息时本地查不到映射，但任务记录里仍带着 notify.chat_id。
+        只在唯一活跃会话时自动定位，多个会话要求用户指明，避免误取消。
+        """
+        if self.tasks is None:
+            return None, None
+        try:
+            tasks = self.tasks.list(active=True, limit=100)
+        except TypeError:
+            # 兼容只实现 session_id/limit 参数的测试桩或旧实现
+            tasks = self.tasks.list(limit=100)
+        sessions: list[str] = []
+        for task in tasks:
+            if isinstance(task, dict):
+                notify = task.get("notify") or {}
+                state = task.get("state")
+                session_id = task.get("session_id")
+            else:
+                notify = getattr(task, "notify", None) or {}
+                state = getattr(task, "state", None)
+                session_id = getattr(task, "session_id", None)
+            if state is not None and state not in {"queued", "running"}:
+                continue
+            if not isinstance(notify, dict):
+                continue
+            if str(notify.get("chat_id") or "") != chat_id:
+                continue
+            sid = str(session_id or "")
+            if sid and sid not in sessions:
+                sessions.append(sid)
+        if len(sessions) == 1:
+            return sessions[0], None
+        if len(sessions) > 1:
+            return None, CommandResult(
+                False,
+                f"这个聊天里有 {len(sessions)} 个进行中的会话，无法确定要操作哪一个。"
+                "请引用原任务消息或在对应话题内发送这条命令。",
+                409,
+            )
+        return None, None
 
     def names(self) -> list[str]:
         return sorted({name for name in ALIASES.values()})

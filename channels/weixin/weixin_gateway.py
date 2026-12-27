@@ -761,13 +761,21 @@ class Gateway:
             return False
         name, args = parsed
         session_id = self._store.get_session(chat_key)
-        if name in {"stop", "status", "btw"} and not session_id:
+        needs_session = name in {"stop", "status", "btw"}
+        if needs_session and not session_id and not chat_id:
             self._reply(chat_id, "当前没有进行中的会话。")
             return True
         payload: dict[str, Any] = {"command": name, "args": args}
         if session_id:
             payload["session_id"] = session_id
+        if chat_id:
+            # 本地没有会话映射时交给服务端按 chat_id 在活跃任务里定位（ADR 0021）。
+            payload["chat_id"] = chat_id
         status, data = self._markbot_call("POST", "/commands", payload)
+        if needs_session and not session_id and status in {0, 404}:
+            # 服务端不可达或版本不支持按 chat_id 定位：保留原有本地提示。
+            self._reply(chat_id, "当前没有进行中的会话。")
+            return True
         if status == 404 and name in {"stop", "status"}:
             return self._legacy_core_command(name, session_id or "", chat_id)
         reply = str(data.get("text") or "") or f"命令执行失败（HTTP {status}）"

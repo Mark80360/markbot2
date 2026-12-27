@@ -338,6 +338,10 @@ def _valid_session_id(value: str) -> bool:
     return 0 < len(value) <= 160 and bool(_SESSION_ID.match(value))
 
 
+def _valid_chat_id(value: str) -> bool:
+    return 0 < len(value) <= 256 and all(ch.isprintable() for ch in value)
+
+
 class _BodyError(Exception):
     """请求体不合法（过大/超时/分块传输），携带要返回的 HTTP 状态码。"""
 
@@ -817,7 +821,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(200 if ok else 404, {"ok": ok})
 
     def _post_command(self, ids: list[str], query: dict[str, str]) -> None:
-        """统一命令入口：``{"text": "/btw ..."}`` 或 ``{"command": "btw", "args": "..."}``。"""
+        """统一命令入口：``{"text": "/btw ..."}`` 或 ``{"command": "btw", "args": "..."}``。
+
+        ``chat_id`` 可选：渠道的会话键（话题隔离）查不到 session_id 时，服务端据
+        任务记录里的 notify.chat_id 在唯一活跃会话中定位（ADR 0021）。
+        """
         service = self.deps.commands
         data = self._read_json()
         if not isinstance(data, dict):
@@ -827,22 +835,27 @@ class _Handler(BaseHTTPRequestHandler):
         if session_id and not _valid_session_id(session_id):
             self._json(400, {"error": "invalid session_id"})
             return
+        chat_id = str(data.get("chat_id") or "").strip() or None
+        if chat_id and not _valid_chat_id(chat_id):
+            self._json(400, {"error": "invalid chat_id"})
+            return
         line = str(data.get("text") or "").strip()
         if line:
-            result = service.execute_line(line, session_id=session_id)
+            result = service.execute_line(line, session_id=session_id, chat_id=chat_id)
         else:
             result = service.execute(
                 str(data.get("command") or ""), str(data.get("args") or ""),
-                session_id=session_id,
+                session_id=session_id, chat_id=chat_id,
             )
         if result is None:
             self._json(404, {"error": "unknown command"})
             return
         parsed = parse_command(line) if line else None
         _LOG.info(
-            "命令 %s session=%s ok=%s status=%s chars=%d",
+            "命令 %s session=%s chat=%s ok=%s status=%s chars=%d",
             (parsed[0] if parsed else str(data.get("command") or "-")[:32]),
             session_id or "-",
+            chat_id or "-",
             result.ok,
             result.status,
             len(line),
@@ -1474,6 +1487,7 @@ __all__ = [
     "_resolve_confirm",
     "_runtime_fingerprint",
     "_sanitize_grants",
+    "_valid_chat_id",
     "_valid_session_id",
     "_watch_runtime",
     "execute_chat",

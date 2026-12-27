@@ -222,6 +222,51 @@ def test_health_unauthenticated_only_status(http_server):
     assert status == 200 and payload["status"] == "ok" and "components" in payload
 
 
+def test_commands_chat_id_resolves_unique_active_session(http_server, tmp_path):
+    from markbot.server.commands import SessionCommands
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(record, args, on_delta, on_event):
+        args["_on_start"]()
+        started.set()
+        release.wait(5)
+        return _result(session_id=record.session_id)
+
+    manager, _ = _manager(tmp_path, runner)
+    record = manager.submit(
+        prompt="跑长任务",
+        session_id="sess_chat",
+        notify={"url": "http://127.0.0.1:1/n", "chat_id": "oc_1"},
+    )
+    assert started.wait(5)
+    http_server.deps.tasks = manager
+    http_server.deps.commands = SessionCommands(http_server.deps.kernel, manager)
+    headers = {"X-MarkBot-Token": TOKEN, "Content-Type": "application/json"}
+    try:
+        status, payload = _request(
+            http_server,
+            "POST",
+            "/commands",
+            json.dumps({"command": "stop", "chat_id": "oc_1"}),
+            headers,
+        )
+        assert status == 200 and payload["ok"] is True
+        assert manager.get(record.task_id).cancel_requested is True
+
+        status, payload = _request(
+            http_server,
+            "POST",
+            "/commands",
+            json.dumps({"command": "stop", "chat_id": "bad\nchat"}),
+            headers,
+        )
+        assert status == 400 and payload["error"] == "invalid chat_id"
+    finally:
+        release.set()
+
+
 def test_session_id_rejects_dotdot():
     for bad in ("..", "a..b", ".hidden", "../etc", "a/b", "-lead"):
         assert parse_chat_request({"prompt": "x", "session_id": bad})[1] == "invalid session_id", bad

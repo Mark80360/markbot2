@@ -66,6 +66,28 @@ _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _NOTIFY_KEYS = ("url", "chat_id", "reply_to", "reply_in_thread")
 
 
+def _record_history(history: list[Any], record: Any) -> None:
+    """把新记录并入倒序历史；同一毫秒内本次运行视为最新，排在旧记录前。
+
+    历史本身保持最新在前，稳定排序无法区分同时间戳的先后，因此排序后把本次记录
+    移到它时间组的最前面。
+    """
+    history.append(record)
+    history.sort(key=lambda item: item.started_at_ms, reverse=True)
+    current = next(
+        (index for index, item in enumerate(history) if item.run_id == record.run_id),
+        None,
+    )
+    if current is None:
+        return
+    target = current
+    while target > 0 and history[target - 1].started_at_ms == record.started_at_ms:
+        target -= 1
+    if target != current:
+        history.pop(current)
+        history.insert(target, record)
+
+
 def _clean_notify(notify: dict[str, str] | None) -> dict[str, str]:
     cleaned: dict[str, str] = {}
     for key in _NOTIFY_KEYS:
@@ -844,8 +866,7 @@ class CronService:
             status="skipped",
             error=job.state.last_error,
         )
-        job.state.history.append(record)
-        job.state.history.sort(key=lambda item: item.started_at_ms, reverse=True)
+        _record_history(job.state.history, record)
         del job.state.history[max(self.max_history, self.alert_after_failures) :]
         logger.warning("定时任务错过触发已跳过 id=%s 逾期=%ds", job.id, int(overdue_s))
         return True
@@ -1079,10 +1100,7 @@ class CronService:
                     fresh.state.last_error = error
                     fresh.state.last_delivery_error = delivery_error
                 if all(item.run_id != record.run_id for item in fresh.state.history):
-                    fresh.state.history.append(record)
-                    fresh.state.history.sort(
-                        key=lambda item: item.started_at_ms, reverse=True
-                    )
+                    _record_history(fresh.state.history, record)
                 del fresh.state.history[max(self.max_history, self.alert_after_failures) :]
                 retry = (
                     status == "error"

@@ -127,6 +127,109 @@ def test_session_commands_stop_and_btw_delegate():
     assert service.execute_line("你好", session_id="sess_1") is None
 
 
+class _ChatTasks:
+    """按 chat_id / 活跃状态过滤的 TaskManager 桩。"""
+
+    def __init__(self, tasks):
+        self.tasks = list(tasks)
+        self.cancelled: list[str] = []
+
+    def list(self, *, session_id=None, active=False, limit=20):
+        items = list(self.tasks)
+        if session_id:
+            items = [item for item in items if item.session_id == session_id]
+        if active:
+            items = [item for item in items if item.state in {"queued", "running"}]
+        return items[:limit]
+
+    def cancel_session(self, session_id: str) -> list[str]:
+        self.cancelled.append(session_id)
+        return [f"task_{session_id}"]
+
+
+def _task(state: str, session_id: str, chat_id: str):
+    return SimpleNamespace(
+        state=state,
+        session_id=session_id,
+        notify={"chat_id": chat_id},
+        as_dict=lambda: {"state": state, "session_id": session_id},
+    )
+
+
+def test_session_commands_resolve_unique_active_session_by_chat_id():
+    calls: list[tuple[str, str, str]] = []
+
+    class FakeKernel:
+        def cancel(self, session_id: str) -> bool:
+            calls.append(("cancel", session_id, ""))
+            return True
+
+        def turn_status(self, session_id: str) -> dict:
+            return {"session_id": session_id, "running": True, "steps": 1, "elapsed_s": 1.0}
+
+        def inject(self, session_id: str, text: str) -> tuple[bool, str]:
+            calls.append(("inject", session_id, text))
+            return True, "queued"
+
+    tasks = _ChatTasks(
+        [
+            _task("running", "sess_a", "oc_1"),
+            _task("running", "sess_other", "oc_2"),
+            _task("completed", "sess_old", "oc_1"),
+        ]
+    )
+    service = SessionCommands(FakeKernel(), tasks)
+
+    stopped = service.execute_line("/stop", chat_id="oc_1")
+    assert stopped is not None and stopped.ok is True
+    assert tasks.cancelled == ["sess_a"]
+    assert ("cancel", "sess_a", "") in calls
+
+    status = service.execute_line("/status", chat_id="oc_1")
+    assert status is not None and status.ok is True
+    assert status.data["status"]["session_id"] == "sess_a"
+
+    btw = service.execute_line("/btw 先备份", chat_id="oc_1")
+    assert btw is not None and btw.ok is True
+    assert ("inject", "sess_a", "先备份") in calls
+
+
+def test_session_commands_chat_id_ambiguity_and_explicit_session_precedence():
+    cancelled: list[str] = []
+
+    class FakeKernel:
+        def cancel(self, session_id: str) -> bool:
+            cancelled.append(session_id)
+            return True
+
+        def turn_status(self, session_id: str) -> dict:
+            return {"session_id": session_id, "running": False}
+
+    tasks = _ChatTasks(
+        [
+            _task("running", "sess_a", "oc_1"),
+            _task("queued", "sess_b", "oc_1"),
+        ]
+    )
+    service = SessionCommands(FakeKernel(), tasks)
+
+    ambiguous = service.execute_line("/stop", chat_id="oc_1")
+    assert ambiguous is not None and ambiguous.ok is False and ambiguous.status == 409
+    assert "2 个进行中的会话" in ambiguous.text
+    assert cancelled == [] and tasks.cancelled == []
+
+    # 显式 session_id（话题内/引用原消息）优先，不因同 chat 有多个活跃会话而拒绝
+    explicit = service.execute_line("/stop", session_id="sess_b", chat_id="oc_1")
+    assert explicit is not None and explicit.ok is True
+    assert cancelled == ["sess_b"] and tasks.cancelled == ["sess_b"]
+
+    none = SessionCommands(FakeKernel(), _ChatTasks([])).execute_line(
+        "/stop", chat_id="oc_missing"
+    )
+    assert none is not None and none.status == 409
+    assert "当前没有进行中的会话" in none.text
+
+
 def test_session_commands_reject_btw_without_running_turn():
     class FakeKernel:
         def inject(self, session_id: str, text: str) -> tuple[bool, str]:

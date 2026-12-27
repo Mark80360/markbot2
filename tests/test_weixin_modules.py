@@ -303,8 +303,18 @@ def test_confirmation_round_trip(channel_path, settings, tmp_path, monkeypatch):
 
 def test_core_command_without_session(channel_path, settings, tmp_path, monkeypatch):
     gateway, client = _gateway(tmp_path, monkeypatch, settings)
+    calls: list[tuple] = []
+
+    def fake_call(method, path, payload=None, *, timeout=15):
+        calls.append((method, path, payload))
+        return 409, {"ok": False, "text": "当前没有进行中的会话。"}
+
+    monkeypatch.setattr(gateway, "_markbot_call", fake_call)
     monkeypatch.setattr(gateway, "_reply", lambda chat_id, text, **k: client.send_answer(chat_id, text))
     assert gateway._handle_command("weixin:u1", "u1", "/stop") is True
+    assert calls == [
+        ("POST", "/commands", {"command": "stop", "args": "", "chat_id": "u1"})
+    ]
     assert "没有进行中的会话" in client.sent[-1]["text"]
 
 

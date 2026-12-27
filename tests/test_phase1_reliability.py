@@ -903,3 +903,39 @@ def test_feishu_core_commands_fall_back_for_old_server(feishu):
     assert gateway._handle_core_command("chat_a", "oc_1", "/stop", None, False) is True
     assert calls == [("POST", "/commands"), ("POST", "/sessions/sess_9/cancel")]
     assert "没有正在执行" in replies[-1]
+
+
+def test_feishu_core_command_without_session_forwards_chat_id(feishu):
+    """话题隔离下顶层新消息没有 chat_key 映射：转发 chat_id 让服务端定位活跃会话。"""
+    gateway, _, _ = _gateway(feishu, [])
+    gateway._store.get_session = lambda key: None
+    captured: list[tuple] = []
+
+    def call(method, path, payload=None, *, timeout=15):
+        captured.append((method, path, payload))
+        return 200, {"ok": True, "text": "已请求停止当前任务，已完成的部分会保留。"}
+
+    gateway._markbot_call = call
+    replies: list[str] = []
+    gateway._reply = lambda chat_id, text, **kwargs: replies.append(text)
+
+    assert gateway._handle_core_command(
+        "feishu:oc_1:om_stop", "oc_1", "/stop", None, False
+    ) is True
+    assert captured == [
+        ("POST", "/commands", {"command": "stop", "args": "", "chat_id": "oc_1"})
+    ]
+    assert replies == ["已请求停止当前任务，已完成的部分会保留。"]
+
+
+def test_feishu_core_command_without_session_keeps_fallback_on_old_server(feishu):
+    gateway, calls, _ = _gateway(feishu, [(404, {"error": "not found"})])
+    gateway._store.get_session = lambda key: None
+    replies: list[str] = []
+    gateway._reply = lambda chat_id, text, **kwargs: replies.append(text)
+
+    assert gateway._handle_core_command(
+        "feishu:oc_1:om_stop", "oc_1", "/status", None, False
+    ) is True
+    assert calls == [("POST", "/commands")]
+    assert replies == ["当前没有进行中的会话。"]

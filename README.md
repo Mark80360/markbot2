@@ -487,7 +487,7 @@ markbot service uninstall
 | `GET /tasks/<id>`、`GET /tasks?session_id=&active=1` | 任务状态 |
 | `POST /tasks/<id>/cancel`、`POST /tasks/<id>/detach` | 取消；不再等待（结束后主动推送） |
 | `POST /sessions/<id>/cancel`、`GET /sessions/<id>/status` | 按会话停止 / 查询进度 |
-| `POST /commands` | 统一会话命令：`{"command": "btw", "args": "...", "session_id": "..."}` 或 `{"text": "/btw ...", "session_id": "..."}` |
+| `POST /commands` | 统一会话命令：`{"command": "btw", "args": "...", "session_id": "..."}` 或 `{"text": "/btw ...", "session_id": "..."}`；没有 `session_id` 时可带 `chat_id`，按该聊天唯一活跃任务定位会话（用于话题隔离下的顶层控制命令） |
 
 ### 定时任务
 
