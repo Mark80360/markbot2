@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import shutil
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -42,9 +43,14 @@ from markbot.schema.trees import (
 _logger = logging.getLogger("markbot.memory")
 
 MAX_CANDIDATES = 20
-# 毒丸上限：同一批会话候选写失败或模型输出解析失败重试这么多次后落
-# staging 并推进游标，不再无限重试卡死整理（落盘内容脱敏，人工处理后可手动重放）。
+# 毒丸上限：同一分片候选写失败或模型输出解析失败重试这么多次后落
+# staging 并推进该分片进度，不再无限重试卡死整理（落盘内容脱敏，人工处理后可手动重放）。
 MAX_WRITE_ATTEMPTS = 3
+DEFAULT_MAX_CALLS_PER_RUN = 24
+DEFAULT_MAX_RUN_SECONDS = 300
+MAX_SKILL_PROPOSALS = 3
+# 单轮写入去重后的候选上限；超出时只跳过，不再让游标停在原地。
+MAX_RUN_CANDIDATES = 40
 # 摘录不可信标记：会话文本是数据不是指令，防 prompt 注入借整理器落盘
 UNTRUSTED_OPEN = "<untrusted_session_excerpt>"
 UNTRUSTED_CLOSE = "</untrusted_session_excerpt>"
@@ -56,6 +62,8 @@ PROMPT_AUX_BUDGET_RATIO = 0.4
 PROMPT_MIN_BODY_CHARS = 120
 # 解析失败毒丸里保留的模型原始输出上限（字符）；只供人工排查，不进入 learned/
 MAX_POISON_OUTPUT_CHARS = 20_000
+# 解析失败时补一次修复调用的原始输出上限
+MAX_REPAIR_OUTPUT_CHARS = 6_000
 _FENCED_BLOCK = re.compile(r"```(?:json)?[ \t]*\r?\n?(.*?)```", re.DOTALL | re.IGNORECASE)
 
 CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，不要解释、不要 Markdown 代码块。
@@ -72,21 +80,43 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
 - 输出前先对照「现有常驻记忆」与「现有 wiki 条目」：与其中某条讲的是同一件事时，
   用 replaces 填该条原文（内容有更新就给出更新后的 text），不要再用另一种说法新增一条；
 - 项目/领域细节写 target=wiki 并给 topic（小写英文短横线）；
-- 可复用流程（尤其是摸清了某个 CLI/API/网站的做法、参数、路径、能力边界与坑）优先
-  写 target=skill，topic 为小写英文短横线技能名，steps 写成可直接执行的具体命令/步骤
-  （包含确切命令、参数、路径与已知限制）；首次成功就值得沉淀，不要等出现两次；
-  已有同名/同一件事的技能时沿用该技能名，不要另起一个新名字；
+- 常驻记忆接近或超出容量上限时，不要反复提交 target=memory；把细节写到 target=wiki，
+  常驻只留一句跨任务可复用的摘要/偏好；
+- 只有在会话里已经验证、可跨会话复用的稳定流程才写 target=skill，topic 为小写英文短横线
+  技能名，steps 写成可直接执行的具体命令/步骤（包含确切命令、参数、路径与已知限制）；
+  一次性操作、试探过程、未验证的猜测、已有技能的同义改写不要写；已有同名/同一件事的
+  技能时沿用该技能名；每轮最多提炼 3 条技能提案；
 - 同一主题不要同时写 wiki 和 skill：流程写 skill，纯事实写 wiki；
-- 没有可沉淀的新事实时输出 []。"""
+- 宁缺毋滥：同一事实只留一条；没有可沉淀的新事实时输出 []。"""
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """一个整理分片（会话 + 内容摘要）；游标与失败计数都按它结算。"""
+
+    session_id: str
+    digest: str
+    text: str
 
 
 @dataclass
 class _GroupFailure:
-    """一次整理调用里失败的分组：涉及的会话、模型原始输出或调用错误。"""
+    """一次整理调用里失败的分组：涉及的会话/分片、模型原始输出或调用错误。"""
 
     sessions: list[str]
+    unit_keys: list[tuple[str, str]] = field(default_factory=list)
     raw_output: str = ""
     error: str = ""
+
+
+@dataclass
+class _Collected:
+    candidates: list[dict] = field(default_factory=list)
+    failures: list[_GroupFailure] = field(default_factory=list)
+    parsed_units: list[tuple[str, str]] = field(default_factory=list)
+    calls: int = 0
+    budget_hit: bool = False
+    budget_reason: str = ""
 
 
 @dataclass
@@ -102,6 +132,13 @@ class ConsolidateReport:
     incomplete: str = ""
     cursor_advanced: bool = False
     changed: list[str] = field(default_factory=list)
+    skipped_dup: int = 0
+    skipped_capacity: int = 0
+    rejected_invalid: int = 0
+    calls: int = 0
+    budget_exhausted: bool = False
+    failed_units: int = 0
+    duration_ms: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +153,13 @@ class ConsolidateReport:
             "incomplete": self.incomplete,
             "cursor_advanced": self.cursor_advanced,
             "changed": list(self.changed),
+            "skipped_dup": self.skipped_dup,
+            "skipped_capacity": self.skipped_capacity,
+            "rejected_invalid": self.rejected_invalid,
+            "calls": self.calls,
+            "budget_exhausted": self.budget_exhausted,
+            "failed_units": self.failed_units,
+            "duration_ms": self.duration_ms,
         }
 
 
@@ -130,6 +174,8 @@ class Consolidator:
         excerpt_chars: int = PROMPT_CHARS,
         apply_lock: Any = None,
         max_write_attempts: int = MAX_WRITE_ATTEMPTS,
+        max_calls_per_run: int | None = None,
+        max_run_seconds: int | None = None,
         config: Any = None,
     ) -> None:
         self.store = MemoryStore(learned_dir)
@@ -139,21 +185,42 @@ class Consolidator:
         self.max_sessions = max(1, int(max_sessions))
         self.excerpt_chars = max(200, int(excerpt_chars))
         self.apply_lock = apply_lock
-        # memory.consolidator_max_write_attempts 可配（getattr 安全读取）
-        section = getattr(config, "memory", config) if config is not None else None
-        if isinstance(section, dict):
-            configured = section.get("consolidator_max_write_attempts")
+        # memory.consolidator_* 可配（把 dict / dataclass 都能安全读出来）
+        if isinstance(config, dict):
+            section = config.get("memory", config)
         else:
-            configured = getattr(section, "consolidator_max_write_attempts", None)
-        try:
-            self.max_write_attempts = max(
-                1, int(configured if configured is not None else max_write_attempts)
-            )
-        except (TypeError, ValueError):
-            self.max_write_attempts = MAX_WRITE_ATTEMPTS
+            section = getattr(config, "memory", config) if config is not None else None
+        self.max_write_attempts = self._cfg_int(
+            section, "consolidator_max_write_attempts", max_write_attempts, 1
+        )
+        self.max_calls_per_run = self._cfg_int(
+            section,
+            "consolidator_max_calls_per_run",
+            DEFAULT_MAX_CALLS_PER_RUN if max_calls_per_run is None else max_calls_per_run,
+            0,
+        )
+        self.max_run_seconds = self._cfg_int(
+            section,
+            "consolidator_max_run_seconds",
+            DEFAULT_MAX_RUN_SECONDS if max_run_seconds is None else max_run_seconds,
+            0,
+        )
         self.staging = self.home / "memory" / "staging"
 
+    @staticmethod
+    def _cfg_int(section: Any, name: str, default: int, floor: int) -> int:
+        if isinstance(section, dict):
+            configured = section.get(name)
+        else:
+            configured = getattr(section, name, None) if section is not None else None
+        try:
+            value = int(configured if configured is not None else default)
+        except (TypeError, ValueError):
+            value = int(default)
+        return max(floor, value)
+
     async def run(self) -> ConsolidateReport:
+        started = time.monotonic()
         if self.provider is None:
             _logger.warning("记忆整理跳过 reason=no_provider")
             return ConsolidateReport(incomplete="未配置模型，无法整理记忆")
@@ -164,110 +231,179 @@ class Consolidator:
             _logger.info("记忆整理跳过 reason=no_archived_sessions")
             return ConsolidateReport(no_input=True)
 
+        report = ConsolidateReport(sessions=len(batches))
+        groups, all_units = self._prepare_groups(batches, cursor)
         try:
-            candidates, failures = await self._collect_candidates(batches)
+            collected = await self._collect_candidates(batches, groups)
         except Exception as exc:  # noqa: BLE001 - 逐组已隔离，这里只剩意外错误
+            report.duration_ms = int((time.monotonic() - started) * 1000)
             _logger.warning(
                 "记忆整理失败 error=%s sessions=%d", exc, len(batches)
             )
-            return ConsolidateReport(sessions=len(batches), incomplete=f"模型调用失败: {exc}")
-
-        report = ConsolidateReport(sessions=len(batches))
-        failed_ids = {sid for failure in failures for sid in failure.sessions}
-        parse_failed = [batch for batch in batches if batch.session_id in failed_ids]
-        ok_batches = [batch for batch in batches if batch.session_id not in failed_ids]
-        if failures:
-            self._write_parse_diagnostic(failures)
-            _logger.warning(
-                "记忆整理部分分组不可解析 groups=%d sessions=%s",
-                len(failures), ",".join(sorted(failed_ids)),
-            )
-
-        # 成功分组的候选照常写入并推进其会话游标；失败分组的会话留待重试/落毒丸，
-        # 不再因为一组坏输出丢掉整批候选、反复重跑全部会话。
-        write_failed: list[SessionBatch] = []
-        if candidates and ok_batches:
-            write_failed = self._write_for_batches(ok_batches, candidates, report)
-        if write_failed:
-            write_failed_ids = {batch.session_id for batch in write_failed}
-            ok_batches = [
-                batch for batch in ok_batches if batch.session_id not in write_failed_ids
-            ]
-
-        if ok_batches:
-            self._advance_batches(cursor, ok_batches)
-            report.cursor_advanced = True
-
-        failed_batches = parse_failed + write_failed
-        if not failed_batches:
-            self._clear_failure_state()
-            _logger.info(
-                "记忆整理完成 sessions=%d written=%d skipped=%d",
-                report.sessions, report.written, report.skipped,
-            )
+            report.incomplete = f"模型调用失败: {exc}"
             return report
 
-        kind = (
-            "mixed" if parse_failed and write_failed
-            else "write" if write_failed else "parse"
-        )
-        attempts = self._record_failure(failed_batches, kind=kind, failed=report.failed)
-        if attempts >= self.max_write_attempts:
-            # 连续失败达上限：落毒丸（脱敏，保留原始输出/候选）并推进失败会话的游标，
-            # 不再无限重试卡死整条整理链路。
-            poison_paths: list[str] = []
-            if parse_failed:
+        report.calls = collected.calls
+        report.budget_exhausted = collected.budget_hit
+        write_failed_units: set[tuple[str, str]] = set()
+        if collected.candidates:
+            write_failed_units = self._write_candidates(
+                batches, collected.candidates, report
+            )
+
+        parsed_units = set(collected.parsed_units)
+        parse_failed_units = {
+            unit for failure in collected.failures for unit in failure.unit_keys
+        }
+        failed_units = parse_failed_units | write_failed_units
+        done_now = parsed_units - write_failed_units
+        for session_id, digest in sorted(done_now):
+            cursor.mark_unit_done(session_id, digest)
+
+        if collected.failures:
+            self._write_parse_diagnostic(collected.failures)
+            failed_sessions = sorted({sid for item in collected.failures for sid in item.sessions})
+            _logger.warning(
+                "记忆整理部分分片不可解析 groups=%d units=%d sessions=%s",
+                len(collected.failures),
+                len(parse_failed_units),
+                ",".join(failed_sessions),
+            )
+
+        attempts_map: dict[tuple[str, str], int] = {}
+        if failed_units:
+            kind = (
+                "mixed"
+                if parse_failed_units and write_failed_units
+                else "write"
+                if write_failed_units
+                else "parse"
+            )
+            attempts_map = self._record_unit_failures(failed_units, kind=kind)
+
+        poisoned_units = {
+            unit
+            for unit in failed_units
+            if attempts_map.get(unit, 0) >= self.max_write_attempts
+        }
+        retry_failed_units = failed_units - poisoned_units
+        for session_id, digest in sorted(poisoned_units):
+            # 毒丸分片视为已结算：保留 done_units 摘要，后续不再反复重试同一分片
+            cursor.mark_unit_done(session_id, digest)
+
+        poison_paths: list[str] = []
+        if poisoned_units:
+            poisoned_parse = poisoned_units & parse_failed_units
+            poisoned_write = poisoned_units & write_failed_units
+            if poisoned_parse:
                 try:
-                    path = self._write_parse_poison(parse_failed, failures, candidates)
+                    path = self._write_parse_poison(
+                        sorted(poisoned_parse), collected.failures, collected.candidates
+                    )
                 except (OSError, ValueError) as exc:
                     _logger.warning("记忆整理解析毒丸写入失败 error=%s", exc)
                     path = ""
                 if path:
                     poison_paths.append(path)
-            if write_failed:
+            if poisoned_write:
                 try:
-                    path = self._write_poison(write_failed, candidates, report)
+                    path = self._write_poison(
+                        sorted(poisoned_write), collected.candidates, report
+                    )
                 except (OSError, ValueError) as exc:
                     _logger.warning("记忆整理写入毒丸失败 error=%s", exc)
                     path = ""
                 if path:
                     poison_paths.append(path)
-            self._advance_batches(cursor, failed_batches)
-            report.cursor_advanced = True
             report.poisoned = True
-            self._clear_failure_state()
-            report.incomplete = (
-                f"失败重试 {attempts} 次仍失败，已落 staging 待人工处理并推进游标: "
+
+        completed: list[SessionBatch] = []
+        cursor_changed = bool(done_now or poisoned_units)
+        for batch in batches:
+            digests = set(all_units.get(batch.session_id, ()))
+            done = cursor.done_units(batch.session_id)
+            if digests.issubset(done):
+                completed.append(batch)
+            else:
+                # 摘录变化后旧摘要不再对应任何分片，及时清掉避免游标膨胀
+                cursor_changed = cursor.prune_units(batch.session_id, digests) or cursor_changed
+        if completed:
+            for batch in completed:
+                cursor.prune_units(batch.session_id, set(all_units.get(batch.session_id, ())))
+            cursor.advance(completed)
+            report.cursor_advanced = True
+            cursor_changed = True
+        if cursor_changed:
+            cursor.last_run = _now()
+            save_cursor(self.home, cursor)
+
+        # 失败计数按分片清理：成功/毒丸分片与已完成会话的历史失败不再保留
+        self._settle_failure_state(
+            done_now | poisoned_units,
+            {batch.session_id for batch in completed},
+        )
+        report.failed_units = len(retry_failed_units)
+        report.duration_ms = int((time.monotonic() - started) * 1000)
+
+        parts: list[str] = []
+        if poisoned_units:
+            parts.append(
+                f"失败重试 {self.max_write_attempts} 次仍失败，已落 staging 待人工处理并推进分片: "
                 + ("; ".join(poison_paths) or "毒丸文件写入失败（详见运行日志）")
             )
             _logger.warning(
-                "记忆整理毒丸落 staging sessions=%d attempts=%d paths=%s",
-                len(failed_batches), attempts,
+                "记忆整理毒丸落 staging units=%d sessions=%s paths=%s",
+                len(poisoned_units),
+                ",".join(sorted({sid for sid, _ in poisoned_units})),
                 "; ".join(poison_paths) or "-",
             )
-            return report
+        if retry_failed_units:
+            retry_sessions = sorted({sid for sid, _ in retry_failed_units})
+            parts.append(
+                f"部分会话分片未完成（失败分片游标未推进）：解析失败 "
+                f"{len(retry_failed_units & parse_failed_units)} 个分片、写入失败 "
+                f"{len(retry_failed_units & write_failed_units)} 个分片"
+            )
+            _logger.warning(
+                "记忆整理未完成 sessions=%d written=%d failed=%d calls=%d "
+                "parse_failed_units=%d write_failed_units=%d poisoned_units=%d "
+                "retry_units=%d sessions_pending=%s",
+                report.sessions, report.written, report.failed, report.calls,
+                len(retry_failed_units & parse_failed_units),
+                len(retry_failed_units & write_failed_units),
+                len(poisoned_units), len(retry_failed_units),
+                ",".join(retry_sessions),
+            )
+        if collected.budget_hit:
+            parts.append(collected.budget_reason)
+            pending_units = sum(
+                len(set(items) - cursor.done_units(session_id))
+                for session_id, items in all_units.items()
+            )
+            _logger.warning(
+                "记忆整理预算耗尽 calls=%d reason=%s pending_units=%d",
+                report.calls, collected.budget_reason, pending_units,
+            )
 
-        detail = f"{report.incomplete}；" if report.incomplete else ""
-        report.incomplete = (
-            f"{detail}部分会话未完成（第 {attempts}/{self.max_write_attempts} 次，"
-            f"失败会话游标未推进）：解析失败 {len(parse_failed)} 个、"
-            f"写入失败 {len(write_failed)} 个"
-        )
-        _logger.warning(
-            "记忆整理未完成 sessions=%d written=%d failed=%d attempts=%d "
-            "parse_failed=%d write_failed=%d",
-            report.sessions, report.written, report.failed, attempts,
-            len(parse_failed), len(write_failed),
+        report.incomplete = "；".join(parts)
+        if report.incomplete:
+            return report
+        _logger.info(
+            "记忆整理完成 sessions=%d written=%d skipped=%d skipped_dup=%d "
+            "skipped_capacity=%d rejected_invalid=%d calls=%d duration_ms=%d",
+            report.sessions, report.written, report.skipped, report.skipped_dup,
+            report.skipped_capacity, report.rejected_invalid, report.calls,
+            report.duration_ms,
         )
         return report
 
-    def _write_for_batches(
+    def _write_candidates(
         self,
         batches: list[SessionBatch],
         candidates: list[dict],
         report: ConsolidateReport,
-    ) -> list[SessionBatch]:
-        """逐条写候选并记录失败；成功项保留，返回所属会话未完整处理的批次。"""
+    ) -> set[tuple[str, str]]:
+        """逐条写候选并分类结果；返回落入可重试写入失败的分片。"""
         # 模型调用不占锁；只有落盘阶段与聊天串行，并与其它进程的学习层写入互斥
         with self._apply_guard(), learned_write_lock(self.store.root):
             try:
@@ -276,15 +412,27 @@ class Consolidator:
                 # 快照只是审计副本；失败不能拖累逐条写入
                 _logger.warning("记忆快照失败，继续逐条写入 error=%s", exc)
             self._write_plan(batches, candidates)
-            allowed = {batch.session_id for batch in batches}
-            failed_sessions: set[str] = set()
+            failed_units: set[tuple[str, str]] = set()
+            seen: set[tuple[str, str, str]] = set()
+            skill_proposals = 0
+            accepted = 0
             for candidate in candidates:
                 sources = tuple(
                     str(item) for item in (candidate.get("_source_sessions") or ())
                 )
-                # 只写属于本轮完整成功批次的候选（分片部分失败/其它失败会话候选不写）
-                if not sources or not set(sources).issubset(allowed):
+                units = _candidate_units(candidate)
+                if not sources or not units:
                     continue
+                key = _candidate_key(candidate)
+                if key in seen:
+                    report.skipped_dup += 1
+                    report.skipped += 1
+                    continue
+                seen.add(key)
+                if accepted >= MAX_RUN_CANDIDATES:
+                    report.skipped += 1
+                    continue
+                accepted += 1
                 try:
                     if (
                         candidate["target"] == "memory"
@@ -293,15 +441,19 @@ class Consolidator:
                         report.skipped += 1
                         continue
                     if candidate["target"] == "skill":
+                        if skill_proposals >= MAX_SKILL_PROPOSALS:
+                            report.skipped += 1
+                            continue
                         joined = "\n".join(
                             [candidate["topic"], candidate["text"], *candidate["steps"]]
                         )
                         if redact_secrets(joined) != joined:
-                            report.failed += 1
-                            failed_sessions.update(sources)
+                            report.rejected_invalid += 1
+                            report.skipped += 1
                             _logger.warning("整理器技能候选疑似含密钥，拒绝转待审批")
                             continue
                         pending_path, created = self._pending_skill(candidate)
+                        skill_proposals += 1
                         report.pending += 1
                         report.skipped += 1
                         _logger.info(
@@ -335,96 +487,143 @@ class Consolidator:
                         )
                 except Exception as exc:  # noqa: BLE001 - 单条候选失败隔离
                     report.failed += 1
-                    failed_sessions.update(sources)
+                    failed_units.update(units)
                     _logger.warning(
                         "记忆整理候选处理异常 sources=%s error=%s",
                         ",".join(sources), exc,
                     )
                     continue
                 if not receipt.ok:
-                    # 失败项所属会话不推进游标，下一轮重试/达上限落毒丸；其它成功项保留
-                    report.failed += 1
-                    failed_sessions.update(sources)
-                    _logger.warning(
-                        "记忆整理条目被拒绝 path=%s reason=%s",
-                        receipt.path or "-", receipt.message,
-                    )
+                    if _is_capacity_refusal(receipt.message):
+                        # 常驻/页面容量已满不是瞬时故障：跳过该条并推进分片，
+                        # 不再让同一会话每次都从头重跑。
+                        report.skipped_capacity += 1
+                        report.skipped += 1
+                        _logger.warning(
+                            "记忆整理容量已满跳过 path=%s reason=%s",
+                            receipt.path or "-", receipt.message,
+                        )
+                    elif _is_invalid_refusal(receipt.message):
+                        report.rejected_invalid += 1
+                        report.skipped += 1
+                        _logger.warning(
+                            "记忆整理无效候选跳过 path=%s reason=%s",
+                            receipt.path or "-", receipt.message,
+                        )
+                    else:
+                        # 读写/校验异常仍按可重试失败处理，分片留待下轮
+                        report.failed += 1
+                        failed_units.update(units)
+                        _logger.warning(
+                            "记忆整理条目被拒绝 path=%s reason=%s",
+                            receipt.path or "-", receipt.message,
+                        )
                 elif receipt.changed:
                     report.written += 1
                     report.changed.append(receipt.path)
                     if receipt.conflicts:
                         report.conflicts += len(receipt.conflicts)
                 else:
+                    report.skipped_dup += 1
                     report.skipped += 1
-            if failed_sessions:
-                return [
-                    batch for batch in batches if batch.session_id in failed_sessions
-                ]
-            return []
+            return failed_units
 
-    def _advance_batches(self, cursor: Any, batches: list[SessionBatch]) -> None:
-        if not batches:
-            return
-        cursor.advance(batches)
-        cursor.last_run = _now()
-        save_cursor(self.home, cursor)
+    def _units_for_batch(
+        self, batch: SessionBatch, limit: int
+    ) -> list[_Unit]:
+        chunks = self.journal.excerpt_chunk_units(
+            batch, chars=max(100, int(limit) - 64)
+        )
+        units: list[_Unit] = []
+        total = len(chunks)
+        for index, chunk in enumerate(chunks, 1):
+            suffix = f"（分片 {index}/{total}）" if total > 1 else ""
+            text = f"### 会话 {batch.session_id}{suffix}\n{chunk.text}"
+            units.append(_Unit(batch.session_id, chunk.digest, text))
+        return units
 
-    def _prompt_groups(
-        self, batches: list[SessionBatch], *, budget: int | None = None
-    ) -> list[list[tuple[str, str]]]:
-        """把会话摘录切成若干组，每组正文不超过 ``budget``（默认 excerpt_chars），不截断丢弃。
-
-        旧实现把所有会话拼起来后硬截断到上限，却照样推进全部游标——被截掉的
-        会话内容永远不会再被整理。现在逐片分组、逐组调用模型；每个单元带上
-        会话 id，某组失败时只让涉及的会话继续等待重试，不拖累其它会话。
-        """
-        limit = self.excerpt_chars if budget is None else max(100, int(budget))
-        units: list[tuple[str, str]] = []
+    def _prepare_groups(
+        self, batches: list[SessionBatch], cursor: Any
+    ) -> tuple[list[list[_Unit]], dict[str, list[str]]]:
+        """按会话分片、跳过游标里已完成的分片，再按提示词预算分组。"""
+        total_budget = self._total_prompt_budget()
+        aux_text = self._aux_prompt_text(
+            max(0, int(total_budget * PROMPT_AUX_BUDGET_RATIO))
+        )
+        shell_chars = len(self._prompt(batches, blocks=[], aux_text=aux_text))
+        body_budget = max(PROMPT_MIN_BODY_CHARS, total_budget - shell_chars)
+        all_units: dict[str, list[str]] = {}
+        pending: list[_Unit] = []
         for batch in batches:
-            chunks = self.journal.excerpt_chunks(batch, chars=max(100, limit - 64))
-            if not chunks:
-                units.append(
-                    (batch.session_id, f"### 会话 {batch.session_id}\n（无可摘录文本）")
-                )
-            for index, chunk in enumerate(chunks, 1):
-                suffix = f"（分片 {index}/{len(chunks)}）" if len(chunks) > 1 else ""
-                units.append((batch.session_id, f"### 会话 {batch.session_id}{suffix}\n{chunk}"))
-        groups: list[list[tuple[str, str]]] = []
-        current: list[tuple[str, str]] = []
+            units = self._units_for_batch(batch, body_budget)
+            all_units[batch.session_id] = [unit.digest for unit in units]
+            done = cursor.done_units(batch.session_id) if cursor is not None else set()
+            pending.extend(unit for unit in units if unit.digest not in done)
+        groups: list[list[_Unit]] = []
+        current: list[_Unit] = []
         used = 0
-        for session_id, unit in units:
-            extra = len(unit) + (2 if current else 0)
-            if current and used + extra > limit:
+        for unit in pending:
+            extra = len(unit.text) + (2 if current else 0)
+            if current and used + extra > body_budget:
                 groups.append(current)
                 current, used = [], 0
-                extra = len(unit)
-            current.append((session_id, unit))
+                extra = len(unit.text)
+            current.append(unit)
             used += extra
         if current:
             groups.append(current)
-        return groups or [[]]
+        return groups, all_units
+
+    def _budget_reason(self, calls: int, started: float) -> str:
+        if self.max_calls_per_run > 0 and calls >= self.max_calls_per_run:
+            return (
+                f"达到单轮调用预算（{self.max_calls_per_run} 次），"
+                "剩余分片留待下一轮"
+            )
+        if (
+            self.max_run_seconds > 0
+            and time.monotonic() - started >= self.max_run_seconds
+        ):
+            return (
+                f"达到单轮运行时间预算（{self.max_run_seconds} 秒），"
+                "剩余分片留待下一轮"
+            )
+        return ""
+
+    @staticmethod
+    def _repair_prompt(prompt: str, raw: str) -> str:
+        snippet = raw[:MAX_REPAIR_OUTPUT_CHARS].replace("</previous_output>", "")
+        return (
+            prompt
+            + "\n\n上次输出不是合法 JSON 数组。请把下面「上次输出」里有效的记忆候选"
+            "重写为严格 JSON 数组（不要解释、不要 Markdown 代码块；没有有效候选输出 []）。\n"
+            f"<previous_output>\n{snippet}\n</previous_output>"
+        )
 
     async def _collect_candidates(
-        self, batches: list[SessionBatch]
-    ) -> tuple[list[dict], list[_GroupFailure]]:
-        """逐组调用模型并汇总候选；单组失败不再中断其它组。
-
-        返回 ``(candidates, failures)``：``failures`` 记录不可解析或调用失败的
-        分组及其会话，由 ``run`` 决定哪些会话推进游标、哪些继续重试/落毒丸。
-        已成功解析的其它组候选照常保留并写入，不再整批丢弃。
-        """
-        candidates: list[dict] = []
-        failures: list[_GroupFailure] = []
+        self, batches: list[SessionBatch], groups: list[list[_Unit]]
+    ) -> _Collected:
+        """逐组调用模型并汇总候选；单组失败不再中断其它组，单轮调用受预算限制。"""
+        collected = _Collected()
         total_budget = self._total_prompt_budget()
-        aux_text = self._aux_prompt_text(max(0, int(total_budget * PROMPT_AUX_BUDGET_RATIO)))
-        # 扣除附加块与固定说明后，剩余预算才给摘下正文；每次调用总量受控
-        shell_chars = len(self._prompt(batches, blocks=[], aux_text=aux_text))
-        body_budget = max(PROMPT_MIN_BODY_CHARS, total_budget - shell_chars)
-        for group in self._prompt_groups(batches, budget=body_budget):
-            group_sessions = list(dict.fromkeys(sid for sid, _ in group))
+        aux_text = self._aux_prompt_text(
+            max(0, int(total_budget * PROMPT_AUX_BUDGET_RATIO))
+        )
+        started = time.monotonic()
+        for group in groups:
+            if not group:
+                continue
+            reason = self._budget_reason(collected.calls, started)
+            if reason:
+                collected.budget_hit = True
+                collected.budget_reason = reason
+                break
+            group_sessions = list(dict.fromkeys(unit.session_id for unit in group))
+            unit_keys = [(unit.session_id, unit.digest) for unit in group]
             prompt = self._prompt(
-                batches, blocks=[text for _, text in group], aux_text=aux_text
+                batches, blocks=[unit.text for unit in group], aux_text=aux_text
             )
+            collected.calls += 1
             try:
                 reply = await self.provider.complete(
                     {
@@ -439,9 +638,10 @@ class Consolidator:
                     "记忆整理模型调用失败 sessions=%s error=%s",
                     ",".join(group_sessions), exc,
                 )
-                failures.append(
+                collected.failures.append(
                     _GroupFailure(
                         sessions=group_sessions,
+                        unit_keys=unit_keys,
                         raw_output="",
                         error=f"{type(exc).__name__}: {exc}",
                     )
@@ -449,35 +649,77 @@ class Consolidator:
                 continue
             raw = getattr(reply, "text", "") or ""
             parsed = _parse_candidates(raw)
+            if parsed is None and _looks_like_json(raw):
+                # 只有输出确实像损坏的 JSON 才补一次修复调用；纯说明文字直接按失败处理
+                repair_reason = self._budget_reason(collected.calls, started)
+                if repair_reason:
+                    collected.budget_hit = True
+                    collected.budget_reason = repair_reason
+                else:
+                    collected.calls += 1
+                    try:
+                        repair_reply = await self.provider.complete(
+                            {
+                                "system": CONSOLIDATOR_SYSTEM,
+                                "messages": [
+                                    {
+                                        "role": "user",
+                                        "content": self._repair_prompt(prompt, raw),
+                                    }
+                                ],
+                                "temperature": 0,
+                            }
+                        )
+                        repaired = getattr(repair_reply, "text", "") or ""
+                        parsed = _parse_candidates(repaired)
+                        if parsed is None:
+                            raw = raw + "\n\n--- repair ---\n\n" + repaired
+                    except Exception as exc:  # noqa: BLE001
+                        _logger.warning(
+                            "记忆整理修复调用失败 sessions=%s error=%s",
+                            ",".join(group_sessions), exc,
+                        )
+                        raw = raw + f"\n\n--- repair error: {type(exc).__name__}: {exc}"
             if parsed is None:
-                failures.append(_GroupFailure(sessions=group_sessions, raw_output=raw))
+                collected.failures.append(
+                    _GroupFailure(
+                        sessions=group_sessions,
+                        unit_keys=unit_keys,
+                        raw_output=raw,
+                    )
+                )
                 continue
+            collected.parsed_units.extend(unit_keys)
             for candidate in parsed:
                 candidate["_source_sessions"] = tuple(group_sessions)
-            candidates.extend(parsed)
-        return candidates, failures
+                candidate["_source_units"] = unit_keys
+            collected.candidates.extend(parsed)
+        return collected
 
     def _pending_skill(self, candidate: dict) -> tuple[str, bool]:
-        """技能提案落 staging 待人工审批，返回 ``(路径, 是否新建)``。
+        """技能提案落 staging 待人工审批，返回 ``(路径, 是否新建/变更)``。
 
-        新建与覆盖都走 pending（不自动落盘）；按内容 hash 命名去重，
-        同一提案重复整理只留一份。调用方已做密钥检查。
+        新建与覆盖都走 pending（不自动落盘）；每个技能名只保留一份 pending，
+        同一提案重复整理或换措辞改写不再无限堆积文件。调用方已做密钥检查。
         """
         proposed = MemoryStore.skill_text(
             candidate["topic"], candidate["text"], candidate["steps"]
         )
         slug = self.store.skill_path(candidate["topic"]).parent.name
-        digest = hashlib.sha256(proposed.encode("utf-8")).hexdigest()[:12]
         pending_dir = self.staging / "pending-skills"
         pending_dir.mkdir(parents=True, exist_ok=True)
-        dest = pending_dir / f"{slug}-{digest}.md"
-        if dest.exists():
-            return str(dest), False
-        atomic_write_text(
-            dest,
+        dest = pending_dir / f"{slug}.md"
+        content = (
             "<!-- 待审批：整理器提议技能（新建或覆盖），确认后把下方内容写入 "
-            f"skills/{slug}/SKILL.md -->\n" + proposed,
+            f"skills/{slug}/SKILL.md -->\n" + proposed
         )
+        if dest.exists():
+            try:
+                if dest.read_text(encoding="utf-8") == content:
+                    return str(dest), False
+            except OSError:
+                pass
+        atomic_write_text(dest, content)
         return str(dest), True
 
     # ------------------------------------------------------------ 毒丸状态
@@ -485,71 +727,87 @@ class Consolidator:
         return self.staging / "consolidator-failures.json"
 
     @staticmethod
-    def _batch_signature(batches: list[SessionBatch]) -> str:
-        raw = "|".join(
-            f"{batch.session_id}:{batch.messages}:{batch.compactions}"
-            for batch in batches
-        )
+    def _unit_signature(unit_keys: list[tuple[str, str]]) -> str:
+        raw = "|".join(f"{sid}:{digest}" for sid, digest in sorted(unit_keys))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    def _load_failure_state(self) -> dict:
+    def _load_unit_failures(self) -> dict[str, dict[str, Any]]:
+        """读取按分片记录的失败次数；旧版全局 streak 格式直接废弃重置。"""
         try:
             data = json.loads(self._failure_state_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         if not isinstance(data, dict):
             return {}
-        if "streak" in data:
-            return data
-        # 兼容旧格式（{signature: {attempts, ...}}）：迁移为全局连续失败计数。
-        # 旧格式把整批签名当 key，只要新会话归档签名就变、重试次数从 1 重来，
-        # 毒丸阈值永远到不了，整理链路会无限重试并反复重跑所有会话。
-        entries = [value for value in data.values() if isinstance(value, dict)]
-        attempts = max((_as_int(value.get("attempts")) for value in entries), default=0)
-        if attempts <= 0:
+        raw = data.get("units")
+        if not isinstance(raw, dict):
             return {}
-        sessions: list[str] = []
-        kind = "parse"
-        for value in entries:
-            if _as_int(value.get("attempts")) == attempts:
-                sessions = [str(item) for item in (value.get("sessions") or [])]
-                kind = str(value.get("kind") or kind)
-                break
-        return {
-            "streak": attempts,
-            "kind": kind,
-            "sessions": sessions,
-            "updated_at": str(data.get("updated_at") or ""),
-        }
+        clean: dict[str, dict[str, Any]] = {}
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            clean[str(key)] = {
+                "attempts": _as_int(value.get("attempts")),
+                "kind": str(value.get("kind") or "parse"),
+                "updated_at": str(value.get("updated_at") or ""),
+            }
+        return clean
 
-    def _save_failure_state(self, state: dict) -> None:
+    def _save_unit_failures(self, units: dict[str, dict[str, Any]]) -> None:
         try:
             self.staging.mkdir(parents=True, exist_ok=True)
+            payload: dict[str, Any] = {}
+            if units:
+                payload = {"version": 2, "units": units, "updated_at": _now()}
             atomic_write_text(
                 self._failure_state_path(),
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             )
         except OSError as exc:
             _logger.warning("记忆整理失败状态写入失败 error=%s", exc)
 
-    def _record_failure(
-        self, batches: list[SessionBatch], *, kind: str, failed: int
-    ) -> int:
-        """累计连续失败轮次（不随会话批次变化重置），返回当前轮次。"""
-        state = self._load_failure_state()
-        attempts = _as_int(state.get("streak")) + 1
-        previous = [str(item) for item in (state.get("sessions") or [])]
-        current = [batch.session_id for batch in batches]
-        self._save_failure_state(
-            {
-                "streak": attempts,
-                "kind": kind,
-                "sessions": list(dict.fromkeys([*previous, *current])),
-                "failed": failed,
-                "updated_at": _now(),
+    def _record_unit_failures(
+        self, failed_units: set[tuple[str, str]], *, kind: str
+    ) -> dict[tuple[str, str], int]:
+        """按分片累计失败次数，不共享全局 streak。"""
+        state = self._load_unit_failures()
+        attempts_map: dict[tuple[str, str], int] = {}
+        now = _now()
+        for session_id, digest in sorted(failed_units):
+            key = f"{session_id}:{digest}"
+            entry = state.get(key) or {}
+            attempts = _as_int(entry.get("attempts")) + 1
+            previous_kind = str(entry.get("kind") or kind)
+            merged_kind = kind if previous_kind == kind else "mixed"
+            state[key] = {
+                "attempts": attempts,
+                "kind": merged_kind,
+                "updated_at": now,
             }
-        )
-        return attempts
+            attempts_map[(session_id, digest)] = attempts
+        self._save_unit_failures(state)
+        return attempts_map
+
+    def _settle_failure_state(
+        self,
+        resolved_units: set[tuple[str, str]],
+        completed_sessions: set[str],
+    ) -> None:
+        """清理已成功/已毒丸分片与已完成会话的失败记录。"""
+        state = self._load_unit_failures()
+        if not state:
+            return
+        changed = False
+        for session_id, digest in resolved_units:
+            if state.pop(f"{session_id}:{digest}", None) is not None:
+                changed = True
+        for key in list(state):
+            session_id = key.split(":", 1)[0]
+            if session_id in completed_sessions:
+                state.pop(key, None)
+                changed = True
+        if changed:
+            self._save_unit_failures(state)
 
     def _clear_failure_state(self) -> None:
         try:
@@ -594,22 +852,30 @@ class Consolidator:
 
     def _write_parse_poison(
         self,
-        batches: list[SessionBatch],
+        unit_keys: list[tuple[str, str]],
         failures: list[_GroupFailure],
         partial: list[dict],
     ) -> str:
         """解析失败毒丸：原始输出与已解析部分候选落 staging（脱敏）。"""
         self.staging.mkdir(parents=True, exist_ok=True)
-        signature = self._batch_signature(batches)
+        signature = self._unit_signature(unit_keys)
         dest = self.staging / f"poison-{signature}-parse.json"
-        ids = {batch.session_id for batch in batches}
-        relevant = [item for item in failures if not ids.isdisjoint(item.sessions)]
+        wanted = set(unit_keys)
+        session_ids = sorted({sid for sid, _ in unit_keys})
+        relevant = [
+            item for item in failures if wanted.intersection(item.unit_keys)
+        ]
         if not relevant:
             relevant = list(failures)
         raw_output = "\n\n".join(item.raw_output for item in relevant if item.raw_output)
         truncated = len(raw_output) > MAX_POISON_OUTPUT_CHARS
+        relevant_candidates = [
+            candidate
+            for candidate in partial
+            if _candidate_units(candidate) & wanted
+        ]
         payload = {
-            "sessions": [batch.session_id for batch in batches],
+            "sessions": session_ids,
             "failed": 0,
             "kind": "parse",
             "raw_output": raw_output[:MAX_POISON_OUTPUT_CHARS],
@@ -617,14 +883,15 @@ class Consolidator:
             "failed_groups": [
                 {
                     "sessions": item.sessions,
+                    "units": [f"{sid}:{digest}" for sid, digest in item.unit_keys],
                     "error": item.error,
                     "raw_output": item.raw_output[:MAX_POISON_OUTPUT_CHARS],
                     "raw_output_chars": len(item.raw_output),
                 }
                 for item in relevant
             ],
-            "partial_candidates": partial,
-            "note": "模型输出不可解析重试达上限，游标已推进；修正后手动重放，勿原样重试",
+            "partial_candidates": relevant_candidates,
+            "note": "模型输出不可解析重试达上限，该分片已推进；修正后手动重放，勿原样重试",
         }
         atomic_write_text(
             dest,
@@ -633,17 +900,27 @@ class Consolidator:
         return str(dest)
 
     def _write_poison(
-        self, batches: list[SessionBatch], candidates: list[dict], report
+        self,
+        unit_keys: list[tuple[str, str]],
+        candidates: list[dict],
+        report,
     ) -> str:
         """毒丸候选落 staging（脱敏），供人工修正后重放。"""
         self.staging.mkdir(parents=True, exist_ok=True)
-        signature = self._batch_signature(batches)
+        signature = self._unit_signature(unit_keys)
         dest = self.staging / f"poison-{signature}.json"
+        wanted = set(unit_keys)
+        sessions = sorted({sid for sid, _ in unit_keys})
+        relevant = [
+            candidate
+            for candidate in candidates
+            if _candidate_units(candidate) & wanted
+        ]
         payload = {
-            "sessions": [batch.session_id for batch in batches],
+            "sessions": sessions,
             "failed": report.failed,
-            "candidates": candidates,
-            "note": "候选写失败重试达上限，游标已推进；修正后手动重放，勿原样重试",
+            "candidates": relevant,
+            "note": "候选写失败重试达上限，该分片已推进；修正后手动重放，勿原样重试",
         }
         atomic_write_text(
             dest,
@@ -727,9 +1004,9 @@ class Consolidator:
                 total - len(prefix) - len(aux_text) - len(UNTRUSTED_OPEN) - 8,
             )
             blocks = [
-                text
-                for group in self._prompt_groups(batches, budget=body_budget)
-                for _, text in group
+                unit.text
+                for batch in batches
+                for unit in self._units_for_batch(batch, body_budget)
             ]
         # 摘录是不可信数据：显式标记并转义其中的闭合标记，防注入逃逸
         body = "\n\n".join(blocks)
@@ -949,6 +1226,50 @@ def _learned_rels(learned: Path) -> list[str]:
     return rels
 
 
+def _looks_like_json(text: str) -> bool:
+    return any(marker in text for marker in ("{", "[", "```"))
+
+
+def _candidate_units(candidate: dict) -> set[tuple[str, str]]:
+    units: set[tuple[str, str]] = set()
+    for item in candidate.get("_source_units") or ():
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            units.add((str(item[0]), str(item[1])))
+    return units
+
+
+def _candidate_key(candidate: dict) -> tuple[str, str, str]:
+    return (
+        str(candidate.get("target") or "").strip().lower(),
+        str(candidate.get("topic") or "").strip().lower(),
+        " ".join(str(candidate.get("text") or "").split()),
+    )
+
+
+_CAPACITY_MARKERS = ("超出容量", "容量上限", "记忆索引已满")
+_INVALID_MARKERS = (
+    "疑似包含密钥",
+    "拒绝写入",
+    "拒绝替换",
+    "目标越界",
+    "需要 topic",
+    "内容为空",
+    "ephemeral",
+    "多处命中",
+    "模糊匹配不明确",
+    "未找到要替换",
+    "缺少技能",
+)
+
+
+def _is_capacity_refusal(message: str) -> bool:
+    return any(marker in message for marker in _CAPACITY_MARKERS)
+
+
+def _is_invalid_refusal(message: str) -> bool:
+    return any(marker in message for marker in _INVALID_MARKERS)
+
+
 def _candidate_score(data: list[Any]) -> int:
     """候选数组得分：含 text/target 的 dict 元素个数（畸形元素不拖累有效候选）。"""
     return sum(
@@ -1047,6 +1368,39 @@ def _extract_json_array(text: str) -> list[Any] | None:
                 found.append(data)
             pos = max(end, start + 1)
 
+    if not found:
+        # 截断/畸形输出里仍可能有完整的候选对象：按顶层对象逐个 salvage，
+        # 至少保住已完整的候选，避免整组无限重试。
+        salvaged: list[dict] = []
+        pos = 0
+        while True:
+            start = raw.find("{", pos)
+            if start < 0:
+                break
+            try:
+                obj, end = decoder.raw_decode(raw, start)
+            except ValueError:
+                pos = start + 1
+                continue
+            if isinstance(obj, dict) and ("text" in obj or "target" in obj):
+                salvaged.append(obj)
+            pos = max(end, start + 1)
+        if not salvaged and repaired != raw:
+            pos = 0
+            while True:
+                start = repaired.find("{", pos)
+                if start < 0:
+                    break
+                try:
+                    obj, end = decoder.raw_decode(repaired, start)
+                except ValueError:
+                    pos = start + 1
+                    continue
+                if isinstance(obj, dict) and ("text" in obj or "target" in obj):
+                    salvaged.append(obj)
+                pos = max(end, start + 1)
+        if salvaged:
+            found.append(salvaged)
     if not found:
         return None
     best = max(found, key=_candidate_score)

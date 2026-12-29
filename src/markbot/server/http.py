@@ -245,12 +245,21 @@ def _memory_idle_loop(kernel: Kernel, run_lock: threading.Lock, idle_minutes: in
                 ).run()
             )
             logger.info(
-                "记忆整理 sessions=%d written=%d skipped=%d failed=%d cursor=%s",
+                "记忆整理 sessions=%d written=%d skipped=%d failed=%d cursor=%s "
+                "calls=%d skipped_dup=%d skipped_capacity=%d rejected_invalid=%d "
+                "failed_units=%d budget_exhausted=%s duration_ms=%d",
                 report.sessions,
                 report.written,
                 report.skipped,
                 report.failed,
                 report.cursor_advanced,
+                report.calls,
+                report.skipped_dup,
+                report.skipped_capacity,
+                report.rejected_invalid,
+                report.failed_units,
+                report.budget_exhausted,
+                report.duration_ms,
             )
         except Exception:
             logger.exception("记忆整理异常")

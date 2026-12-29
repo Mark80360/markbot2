@@ -281,8 +281,8 @@ def test_consolidator_rolls_back_on_bad_candidate(tmp_path):
     )
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
 
-    assert report.failed == 1 and report.incomplete
-    assert not report.cursor_advanced
+    assert report.failed == 0 and report.rejected_invalid == 1
+    assert report.cursor_advanced
     text = (learned / "strategy" / "memory.md").read_text(encoding="utf-8")
     assert "回复用中文" in text and SECRET not in text
 
@@ -742,7 +742,8 @@ def test_consolidator_rollback_removes_new_skill(tmp_path):
     )
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
 
-    assert report.failed == 1 and report.written == 0 and report.changed == []
+    assert report.failed == 0 and report.rejected_invalid == 1
+    assert report.written == 0 and report.changed == [] and report.pending == 1
     assert not (learned / "skills" / "deploy" / "SKILL.md").exists()
 
 

@@ -169,6 +169,13 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
   systemd unit 字段引号化且缺 `systemctl` 时 `--dry-run` 仍成功；`config` 支持
   `--flag=value` 并把 `--home` 传给重启；Windows 停机先优雅关闭再兜底 `/F`；
   kernel 未知工具默认串行、摘要按段安全截断且失败记日志、redact delete 后重建内存投影。
+- Dream/记忆整理优化（2026-12-29）：摘录只取 `SessionLog.trajectory()`（旧归档无
+  trajectory 时才回退 compacted），裁剪工具回显与工具参数并按行去重；游标 v2 在
+  `memory/cursor.json` 按分片内容摘要记录 `done_units`，只有失败/未处理分片重试；
+  失败计数按分片维护（不再用全局 streak），达上限只毒丸该分片；容量拒绝与重复/无效
+  候选按 skipped 分类不阻断游标；单轮有调用次数/时长预算（`consolidator_max_calls_per_run`
+  默认 24、`consolidator_max_run_seconds` 默认 300），到期保留已完成分片；技能提案
+  每轮最多 3 条且 pending 按技能 slug 单文件去重。
 - Commitments（`cron/commitments.py`）：承诺/待办 SQLite 表
   （标题/到期/状态/来源/优先级），`commitments` 工具
   add/list/complete/cancel（声明 `ui` 能力）；到期检查复用 cron

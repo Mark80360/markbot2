@@ -1509,7 +1509,12 @@ def cmd_memory(argv: list[str]) -> int:
         print(
             f"sessions={report.sessions} written={report.written} "
             f"skipped={report.skipped} failed={report.failed} "
-            f"cursor_advanced={report.cursor_advanced}"
+            f"cursor_advanced={report.cursor_advanced} calls={report.calls} "
+            f"skipped_dup={report.skipped_dup} "
+            f"skipped_capacity={report.skipped_capacity} "
+            f"rejected_invalid={report.rejected_invalid} "
+            f"failed_units={report.failed_units} "
+            f"budget_exhausted={report.budget_exhausted}"
         )
         if report.incomplete:
             print(f"未完成: {report.incomplete}", file=sys.stderr)

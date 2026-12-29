@@ -496,6 +496,11 @@ class MemoryConfig:
     # 长驻会话空闲多久后把快照写入 sessions/（分钟）；0 表示关闭
     idle_archive_minutes: int = 15
     max_sessions_per_run: int = 20
+    # Dream 单轮预算：模型调用次数上限（0=不限）与最长运行秒数（0=不限）
+    consolidator_max_calls_per_run: int = 24
+    consolidator_max_run_seconds: int = 300
+    # 单个分片失败后落 staging 毒丸前的最大尝试次数
+    consolidator_max_write_attempts: int = 3
     resident_max_chars: int = 6_000
     index_max_chars: int = 2_000
     search_max_chars: int = 4_096

@@ -1,4 +1,22 @@
-# MarkBot2
+<div align="center">
+  <img src="docs/markbot_logo.png" alt="MarkBot2" width="420">
+</div>
+
+<div align="center">
+
+**自托管 · 能动手 · 记得住 · 有边界 · 会自己变好**
+
+[![CI](https://github.com/Mark80360/markbot2/actions/workflows/ci.yml/badge.svg)](https://github.com/Mark80360/markbot2/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-0078D6)](#环境要求)
+[![Self-hosted](https://img.shields.io/badge/Deploy-self--hosted-2ea44f)](#安装)
+[![Tools](https://img.shields.io/badge/Tools-File%20%C2%B7%20Shell%20%C2%B7%20Git%20%C2%B7%20MCP%20%C2%B7%20Browser-orange)](#编码工具adr-0012)
+[![Channels](https://img.shields.io/badge/Channels-CLI%20%C2%B7%20Feishu%20%C2%B7%20WeChat%20%C2%B7%20ESP32-9cf)](#常驻运行与可靠性adr-0010)
+[![Memory](https://img.shields.io/badge/Memory-long--term%20%2B%20learning%20layer-purple)](#开发扩展)
+[![Permissions](https://img.shields.io/badge/Permissions-4%20profiles-critical)](#权限档位)
+
+</div>
 
 **一个跑在自己机器上的自托管个人 AI 助手。** 你把一台电脑的权限交给它，它替你干活：读写文件、
 执行命令、跑测试、提交代码、查资料、看图、定时执行。既可以在终端里直接使唤，也可以在飞书或
@@ -18,6 +36,15 @@
 > 结构上只有 1 个极薄 Kernel（模型调用、工具执行、会话持久化、权限策略、运行时视图）和
 > 4 条扩展车道；Kernel 只依赖 `markbot.api` / `markbot.schema`，删掉 `capabilities/` 后
 > `markbot selftest` 仍然通过。
+
+**目录**
+
+- **入门**：[环境要求](#环境要求) · [安装](#安装) · [配置模型服务](#配置模型服务) · [快速开始](#快速开始)
+- **使用**：[命令一览](#命令一览) · [配置](#配置) · [MCP 工具](#mcp-工具) · [编码工具](#编码工具adr-0012) · [常驻运行与可靠性](#常驻运行与可靠性adr-0010)
+- **安全与运维**：[运行环境与启动检查](#运行环境网络与启动检查adr-0009) · [权限与信任](#权限与信任) · [目录布局](#目录布局) · [日志与排查](#日志与排查)
+- **开发与参考**：[开发扩展](#开发扩展) · [优化与回滚](#优化与回滚) · [HTTP 入口](#http-入口) · [测试与质量门禁](#测试与质量门禁) · [安全说明](#安全说明)
+
+**文档**：[架构设计](docs/ARCHITECTURE.md) · [决策记录](docs/decisions/) · [7 天试用清单](docs/runbook-7day-trial.md)
 
 ---
 

@@ -225,7 +225,8 @@ def test_consolidator_capacity_failure_keeps_cursor_and_rolls_back(tmp_path):
     _session(home, "s1", ["新事实"])
     provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
-    assert report.failed == 1 and not report.cursor_advanced
+    assert report.failed == 0 and report.skipped_capacity == 1
+    assert report.cursor_advanced
     assert "新" * 500 not in store.resident_path.read_text(encoding="utf-8")
 
 

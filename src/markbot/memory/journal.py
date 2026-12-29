@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -28,6 +29,11 @@ _logger = logging.getLogger("markbot.memory")
 CURSOR_REL = "memory/cursor.json"
 SNIPPET_CHARS = 240
 EXCERPT_CHARS = 3000
+# 摘录只给模型看高密度文本：工具输出与工具参数只保留短预览，避免几 MB 的
+# 被压缩原文/工具回显把单次整理切成数百次模型调用。
+EXCERPT_TOOL_CHARS = 300
+EXCERPT_ARGS_CHARS = 160
+MAX_DONE_UNITS = 512
 
 
 @dataclass(frozen=True)
@@ -57,17 +63,61 @@ class SessionBatch:
     page: str = "trajectory.jsonl"
 
 
+@dataclass(frozen=True)
+class ExcerptChunk:
+    """一个可独立结算的摘录分片：``digest`` 是分片正文的内容哈希。"""
+
+    text: str
+    digest: str
+
+
 @dataclass
 class Cursor:
-    consumed: dict[str, dict[str, int]] = field(default_factory=dict)
+    consumed: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_run: str = ""
 
     def advance(self, batches: Iterable[SessionBatch]) -> None:
         for batch in batches:
-            self.consumed[batch.session_id] = {
-                "messages": batch.messages,
-                "compactions": batch.compactions,
-            }
+            entry = self.consumed.setdefault(batch.session_id, {})
+            entry["messages"] = batch.messages
+            entry["compactions"] = batch.compactions
+            # done_units 保留下一次追加消息时继续跳过已处理分片；为空则删掉键，
+            # 保持旧格式（只有 messages/compactions）兼容。
+            if not entry.get("done_units"):
+                entry.pop("done_units", None)
+
+    def done_units(self, session_id: str) -> set[str]:
+        entry = self.consumed.get(session_id) or {}
+        return {str(item) for item in (entry.get("done_units") or ())}
+
+    def mark_unit_done(self, session_id: str, digest: str) -> None:
+        entry = self.consumed.setdefault(
+            session_id, {"messages": 0, "compactions": 0}
+        )
+        units = [str(item) for item in (entry.get("done_units") or ())]
+        if digest not in units:
+            units.append(digest)
+        if len(units) > MAX_DONE_UNITS:
+            units = units[-MAX_DONE_UNITS:]
+        entry["done_units"] = units
+
+    def prune_units(self, session_id: str, keep: Iterable[str]) -> bool:
+        """只保留仍属于当前摘录的分片哈希；返回是否有变化。"""
+        entry = self.consumed.get(session_id)
+        if not isinstance(entry, dict) or "done_units" not in entry:
+            return False
+        keep_set = set(keep)
+        old = [str(item) for item in (entry.get("done_units") or ())]
+        new = [item for item in old if item in keep_set]
+        if new == old:
+            return False
+        if new:
+            entry["done_units"] = new
+        else:
+            entry.pop("done_units", None)
+            if not entry.get("messages") and not entry.get("compactions"):
+                self.consumed.pop(session_id, None)
+        return True
 
 
 def cursor_path(home: Path) -> Path:
@@ -87,15 +137,25 @@ def load_cursor(home: Path) -> Cursor:
         _logger.warning("记忆游标格式异常，按空游标处理 path=%s", path)
         return Cursor()
     consumed = data.get("consumed")
-    clean: dict[str, dict[str, int]] = {}
+    clean: dict[str, dict[str, Any]] = {}
     if isinstance(consumed, dict):
         for key, value in consumed.items():
             if not isinstance(value, dict):
                 continue
-            clean[str(key)] = {
+            entry: dict[str, Any] = {
                 "messages": _count(value.get("messages")),
                 "compactions": _count(value.get("compactions")),
             }
+            raw_units = value.get("done_units")
+            if isinstance(raw_units, list):
+                units = list(
+                    dict.fromkeys(
+                        str(item) for item in raw_units if isinstance(item, str) and item
+                    )
+                )
+                if units:
+                    entry["done_units"] = units[-MAX_DONE_UNITS:]
+            clean[str(key)] = entry
     return Cursor(consumed=clean, last_run=str(data.get("last_run") or ""))
 
 
@@ -109,7 +169,7 @@ def _count(value: Any) -> int:
 
 def save_cursor(home: Path, cursor: Cursor) -> None:
     payload = {
-        "version": 1,
+        "version": 2,
         "consumed": cursor.consumed,
         "last_run": cursor.last_run,
     }
@@ -232,15 +292,29 @@ class Journal:
 
     def _excerpt_lines(self, batch: SessionBatch) -> list[str]:
         directory = self.root / batch.session_id
+        log = SessionLog(directory)
+        # 摘录只用 trajectory：它已经带压缩摘要与当前尾部；compacted 是压缩时
+        # 被移除的原始消息，与摘要语义重复且常有 MB 级工具回显，只在没有
+        # trajectory 的旧归档里兜底。
+        source = "trajectory"
+        rows = log.trajectory()
+        if not rows:
+            source = "compacted"
+            rows = log.compacted()
         lines: list[str] = []
-        # 优先 compacted：其中是被压缩掉的原文，信息密度更高
-        for source, rows in reversed(self._views(directory)):
-            for _, row in rows:
-                text = redact_secrets(_row_text(row))
-                if not text:
-                    continue
-                role = str(row.get("role") or source)
-                lines.append(f"[{role}] {text}")
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            role = str(row.get("role") or source)
+            text = redact_secrets(_excerpt_row_text(row, role)).strip()
+            if not text:
+                continue
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            lines.append(f"[{role}] {text}")
         return lines
 
     def excerpt(self, batch: SessionBatch, *, chars: int = EXCERPT_CHARS) -> str:
@@ -255,11 +329,8 @@ class Journal:
             used += len(line)
         return "\n".join(lines)
 
-    def excerpt_chunks(self, batch: SessionBatch, *, chars: int) -> list[str]:
-        """把会话摘录切成每片不超过 ``chars`` 的分片，不丢任何一行。
-
-        整理器逐片调用模型、全部成功才推进游标；单行超长时按字符硬切。
-        """
+    def excerpt_chunk_units(self, batch: SessionBatch, *, chars: int) -> list[ExcerptChunk]:
+        """把会话摘录切成带稳定摘要的分片，不丢任何一行；单行超长时按字符硬切。"""
         chars = max(100, int(chars))
         chunks: list[str] = []
         current: list[str] = []
@@ -276,7 +347,17 @@ class Journal:
                 used += extra
         if current:
             chunks.append("\n".join(current))
-        return chunks
+        return [
+            ExcerptChunk(
+                text=chunk,
+                digest=hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16],
+            )
+            for chunk in chunks
+        ]
+
+    def excerpt_chunks(self, batch: SessionBatch, *, chars: int) -> list[str]:
+        """把会话摘录切成每片不超过 ``chars`` 的分片，不丢任何一行。"""
+        return [unit.text for unit in self.excerpt_chunk_units(batch, chars=chars)]
 
     # --------------------------------------------------------------- helpers
     def _session_dirs(
@@ -393,11 +474,47 @@ def _snippet(text: str) -> str:
     return flat if len(flat) <= SNIPPET_CHARS else flat[:SNIPPET_CHARS] + "…"
 
 
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + f"…[截断 {len(text) - limit} 字符]"
+
+
+def _excerpt_row_text(row: dict[str, Any], role: str) -> str:
+    """整理摘录用的一行文本：保留对话/摘要，裁剪工具回显与工具参数。"""
+    parts: list[str] = []
+    content = row.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content.strip())
+    elif isinstance(content, list):
+        text = _row_text(row)
+        if text:
+            parts.append(text)
+    calls = row.get("tool_calls")
+    if isinstance(calls, list):
+        rendered: list[str] = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "")
+            args = json.dumps(call.get("arguments") or {}, ensure_ascii=False)
+            rendered.append(f"{name}({_clip(args, EXCERPT_ARGS_CHARS)})")
+        if rendered:
+            parts.append(" ".join(rendered))
+    text = " ".join(part for part in parts if part).strip()
+    if not text:
+        text = _row_text(row)
+    if role == "tool":
+        text = _clip(text, EXCERPT_TOOL_CHARS)
+    return text
+
+
 __all__ = [
     "CURSOR_REL",
     "DEFAULT_MAX_DAYS",
     "DEFAULT_MAX_SESSIONS",
     "Cursor",
+    "ExcerptChunk",
     "Journal",
     "JournalHit",
     "SessionBatch",

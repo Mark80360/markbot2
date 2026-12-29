@@ -54,30 +54,37 @@ def test_bad_candidate_does_not_rollback_good_candidates(tmp_path):
     report = asyncio.run(
         Consolidator(learned, home=home, provider=_Provider([reply])).run()
     )
-    assert report.failed == 1 and report.written == 1 and not report.cursor_advanced
+    assert report.failed == 0 and report.rejected_invalid == 1
+    assert report.written == 1 and report.cursor_advanced
     resident = (learned / "strategy" / "memory.md").read_text(encoding="utf-8")
     assert "User prefers concise Chinese answers" in resident
     assert SECRET not in resident
 
 
-def test_same_session_shard_partial_failure_writes_nothing(tmp_path):
+def test_same_session_shard_partial_failure_keeps_good_shard(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     _session(home, "sess_split", ["long session content " + "x" * 1800])
     good = json.dumps([
         {"text": "Fact from first shard", "target": "memory", "lifespan": "durable"}
     ])
-    # First group succeeds, later group fails; the whole session must not write/advance.
+    # First shard succeeds, later shards fail: successful shard still writes, only
+    # failed shards stay pending for the next run.
     provider = _Provider([good, "not json", "not json", "not json", "not json"])
     report = asyncio.run(
         Consolidator(
             learned, home=home, provider=provider, excerpt_chars=1000
         ).run()
     )
-    assert report.failed == 0 and report.written == 0 and report.incomplete
-    assert not (learned / "strategy" / "memory.md").exists()
-    assert not (home / "memory" / "cursor.json").exists()
+    assert report.failed == 0 and report.written == 1 and report.incomplete
+    assert "Fact from first shard" in (learned / "strategy" / "memory.md").read_text(
+        encoding="utf-8"
+    )
+    assert not report.cursor_advanced
     assert len(provider.prompts) > 1
+    cursor = load_cursor(home)
+    assert cursor.done_units("sess_split")
+    assert len(cursor.done_units("sess_split")) == 1
 
 
 def test_candidate_sources_only_include_own_session(tmp_path):

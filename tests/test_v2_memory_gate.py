@@ -143,13 +143,12 @@ def test_consolidator_poison_pill_stages_and_advances(tmp_path):
     )
     consolidator = Consolidator(home / "learned", home=home, provider=provider)
     first = asyncio.run(consolidator.run())
-    assert first.failed == 1 and not first.cursor_advanced and not first.poisoned
-    second = asyncio.run(consolidator.run())
-    assert second.failed == 1 and not second.cursor_advanced
-    third = asyncio.run(consolidator.run())
-    assert third.poisoned and third.cursor_advanced
+    # 密钥等结构无效候选按 skipped/rejected 结算：不重试、不落盘并推进游标
+    assert first.failed == 0 and first.rejected_invalid == 1
+    assert first.cursor_advanced and not first.poisoned
+    assert not (home / "learned" / "strategy" / "memory.md").exists()
     poison = list((home / "memory" / "staging").glob("poison-*.json"))
-    assert poison and SECRET not in poison[0].read_text(encoding="utf-8")
+    assert not poison
     # 游标已推进：下一轮不再重试同一批
     assert asyncio.run(consolidator.run()).no_input
 
@@ -183,8 +182,12 @@ def test_consolidator_new_skill_pending_dedup_and_rollback_cleanup(tmp_path):
     report2 = asyncio.run(
         Consolidator(home2 / "learned", home=home2, provider=provider2).run()
     )
-    assert report2.failed == 1 and not report2.cursor_advanced
+    assert report2.failed == 0 and report2.rejected_invalid == 1
+    assert report2.cursor_advanced
     assert report2.pending == 1  # 成功技能提案保留，不再被同批失败候选连带回滚
+    assert SECRET not in (home2 / "learned" / "strategy" / "memory.md").read_text(
+        encoding="utf-8"
+    ) if (home2 / "learned" / "strategy" / "memory.md").exists() else True
     leftovers = list(
         (home2 / "memory" / "staging" / "pending-skills").glob("*.md")
     ) if (home2 / "memory" / "staging" / "pending-skills").exists() else []
