@@ -97,6 +97,47 @@ def test_remember_replaces_multiple_wiki_entries(tmp_path):
     assert "知识甲：蓝绿发布" in archive_text and "知识乙：回滚用快照" in archive_text
 
 
+def test_compact_resident_reuses_unchanged_entries_and_archives_removed(tmp_path):
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    store.remember(
+        "偏好：喜欢红茶", lifespan="permanent", key="tea", verified_by="user"
+    )
+    store.remember("偏好：每天喝咖啡", lifespan="durable")
+    store.remember("偏好：周末喝咖啡", lifespan="durable")
+
+    receipt = store.compact_resident(
+        [
+            {"text": "偏好：喜欢红茶", "lifespan": "permanent", "key": "tea"},
+            {"text": "偏好：每天和周末喝咖啡", "lifespan": "durable"},
+        ],
+        limit=400,
+    )
+    assert receipt.ok and receipt.changed and receipt.verified
+    assert receipt.chars <= 400
+    text = store.resident_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert len(lines) == 2
+    assert "偏好：喜欢红茶" in text and "k=tea" in text and "v=user" in text
+    assert "偏好：每天和周末喝咖啡" in text
+    archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
+    assert len(archived) == 1
+    archive_text = archived[0].read_text(encoding="utf-8")
+    assert "每天喝咖啡" in archive_text and "周末喝咖啡" in archive_text
+
+    before = store.resident_path.read_text(encoding="utf-8")
+    refused = store.compact_resident(
+        [{"text": "偏" * 900, "lifespan": "durable"}], limit=100
+    )
+    assert not refused.ok and "超出容量" in refused.message
+    assert store.resident_path.read_text(encoding="utf-8") == before
+    secret = store.compact_resident(
+        [{"text": SECRET, "lifespan": "durable"}], limit=400
+    )
+    assert not secret.ok and "密钥" in secret.message
+    assert store.resident_path.read_text(encoding="utf-8") == before
+
+
 def test_kernel_context_shares_schema_sections():
     from markbot.kernel import context
     from markbot.schema import sections

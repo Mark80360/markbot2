@@ -181,6 +181,11 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
   任何省略都带「另有 N 条未展示」标记，不允许区块或旧条目静默消失；单轮有调用次数/
   时长预算（`consolidator_max_calls_per_run` 默认 24、`consolidator_max_run_seconds`
   默认 300），到期保留已完成分片；技能提案每轮最多 3 条且 pending 按技能 slug 单文件去重。
+  常驻记忆占用达到 80% 时整理器先做整篇压缩轮（`MemoryStore.compact_resident` 复用原
+  快照/写锁/归档/写后校验，不改元数据未变的旧条目，`permanent` 条目要求逐字保留），
+  目标压到 75% 以内、最多接受到 80% 阈值以下；压缩输出不合格或超预算时就地重写一次，
+  仍失败则显式中止本轮且不推进游标/不计候选失败次数。本轮写入若仍有常驻容量拒绝，会
+  暂不结算该候选，立即压缩后在同轮重试；重试仍失败才按原容量失败语义保留分片待下轮。
 - Commitments（`cron/commitments.py`）：承诺/待办 SQLite 表
   （标题/到期/状态/来源/优先级），`commitments` 工具
   add/list/complete/cancel（声明 `ui` 能力）；到期检查复用 cron

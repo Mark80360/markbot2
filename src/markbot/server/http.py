@@ -247,7 +247,8 @@ def _memory_idle_loop(kernel: Kernel, run_lock: threading.Lock, idle_minutes: in
             logger.info(
                 "记忆整理 sessions=%d written=%d skipped=%d failed=%d cursor=%s "
                 "calls=%d skipped_dup=%d skipped_capacity=%d rejected_invalid=%d "
-                "failed_units=%d budget_exhausted=%s duration_ms=%d",
+                "failed_units=%d budget_exhausted=%s compacted=%s "
+                "compact_chars=%d->%d duration_ms=%d",
                 report.sessions,
                 report.written,
                 report.skipped,
@@ -259,6 +260,9 @@ def _memory_idle_loop(kernel: Kernel, run_lock: threading.Lock, idle_minutes: in
                 report.rejected_invalid,
                 report.failed_units,
                 report.budget_exhausted,
+                report.compacted,
+                report.compacted_before,
+                report.compacted_after,
                 report.duration_ms,
             )
         except Exception:

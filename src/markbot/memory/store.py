@@ -30,7 +30,14 @@ from functools import wraps
 from pathlib import Path
 
 from markbot.api.redaction import redact_secrets
-from markbot.memory.lifespan import annotate, mark_superseded, parse_date, review_days, split_meta
+from markbot.memory.lifespan import (
+    LIFESPANS,
+    annotate,
+    mark_superseded,
+    parse_date,
+    review_days,
+    split_meta,
+)
 from markbot.schema.learned import allowed_path
 from markbot.schema.locking import learned_write_lock
 from markbot.schema.trees import atomic_write_text, iter_tree_files
@@ -1155,6 +1162,179 @@ class MemoryStore:
                 fact, topic, replaces, origin, session_id, summary=summary
             )
         return self._remember_resident(fact, replaces, origin, session_id)
+
+    @_learned_locked
+    def compact_resident(
+        self,
+        entries: list[dict],
+        *,
+        limit: int | None = None,
+        verified_by: str = "consolidator",
+        session_id: str = "",
+    ) -> Receipt:
+        """用整理后的完整条目列表原子重写常驻记忆。
+
+        供 Dream 的压缩轮使用：不依赖逐条 replaces 精确命中，改为整体压缩后
+        一次性校验长度、写后回滚并归档被移除/改写的旧条目。正文完全一致的旧
+        条目复用原行（保留原有元数据）；改写或合并出的条目重新生成元数据。
+        """
+        path = self.resident_path
+        if not allowed_path(RESIDENT_REL):
+            return self._refuse("compact", f"目标越界: {RESIDENT_REL}", RESIDENT_REL, session_id)
+        cap = RESIDENT_LIMIT if limit is None else max(1, int(limit))
+        try:
+            max_fact = int(cfg_get(self.config, "max_fact_chars", 1000) or 1000)
+        except (TypeError, ValueError):
+            max_fact = 1000
+        with _lock_for(path):
+            try:
+                old = self._read(path)
+            except OSError as exc:
+                return self._refuse("compact", f"读取失败: {exc}", RESIDENT_REL, session_id)
+
+            old_rows: list[tuple[str, str, dict]] = []
+            for line in old.splitlines():
+                if not _is_bullet(line):
+                    continue
+                body = _clean_line(line)
+                if body:
+                    old_rows.append((line, body, split_meta(line)[1]))
+
+            new_lines: list[str] = []
+            used_old: set[int] = set()
+            seen: set[str] = set()
+            for item in entries or []:
+                if not isinstance(item, dict):
+                    return self._refuse("compact", "压缩条目格式无效", RESIDENT_REL, session_id)
+                fact = _normalize(str(item.get("text") or ""))
+                if not fact:
+                    return self._refuse("compact", "压缩条目包含空内容", RESIDENT_REL, session_id)
+                if fact in seen:
+                    continue
+                seen.add(fact)
+                if redact_secrets(fact) != fact:
+                    return self._refuse(
+                        "compact", "疑似包含密钥，拒绝写入", RESIDENT_REL, session_id
+                    )
+                if max_fact > 0 and len(fact) > max_fact:
+                    return self._refuse(
+                        "compact",
+                        f"单条超出容量上限（{len(fact)}/{max_fact} 字符）：请拆成多条"
+                        "一句话事实，或把细节写到 target=wiki 页面、常驻只留摘要",
+                        RESIDENT_REL,
+                        session_id,
+                    )
+                lifespan = str(item.get("lifespan") or "").strip().lower()
+                if lifespan and lifespan not in LIFESPANS:
+                    lifespan = ""
+                if lifespan == "ephemeral":
+                    return self._refuse(
+                        "compact",
+                        "ephemeral 条目不能进入常驻记忆：请改写为永久/durable 条目",
+                        RESIDENT_REL,
+                        session_id,
+                    )
+                key = _normalize(item.get("key") or "")
+
+                match_index = next(
+                    (
+                        index
+                        for index, (_line, body, _meta) in enumerate(old_rows)
+                        if index not in used_old and body == fact
+                    ),
+                    None,
+                )
+                if match_index is not None:
+                    old_line, _body, old_meta = old_rows[match_index]
+                    old_lifespan = str(old_meta.get("lifespan") or "durable")
+                    old_key = str(old_meta.get("key") or "")
+                    if (not lifespan or lifespan == old_lifespan) and (
+                        not key or key == old_key
+                    ):
+                        new_lines.append(old_line)
+                        used_old.add(match_index)
+                        continue
+                    used_old.add(match_index)
+
+                final_lifespan = lifespan or "durable"
+                sources: tuple[str, ...] = ()
+                raw_sources = item.get("sources")
+                if isinstance(raw_sources, (list, tuple)):
+                    sources = tuple(str(part) for part in raw_sources if str(part).strip())
+                new_lines.append(
+                    "- "
+                    + annotate(
+                        fact,
+                        final_lifespan,
+                        verified_by=verified_by,
+                        sources=sources,
+                        key=key,
+                    )
+                )
+
+            if not new_lines and old_rows:
+                return self._refuse(
+                    "compact", "压缩结果为空，拒绝清空常驻记忆", RESIDENT_REL, session_id
+                )
+            new_text = "\n".join(new_lines).rstrip("\n") + "\n"
+            if len(new_text) > cap:
+                return self._refuse(
+                    "compact",
+                    f"压缩结果仍超出容量（{len(new_text)}/{cap} 字符）：请继续合并压缩或改写 wiki",
+                    RESIDENT_REL,
+                    session_id,
+                )
+            if new_text == old:
+                return Receipt(
+                    "compact",
+                    ok=True,
+                    changed=False,
+                    path=RESIDENT_REL,
+                    verified=True,
+                    chars=len(new_text),
+                    message="压缩后内容无变化",
+                )
+            try:
+                _atomic_write(path, new_text)
+                written = self._read(path)
+            except OSError as exc:
+                self._restore(path, old)
+                return self._refuse("compact", f"写入失败: {exc}", RESIDENT_REL, session_id)
+            if written != new_text:
+                self._restore(path, old)
+                return self._refuse(
+                    "compact", "写入后校验失败，已回滚", RESIDENT_REL, session_id
+                )
+
+            removed = [
+                body
+                for index, (_line, body, _meta) in enumerate(old_rows)
+                if index not in used_old
+            ]
+            if removed:
+                self._archive(removed, "常驻记忆压缩")
+            _invalidate_corpus_cache(self.root)
+            _logger.info(
+                "记忆压缩 path=%s chars=%d→%d removed=%d verified=True session=%s",
+                RESIDENT_REL,
+                len(old),
+                len(new_text),
+                len(removed),
+                session_id or "-",
+            )
+            return Receipt(
+                "compact",
+                ok=True,
+                changed=True,
+                path=RESIDENT_REL,
+                removed=[_short(item) for item in removed],
+                verified=True,
+                chars=len(new_text),
+                message=(
+                    f"常驻记忆已压缩：{len(old_rows)} 条 → {len(new_lines)} 条，"
+                    f"{len(old)} → {len(new_text)} 字符"
+                ),
+            )
 
     def _remember_resident(
         self,

@@ -1624,7 +1624,9 @@ def cmd_memory(argv: list[str]) -> int:
             f"skipped_capacity={report.skipped_capacity} "
             f"rejected_invalid={report.rejected_invalid} "
             f"failed_units={report.failed_units} "
-            f"budget_exhausted={report.budget_exhausted}"
+            f"budget_exhausted={report.budget_exhausted} "
+            f"compacted={report.compacted} "
+            f"compact_chars={report.compacted_before}->{report.compacted_after}"
         )
         if report.incomplete:
             print(f"未完成: {report.incomplete}", file=sys.stderr)

@@ -11,6 +11,7 @@ import pytest
 from markbot.kernel.providers.base import ModelReply
 from markbot.memory import provider as provider_module
 from markbot.memory.consolidator import (
+    CONSOLIDATOR_COMPACT_SYSTEM,
     Consolidator,
     _is_capacity_refusal,
     _is_invalid_refusal,
@@ -228,21 +229,236 @@ def _full_resident(store: MemoryStore) -> tuple[str, str]:
     return old_a, old_b
 
 
-def test_consolidator_capacity_failure_retries_without_advancing_cursor(tmp_path):
+def test_consolidator_compacts_near_full_resident_then_writes_candidate(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    old_a, old_b = _full_resident(store)
+    before = store.resident_path.read_text(encoding="utf-8")
+    _session(home, "s1", ["新事实"])
+    compaction = json.dumps(
+        {
+            "entries": [
+                {"text": "压缩后的短事实甲", "lifespan": "durable"},
+                {"text": "压缩后的短事实乙", "lifespan": "durable"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    candidate = json.dumps(
+        [{"text": "新事实", "target": "memory", "lifespan": "durable"}],
+        ensure_ascii=False,
+    )
+
+    class _CapturingProvider:
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+
+        async def complete(self, payload):
+            self.payloads.append(payload)
+            reply = compaction if len(self.payloads) == 1 else candidate
+            return ModelReply(text=reply)
+
+    provider = _CapturingProvider()
+    report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
+    assert report.compacted and report.compacted_before == len(before)
+    assert report.compacted_after < report.compacted_before
+    assert report.written == 1 and report.failed == 0 and report.calls == 2
+    assert report.cursor_advanced and not report.incomplete
+    assert provider.payloads[0]["system"] == CONSOLIDATOR_COMPACT_SYSTEM
+    assert old_a in provider.payloads[0]["messages"][0]["content"]
+    assert old_b in provider.payloads[0]["messages"][0]["content"]
+    assert "entries" in provider.payloads[0]["messages"][0]["content"]
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "压缩后的短事实甲" in text and "新事实" in text
+    assert old_a not in text and old_b not in text
+    archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
+    assert archived and old_a in archived[0].read_text(encoding="utf-8")
+    assert "s1" in load_cursor(home).consumed
+
+
+def test_consolidator_compaction_failure_does_not_advance_or_poison(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     store = MemoryStore(learned)
     _full_resident(store)
     before = store.resident_path.read_text(encoding="utf-8")
     _session(home, "s1", ["新事实"])
+    # 普通候选数组不是合法压缩输出：整轮显式中止，不能把压缩结果当增量候选写进去
     provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
+    consolidator = Consolidator(
+        learned, home=home, provider=provider, max_write_attempts=2
+    )
+    first = asyncio.run(consolidator.run())
+    assert not first.compacted and first.failed == 0 and first.calls == 2
+    assert first.incomplete and "压缩" in first.incomplete
+    assert not first.cursor_advanced and not first.poisoned
+    assert store.resident_path.read_text(encoding="utf-8") == before
+    assert not list((home / "memory" / "staging").glob("poison-*"))
+    assert "s1" not in load_cursor(home).consumed
+    # 再失败一次也不计入候选写入失败次数，下一轮仍会重试压缩而不是毒丸丢分片
+    second = asyncio.run(consolidator.run())
+    assert second.incomplete and not second.cursor_advanced and not second.poisoned
+    assert store.resident_path.read_text(encoding="utf-8") == before
+    assert not list((home / "memory" / "staging").glob("poison-*"))
+
+
+def test_consolidator_compaction_must_preserve_permanent_entries(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    permanent = "- 永久条目：配置不允许改动 <!-- m:permanent;u=2026-12-30;v=agent -->"
+    filler = [f"- 填充条目 {index} " + "填" * 200 for index in range(25)]
+    before = "\n".join([permanent, *filler]) + "\n"
+    store.resident_path.write_text(before, encoding="utf-8")
+    _session(home, "s1", ["新事实"])
+    reply = json.dumps(
+        {"entries": [{"text": "所有旧条目都被删掉了", "lifespan": "durable"}]},
+        ensure_ascii=False,
+    )
+    report = asyncio.run(
+        Consolidator(learned, home=home, provider=_Provider(reply)).run()
+    )
+    assert report.incomplete and "permanent" in report.incomplete
+    assert not report.cursor_advanced and not report.compacted
+    assert store.resident_path.read_text(encoding="utf-8") == before
+
+
+def test_consolidator_capacity_refusal_compacts_and_retries_same_run(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    old_lines = [f"- 旧事实{index} " + "旧" * 170 for index in range(25)]
+    store.resident_path.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+    assert len(store.resident_path.read_text(encoding="utf-8")) < 4800
+    _session(home, "s1", ["新事实"])
+    candidates = json.dumps(
+        [
+            {"text": "甲" * 900, "target": "memory", "lifespan": "durable"},
+            {"text": "乙" * 900, "target": "memory", "lifespan": "durable"},
+        ],
+        ensure_ascii=False,
+    )
+    compacted = json.dumps(
+        {
+            "entries": [
+                {"text": "甲" * 900, "lifespan": "durable"},
+                {"text": "压缩后保留的旧事实", "lifespan": "durable"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+
+        async def complete(self, payload):
+            self.payloads.append(payload)
+            reply = candidates if len(self.payloads) == 1 else compacted
+            return ModelReply(text=reply)
+
+    provider = _Provider()
+    report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
+    assert report.compacted and report.compacted_before > report.compacted_after
+    assert report.written == 2 and report.failed == 0 and report.skipped_capacity == 0
+    assert report.cursor_advanced and not report.incomplete and report.calls == 2
+    assert provider.payloads[1]["system"] == CONSOLIDATOR_COMPACT_SYSTEM
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "甲" * 900 in text and "乙" * 900 in text
+    assert "压缩后保留的旧事实" in text
+
+
+def test_consolidator_compaction_retries_invalid_output_once(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    _full_resident(store)
+    _session(home, "s1", ["新事实"])
+    replies = [
+        "not json",
+        json.dumps(
+            {"entries": [{"text": "压缩后的短事实", "lifespan": "durable"}]},
+            ensure_ascii=False,
+        ),
+        "[]",
+    ]
+
+    class _SequenceProvider:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def complete(self, payload):
+            self.prompts.append(payload["messages"][0]["content"])
+            return ModelReply(text=replies[len(self.prompts) - 1])
+
+    provider = _SequenceProvider()
+    report = asyncio.run(
+        Consolidator(learned, home=home, provider=provider).run()
+    )
+    assert report.compacted and report.calls == 3
+    assert report.cursor_advanced and not report.incomplete
+    assert "未通过校验" in provider.prompts[1]
+    assert "压缩后的短事实" in store.resident_path.read_text(encoding="utf-8")
+
+
+def test_consolidator_compaction_aborts_if_resident_changes_during_call(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    _full_resident(store)
+    _session(home, "s1", ["新事实"])
+    compaction = json.dumps(
+        {"entries": [{"text": "压缩后的短事实", "lifespan": "durable"}]},
+        ensure_ascii=False,
+    )
+
+    class _RacingProvider:
+        async def complete(self, _payload):
+            await asyncio.to_thread(
+                store.remember, "并发写入的新事实", lifespan="durable"
+            )
+            return ModelReply(text=compaction)
+
+    report = asyncio.run(
+        Consolidator(learned, home=home, provider=_RacingProvider()).run()
+    )
+    assert report.incomplete and "压缩" in report.incomplete
+    assert not report.compacted and not report.cursor_advanced
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "并发写入的新事实" in text
+    assert "旧条目甲" in text and "压缩后的短事实" not in text
+
+
+def _seed_full_wiki(store: MemoryStore, topic: str) -> tuple[str, str]:
+    old_a = "旧条目甲：" + "甲" * 900
+    old_b = "旧条目乙：" + "乙" * 900
+    lines = [f"- {old_a}", f"- {old_b}"] + [
+        f"- 填充{index}：" + "填" * 850 for index in range(8)
+    ]
+    page = store.wiki_dir / f"{topic}.md"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return old_a, old_b
+
+
+def test_consolidator_capacity_failure_retries_without_advancing_cursor(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    _seed_full_wiki(store, "full")
+    before = (store.wiki_dir / "full.md").read_text(encoding="utf-8")
+    _session(home, "s1", ["新事实"])
+    provider = _Provider(
+        json.dumps([{"text": "丙" * 900, "target": "wiki", "topic": "full"}])
+    )
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
     assert report.failed == 1 and report.skipped_capacity == 1
     assert report.failed_units == 1 and not report.cursor_advanced
     assert "容量" in report.incomplete and "下轮" in report.incomplete
-    assert store.resident_path.read_text(encoding="utf-8") == before
-    assert "常驻记忆已用" in provider.prompts[0]
-    assert "合并" in provider.prompts[0] and "replaces" in provider.prompts[0]
+    assert (store.wiki_dir / "full.md").read_text(encoding="utf-8") == before
     assert "s1" not in load_cursor(home).consumed
 
 
@@ -250,14 +466,15 @@ def test_consolidator_capacity_retry_merges_entries_and_recovers(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     store = MemoryStore(learned)
-    old_a, old_b = _full_resident(store)
+    old_a, old_b = _seed_full_wiki(store, "full")
     _session(home, "s1", ["新事实"])
     replies = [
-        json.dumps([{"text": "新" * 500, "target": "memory"}]),
+        json.dumps([{"text": "丙" * 900, "target": "wiki", "topic": "full"}]),
         json.dumps([
             {
                 "text": "合并后的短事实：只保留一条偏好",
-                "target": "memory",
+                "target": "wiki",
+                "topic": "full",
                 "replaces": [old_a, old_b],
             }
         ]),
@@ -280,7 +497,7 @@ def test_consolidator_capacity_retry_merges_entries_and_recovers(tmp_path):
     second = asyncio.run(consolidator.run())
     assert second.written == 1 and second.failed == 0 and not second.incomplete
     assert second.cursor_advanced and not second.poisoned
-    text = store.resident_path.read_text(encoding="utf-8")
+    text = (store.wiki_dir / "full.md").read_text(encoding="utf-8")
     assert "合并后的短事实" in text
     assert old_a not in text and old_b not in text
     archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
@@ -288,18 +505,19 @@ def test_consolidator_capacity_retry_merges_entries_and_recovers(tmp_path):
     archive_text = archived[0].read_text(encoding="utf-8")
     assert "旧条目甲" in archive_text and "旧条目乙" in archive_text
     assert "s1" in load_cursor(home).consumed
-    # 重试提示里必须能看到两条旧条目与容量警告，模型才有机会给出合并 replaces
-    assert old_a in provider.prompts[1] and old_b in provider.prompts[1]
-    assert "常驻记忆已用" in provider.prompts[1]
+    # 重试提示里必须能看到现有 wiki 条目，模型才有机会给出合并 replaces
+    assert "现有 wiki 条目" in provider.prompts[1] and "full" in provider.prompts[1]
 
 
 def test_consolidator_capacity_poison_stages_after_max_attempts(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     store = MemoryStore(learned)
-    _full_resident(store)
+    _seed_full_wiki(store, "full")
     _session(home, "s1", ["新事实"])
-    provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
+    provider = _Provider(
+        json.dumps([{"text": "丙" * 900, "target": "wiki", "topic": "full"}])
+    )
     consolidator = Consolidator(
         learned, home=home, provider=provider, max_write_attempts=2
     )
@@ -313,7 +531,7 @@ def test_consolidator_capacity_poison_stages_after_max_attempts(tmp_path):
     assert len(poison) == 1
     payload = json.loads(poison[0].read_text(encoding="utf-8"))
     assert payload["kind"] == "write"
-    assert any("新" * 500 in candidate.get("text", "") for candidate in payload["candidates"])
+    assert any("丙" * 900 in candidate.get("text", "") for candidate in payload["candidates"])
     assert asyncio.run(consolidator.run()).no_input
 
 

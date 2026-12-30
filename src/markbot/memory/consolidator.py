@@ -60,6 +60,11 @@ PROMPT_CHARS = 12_000
 # 单次整理提示词总预算（含附加块）里给模型输出预留的比例，以及附加块上限比例
 PROMPT_OUTPUT_RESERVE_RATIO = 0.15
 PROMPT_AUX_BUDGET_RATIO = 0.65
+# 常驻记忆压缩轮：占用达到总容量的 80% 时自动整篇压缩，目标压到 75% 以内
+RESIDENT_COMPACT_TRIGGER_RATIO = 0.80
+RESIDENT_COMPACT_TARGET_RATIO = 0.75
+# 压缩输出不合格/超预算时最多再让模型重写一次，之后显式中止本轮
+COMPACT_MODEL_ATTEMPTS = 2
 PROMPT_MIN_BODY_CHARS = 120
 # 每个非空附加区块至少要能放下标题、一条内容和省略标记
 PROMPT_MIN_SECTION_CHARS = 300
@@ -81,7 +86,8 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
 - 进度播报、未确认的猜测、随时能查到的资料一律不要；
 - 同一事实只留一条；纠正旧事实时用 replaces 填旧表述，或给稳定 key 让同键旧条目被替换；
 - 输出前先对照「现有常驻记忆」与「现有 wiki 条目」：与其中某条讲的是同一件事时，
-  用 replaces 填该条原文（内容有更新就给出更新后的 text），不要再用另一种说法新增一条；
+  用 replaces 填该条原文中一段连续、逐字复制的片段（不要改写、翻译或总结；至少 15 字），
+  内容有更新就给出更新后的 text，不要再用另一种说法新增一条；一段命中多条就补长到唯一；
 - 合并多条旧条目为一条时，把 replaces 写成数组（如 ["旧条目1", "旧条目2"]），
   每条都要填旧条目原文；数组里任一条找不到会整体拒绝。合并后可缩短文本腾出容量；
 - 项目/领域细节写 target=wiki 并给 topic（小写英文短横线）；
@@ -95,6 +101,16 @@ CONSOLIDATOR_SYSTEM = """你是长期记忆整理器。只输出 JSON 数组，�
   技能时沿用该技能名；每轮最多提炼 3 条技能提案；
 - 同一主题不要同时写 wiki 和 skill：流程写 skill，纯事实写 wiki；
 - 宁缺毋滥：同一事实只留一条；没有可沉淀的新事实时输出 []。"""
+
+CONSOLIDATOR_COMPACT_SYSTEM = """你是长期记忆压缩器。只输出 JSON 对象，不要解释、不要 Markdown 代码块。
+格式：{"entries": [{"text": "...", "lifespan": "permanent|durable", "key": "..."}]}
+
+规则：
+- 输入是当前全部常驻记忆条目（条目开头方括号内是 lifespan 与可选 key）；
+- 必须保留所有仍然有效的事实、偏好、约束、路径、命令与注意事项，不得遗漏或编造新事实；
+- 合并重复或近义条目并缩短措辞，每条只讲一件事；
+- lifespan=permanent 的条目必须逐字保留 text 与 lifespan；
+- 只输出该 JSON 对象，总长度严格遵循用户消息里的预算说明。"""
 
 
 @dataclass(frozen=True)
@@ -146,6 +162,9 @@ class ConsolidateReport:
     calls: int = 0
     budget_exhausted: bool = False
     failed_units: int = 0
+    compacted: bool = False
+    compacted_before: int = 0
+    compacted_after: int = 0
     duration_ms: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,6 +186,9 @@ class ConsolidateReport:
             "calls": self.calls,
             "budget_exhausted": self.budget_exhausted,
             "failed_units": self.failed_units,
+            "compacted": self.compacted,
+            "compacted_before": self.compacted_before,
+            "compacted_after": self.compacted_after,
             "duration_ms": self.duration_ms,
         }
 
@@ -240,9 +262,23 @@ class Consolidator:
             return ConsolidateReport(no_input=True)
 
         report = ConsolidateReport(sessions=len(batches))
+        compact_error = await self._maybe_compact_resident(report, started)
+        if compact_error:
+            report.duration_ms = int((time.monotonic() - started) * 1000)
+            _logger.warning(
+                "记忆整理未完成 sessions=%d written=0 failed=0 calls=%d "
+                "reason=常驻记忆压缩失败: %s",
+                report.sessions,
+                report.calls,
+                compact_error,
+            )
+            report.incomplete = f"常驻记忆压缩失败: {compact_error}"
+            return report
         groups, all_units = self._prepare_groups(batches, cursor)
         try:
-            collected = await self._collect_candidates(batches, groups)
+            collected = await self._collect_candidates(
+                batches, groups, calls_used=report.calls, started=started
+            )
         except Exception as exc:  # noqa: BLE001 - 逐组已隔离，这里只剩意外错误
             report.duration_ms = int((time.monotonic() - started) * 1000)
             _logger.warning(
@@ -254,10 +290,37 @@ class Consolidator:
         report.calls = collected.calls
         report.budget_exhausted = collected.budget_hit
         write_failed_units: set[tuple[str, str]] = set()
+        retry_candidates: list[dict] = []
         if collected.candidates:
-            write_failed_units = self._write_candidates(
-                batches, collected.candidates, report
+            write_failed_units, retry_candidates = self._write_candidates(
+                batches, collected.candidates, report, defer_resident_capacity=True
             )
+        suffix_compaction_error = ""
+        if retry_candidates:
+            suffix_compaction_error = await self._maybe_compact_resident(
+                report, started, force=True
+            )
+            if suffix_compaction_error:
+                # 压缩失败时把本轮容量拒绝的候选按原语义结算为失败，不静默丢弃
+                for candidate in retry_candidates:
+                    report.skipped_capacity += 1
+                    report.failed += 1
+                    write_failed_units.update(_candidate_units(candidate))
+                _logger.warning(
+                    "记忆整理容量拒绝后压缩失败，候选仍保留分片待重试 count=%d reason=%s",
+                    len(retry_candidates),
+                    suffix_compaction_error,
+                )
+            else:
+                retry_failed, _ = self._write_candidates(
+                    batches,
+                    retry_candidates,
+                    report,
+                    defer_resident_capacity=False,
+                    snapshot=False,
+                    write_plan=False,
+                )
+                write_failed_units |= retry_failed
 
         parsed_units = set(collected.parsed_units)
         parse_failed_units = {
@@ -388,6 +451,8 @@ class Consolidator:
                 report.skipped_capacity,
                 ",".join(retry_sessions),
             )
+        if suffix_compaction_error:
+            parts.append(f"容量拒绝后常驻记忆压缩失败：{suffix_compaction_error}")
         if collected.budget_hit:
             parts.append(collected.budget_reason)
             pending_units = sum(
@@ -404,29 +469,148 @@ class Consolidator:
             return report
         _logger.info(
             "记忆整理完成 sessions=%d written=%d skipped=%d skipped_dup=%d "
-            "skipped_capacity=%d rejected_invalid=%d calls=%d duration_ms=%d",
+            "skipped_capacity=%d rejected_invalid=%d calls=%d compacted=%s "
+            "compact_chars=%d->%d duration_ms=%d",
             report.sessions, report.written, report.skipped, report.skipped_dup,
             report.skipped_capacity, report.rejected_invalid, report.calls,
+            report.compacted, report.compacted_before, report.compacted_after,
             report.duration_ms,
         )
         return report
+
+    async def _maybe_compact_resident(
+        self, report: ConsolidateReport, started: float, *, force: bool = False
+    ) -> str:
+        """常驻记忆接近容量上限时做一次整篇压缩；返回空串表示成功或无需压缩。"""
+        try:
+            old_text = self.store.resident_path.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        used = len(old_text)
+        trigger = int(RESIDENT_LIMIT * RESIDENT_COMPACT_TRIGGER_RATIO)
+        if not force and used < trigger:
+            return ""
+        items = self._resident_entries_for_compaction()
+        if not items:
+            return ""
+        target = int(RESIDENT_LIMIT * RESIDENT_COMPACT_TARGET_RATIO)
+        # 提示词按更紧的目标要求模型，但落盘最多接受到触发阈值以下即可：
+        # 单条事实上限 1000 字符，若本轮仍有容量拒绝则占用必高于 5000，
+        # 下一轮仍会再次触发压缩；接受略高于目标的结果可避免因元数据估算偏差卡死。
+        accept_limit = max(target, trigger - 1)
+        prompt = self._compact_prompt(items, used, target)
+        last_error = ""
+        for attempt in range(1, COMPACT_MODEL_ATTEMPTS + 1):
+            budget_reason = self._budget_reason(report.calls, started)
+            if budget_reason:
+                if attempt == 1:
+                    return f"需要压缩常驻记忆（{used}/{RESIDENT_LIMIT} 字符）但{budget_reason}"
+                return last_error or budget_reason
+            report.calls += 1
+            try:
+                reply = await self.provider.complete(
+                    {
+                        "system": CONSOLIDATOR_COMPACT_SYSTEM,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - 压缩失败必须显式暴露
+                _logger.warning(
+                    "记忆整理压缩模型调用失败 attempt=%d used=%d error=%s",
+                    attempt,
+                    used,
+                    exc,
+                )
+                return f"模型调用失败: {exc}"
+            raw = getattr(reply, "text", "") or ""
+            entries = _parse_compaction_entries(raw)
+            if entries is None:
+                last_error = "压缩输出不是合法 JSON 对象或包含无效条目"
+            else:
+                permanent_error = _permanent_entries_error(items, entries)
+                if permanent_error:
+                    last_error = permanent_error
+                else:
+                    try:
+                        with self._apply_guard(), learned_write_lock(self.store.root):
+                            try:
+                                current = self.store.resident_path.read_text(
+                                    encoding="utf-8"
+                                )
+                            except OSError as exc:
+                                return f"压缩前读取常驻记忆失败: {exc}"
+                            if current != old_text:
+                                _logger.warning(
+                                    "记忆整理压缩期间常驻记忆已变化，放弃本次压缩 used=%d",
+                                    used,
+                                )
+                                return "常驻记忆在压缩期间已变化"
+                            try:
+                                self._snapshot()
+                            except (OSError, ValueError) as exc:
+                                _logger.warning("记忆快照失败，取消压缩 error=%s", exc)
+                                return f"压缩前快照失败: {exc}"
+                            receipt = self.store.compact_resident(
+                                entries, limit=accept_limit, verified_by="consolidator"
+                            )
+                    except Exception as exc:  # noqa: BLE001 - 压缩失败显式中止本轮
+                        _logger.warning(
+                            "记忆整理压缩异常 attempt=%d used=%d error=%s",
+                            attempt,
+                            used,
+                            exc,
+                        )
+                        return f"压缩异常: {exc}"
+                    if receipt.ok:
+                        report.compacted = True
+                        report.compacted_before = used
+                        report.compacted_after = receipt.chars
+                        if receipt.path and receipt.path not in report.changed:
+                            report.changed.append(receipt.path)
+                        _logger.info(
+                            "记忆整理常驻压缩 chars=%d→%d removed=%d limit=%d attempts=%d",
+                            used,
+                            receipt.chars,
+                            len(receipt.removed),
+                            accept_limit,
+                            attempt,
+                        )
+                        return ""
+                    last_error = receipt.message or "压缩被拒绝"
+            _logger.warning(
+                "记忆整理压缩未通过校验 attempt=%d used=%d reason=%s",
+                attempt,
+                used,
+                last_error,
+            )
+            if attempt < COMPACT_MODEL_ATTEMPTS:
+                prompt = self._compact_retry_prompt(prompt, raw, last_error)
+        return last_error or "压缩失败"
 
     def _write_candidates(
         self,
         batches: list[SessionBatch],
         candidates: list[dict],
         report: ConsolidateReport,
-    ) -> set[tuple[str, str]]:
-        """逐条写候选并分类结果；返回落入可重试写入失败的分片。"""
+        *,
+        defer_resident_capacity: bool = False,
+        snapshot: bool = True,
+        write_plan: bool = True,
+    ) -> tuple[set[tuple[str, str]], list[dict]]:
+        """逐条写候选并分类结果；返回（可重试失败分片，待压缩后重试的常驻候选）。"""
         # 模型调用不占锁；只有落盘阶段与聊天串行，并与其它进程的学习层写入互斥
         with self._apply_guard(), learned_write_lock(self.store.root):
-            try:
-                self._snapshot()
-            except (OSError, ValueError) as exc:
-                # 快照只是审计副本；失败不能拖累逐条写入
-                _logger.warning("记忆快照失败，继续逐条写入 error=%s", exc)
-            self._write_plan(batches, candidates)
+            if snapshot:
+                try:
+                    self._snapshot()
+                except (OSError, ValueError) as exc:
+                    # 快照只是审计副本；失败不能拖累逐条写入
+                    _logger.warning("记忆快照失败，继续逐条写入 error=%s", exc)
+            if write_plan:
+                self._write_plan(batches, candidates)
             failed_units: set[tuple[str, str]] = set()
+            retry_candidates: list[dict] = []
             seen: set[tuple[str, str, str]] = set()
             skill_proposals = 0
             accepted = 0
@@ -509,6 +693,15 @@ class Consolidator:
                     continue
                 if not receipt.ok:
                     if _is_capacity_refusal(receipt.message):
+                        if defer_resident_capacity and receipt.path == RESIDENT_REL:
+                            # 常驻容量拒绝先不结算失败：本轮压缩后可立即重试，避免无谓消耗重试次数
+                            retry_candidates.append(candidate)
+                            _logger.warning(
+                                "记忆整理容量不足，准备压缩常驻记忆后重试 path=%s reason=%s",
+                                receipt.path or "-",
+                                receipt.message,
+                            )
+                            continue
                         # 容量不足不能靠跳过隐藏：该候选没有落盘，对应分片不能结算，
                         # 留待下一轮（模型已看到容量提示）用 replaces 合并/压缩或改写 wiki。
                         report.skipped_capacity += 1
@@ -541,7 +734,7 @@ class Consolidator:
                 else:
                     report.skipped_dup += 1
                     report.skipped += 1
-            return failed_units
+            return failed_units, retry_candidates
 
     def _units_for_batch(
         self, batch: SessionBatch, limit: int
@@ -614,13 +807,19 @@ class Consolidator:
         )
 
     async def _collect_candidates(
-        self, batches: list[SessionBatch], groups: list[list[_Unit]]
+        self,
+        batches: list[SessionBatch],
+        groups: list[list[_Unit]],
+        *,
+        calls_used: int = 0,
+        started: float | None = None,
     ) -> _Collected:
         """逐组调用模型并汇总候选；单组失败不再中断其它组，单轮调用受预算限制。"""
         collected = _Collected()
+        collected.calls = max(0, int(calls_used))
         total_budget = self._total_prompt_budget()
         aux_text = self._aux_prompt_text(self._aux_budget(total_budget))
-        started = time.monotonic()
+        started = time.monotonic() if started is None else started
         for group in groups:
             if not group:
                 continue
@@ -1155,7 +1354,8 @@ class Consolidator:
             return ""
         used, limit = self._resident_usage()
         header = (
-            "### 现有常驻记忆（与其中某条是同一事实时用 replaces 填该条原文，不要再新增一条"
+            "### 现有常驻记忆（与其中某条是同一事实时用 replaces 逐字复制该条的一段"
+            "连续原文，不要再新增一条"
         )
         if used:
             header += f"；当前 {used}/{limit} 字符"
@@ -1174,6 +1374,52 @@ class Consolidator:
                 "- …（常驻记忆共 {total} 条，仅展示 {kept} 条，另有 {omitted} 条"
                 "因提示词预算未展示；禁止臆测未展示条目）"
             ),
+        )
+
+    def _resident_entries_for_compaction(self) -> list[tuple[str, dict]]:
+        """现有常驻记忆的正文与元数据，供压缩轮输入。"""
+        try:
+            text = self.store.resident_path.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        entries: list[tuple[str, dict]] = []
+        for line in text.splitlines():
+            if not line.lstrip().startswith("- "):
+                continue
+            body, meta = split_meta(line)
+            body = body.lstrip("-*+ ").strip()
+            if body:
+                entries.append((body, meta))
+        return entries
+
+    def _compact_prompt(
+        self, items: list[tuple[str, dict]], used: int, target: int
+    ) -> str:
+        lines: list[str] = []
+        for body, meta in items:
+            lifespan = str(meta.get("lifespan") or "durable")
+            key = str(meta.get("key") or "").strip()
+            tag = lifespan + (f";k={key}" if key else "")
+            lines.append(f"- [{tag}] {body}")
+        return (
+            f"当前常驻记忆共 {len(items)} 条、{used}/{RESIDENT_LIMIT} 字符。"
+            f'请把全部条目压缩重写为 JSON 对象 {{"entries": [...]}}，写入常驻记忆后的最终总长度必须不超过 '
+            f"{target} 字符（系统会为每条额外附加约 60-80 字符元数据，请按"
+            f"「正文总长 + 70×条数 ≤ {target}」控制；必要时合并相近条目并把细节浓缩成一句）。\n"
+            "要求：保留所有仍然有效的偏好、事实、约束、路径、命令和注意事项；"
+            "不得删除有效信息或编造新事实；合并重复/近义条目；"
+            "lifespan=permanent 的条目必须逐字保留 text 与 lifespan。\n\n"
+            "当前条目：\n" + "\n".join(lines)
+        )
+
+    @staticmethod
+    def _compact_retry_prompt(prompt: str, raw: str, reason: str) -> str:
+        snippet = raw[:MAX_REPAIR_OUTPUT_CHARS].replace("</previous_output>", "")
+        return (
+            prompt
+            + f"\n\n上次压缩输出未通过校验（{reason}）。请重新输出严格符合要求的 JSON 对象"
+            ' {"entries":[...]}：保留全部仍然有效的事实与 permanent 条目，并继续压缩得更短'
+            f"（合并条目或缩短措辞）。\n<previous_output>\n{snippet}\n</previous_output>"
         )
 
     def _stale_block(self, budget: int) -> str:
@@ -1719,6 +1965,69 @@ def _parse_candidates(text: str) -> list[dict] | None:
         _logger.warning("记忆整理候选全部无效 count=%d，游标未推进", len(data))
         return None
     return out
+
+
+def _parse_compaction_entries(text: str) -> list[dict] | None:
+    """严格解析压缩轮输出：整组无效就拒绝，绝不逐条跳过导致静默丢条目。"""
+    raw = str(text or "").strip().lstrip("\ufeff")
+    if not raw:
+        return None
+    blocks = [raw, *(match.group(1).strip() for match in _FENCED_BLOCK.finditer(raw))]
+    data: Any = None
+    for block in blocks:
+        if not block:
+            continue
+        for candidate in (block, _strip_trailing_commas(block)):
+            try:
+                parsed = json.loads(candidate)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("entries"), list):
+                data = parsed["entries"]
+                break
+        if data is not None:
+            break
+    if not isinstance(data, list) or not data:
+        return None
+    entries: list[dict] = []
+    for item in data:
+        if isinstance(item, str):
+            fact = " ".join(item.split())
+            lifespan = ""
+            key = ""
+        elif isinstance(item, dict):
+            fact = " ".join(str(item.get("text") or "").split())
+            lifespan = str(item.get("lifespan") or "").strip().lower()
+            key = " ".join(str(item.get("key") or "").split())
+        else:
+            return None
+        if not fact:
+            return None
+        if lifespan and lifespan not in {"permanent", "durable"}:
+            return None
+        entries.append({"text": fact, "lifespan": lifespan, "key": key})
+    return entries or None
+
+
+def _permanent_entries_error(
+    old_items: list[tuple[str, dict]], entries: list[dict]
+) -> str:
+    old_permanent = [
+        " ".join(body.split())
+        for body, meta in old_items
+        if str(meta.get("lifespan") or "") == "permanent"
+    ]
+    if not old_permanent:
+        return ""
+    new_permanent = [
+        " ".join(str(entry.get("text") or "").split())
+        for entry in entries
+        if str(entry.get("lifespan") or "") == "permanent"
+    ]
+    missing = sum(1 for text in old_permanent if text not in new_permanent)
+    if missing:
+        return f"{missing} 条 permanent 条目未被逐字保留"
+    return ""
 
 
 def _as_int(value: Any) -> int:

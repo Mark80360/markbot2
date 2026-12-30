@@ -161,7 +161,8 @@ def test_prompt_total_budget_counts_aux_and_reserves_output(tmp_path):
     learned = home / "learned"
     store = MemoryStore(learned)
     store.resident_path.parent.mkdir(parents=True, exist_ok=True)
-    long_lines = "\n".join(f"- resident fact {index} " + "r" * 90 for index in range(80))
+    # 保持在自动压缩阈值（4800 字符）以下，单独测试提示词预算与截断行为
+    long_lines = "\n".join(f"- resident fact {index} " + "r" * 90 for index in range(40))
     store.resident_path.write_text(long_lines + "\n", encoding="utf-8")
     for index in range(8):
         store.remember(
