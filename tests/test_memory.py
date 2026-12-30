@@ -44,6 +44,67 @@ def test_remember_writes_and_verifies(tmp_path):
     assert "回复用英文" in text and "回复用中文" not in text
 
 
+def test_remember_replaces_multiple_entries_atomically_and_archives(tmp_path):
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    store.remember("偏好：喜欢红茶")
+    store.remember("偏好：每天喝咖啡")
+    before = store.resident_path.read_text(encoding="utf-8")
+
+    # 数组里任一条找不到就整体拒绝，不能只删一半
+    missing = store.remember(
+        "偏好：只喝无咖啡因茶", replaces=["喜欢红茶", "根本不存在的条目"]
+    )
+    assert not missing.ok and "未找到要替换的旧内容" in missing.message
+    assert store.resident_path.read_text(encoding="utf-8") == before
+
+    ambiguous = store.remember("偏好：只喝无咖啡因茶", replaces=["喜欢红茶", "偏好"])
+    assert not ambiguous.ok and "多处命中" in ambiguous.message
+    assert store.resident_path.read_text(encoding="utf-8") == before
+
+    merged = store.remember(
+        "偏好：只喝无咖啡因茶", replaces=["喜欢红茶", "每天喝咖啡"]
+    )
+    assert merged.ok and merged.changed and merged.verified
+    assert len(merged.removed) == 2
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "偏好：只喝无咖啡因茶" in text
+    assert "喜欢红茶" not in text and "每天喝咖啡" not in text
+    archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
+    assert len(archived) == 1
+    archive_text = archived[0].read_text(encoding="utf-8")
+    assert "喜欢红茶" in archive_text and "每天喝咖啡" in archive_text
+
+
+def test_remember_replaces_multiple_wiki_entries(tmp_path):
+    learned = tmp_path / "learned"
+    store = MemoryStore(learned)
+    store.remember("知识甲：蓝绿发布", target="wiki", topic="deploy")
+    store.remember("知识乙：回滚用快照", target="wiki", topic="deploy")
+    merged = store.remember(
+        "知识：蓝绿发布并保留回滚快照",
+        target="wiki",
+        topic="deploy",
+        replaces=["蓝绿发布", "回滚用快照"],
+    )
+    assert merged.ok and merged.changed and merged.verified and len(merged.removed) == 2
+    page = (learned / "memory" / "wiki" / "deploy.md").read_text(encoding="utf-8")
+    assert "蓝绿发布并保留回滚快照" in page
+    assert "知识甲" not in page and "知识乙" not in page
+    archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
+    assert len(archived) == 1
+    archive_text = archived[0].read_text(encoding="utf-8")
+    assert "知识甲：蓝绿发布" in archive_text and "知识乙：回滚用快照" in archive_text
+
+
+def test_kernel_context_shares_schema_sections():
+    from markbot.kernel import context
+    from markbot.schema import sections
+
+    assert context.Section is sections.Section
+    assert context.compose_sections is sections.compose_sections
+
+
 def test_remember_refuses_secret_and_oversize(tmp_path):
     learned = tmp_path / "learned"
     store = MemoryStore(learned)
@@ -455,6 +516,73 @@ def test_consolidator_prompt_lists_stale_entries(tmp_path):
         [SessionBatch("sess_A", 2, 0)]
     )
     assert "待复核条目" in prompt and "飞书接口为 v1" in prompt
+
+
+def _seed_large_memory_prompt(store: MemoryStore, learned: Path) -> list[str]:
+    past = date.today() - timedelta(days=200)
+    resident = [f"- 常驻条目 {index} " + "居" * 60 for index in range(30)]
+    stale = [
+        "- " + annotate(f"复核条目 {index} 已过期待确认", "durable", now=past)
+        for index in range(30)
+    ]
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    store.resident_path.write_text(
+        "\n".join(resident + stale) + "\n", encoding="utf-8"
+    )
+    for index in range(30):
+        skill = learned / "skills" / f"flow-{index}" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(
+            f"---\nname: flow-{index}\ndescription: 流程描述{index} " + "技" * 80 + "\n---\n",
+            encoding="utf-8",
+        )
+    for index in range(20):
+        store.remember(
+            f"wiki 知识 {index} " + "知" * 80,
+            target="wiki",
+            topic=f"topic-{index}",
+            lifespan="durable",
+        )
+    return [line[2:] for line in resident] + [
+        f"复核条目 {index} 已过期待确认" for index in range(30)
+    ]
+
+
+def test_consolidator_aux_prompt_bounds_sections_without_silent_drops(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    _seed_large_memory_prompt(store, learned)
+    consolidator = Consolidator(learned, home=home, provider=_StaticProvider("[]"))
+    aux = consolidator._aux_prompt_text(1200)
+    assert len(aux) <= 1200
+    for heading in ("现有常驻记忆", "已有技能", "现有 wiki 条目", "待复核条目"):
+        assert heading in aux
+    assert "本轮省略" not in aux  # 每个非空区块都要露脸，不能整段消失
+    assert "常驻记忆共" in aux and "待复核条目共" in aux and "wiki 条目共" in aux
+    assert "未展示" in aux and "另有" in aux
+
+
+def test_consolidator_prompt_shows_all_resident_and_every_section(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    expected = _seed_large_memory_prompt(store, learned)
+    consolidator = Consolidator(learned, home=home, provider=_StaticProvider("[]"))
+    prompt = consolidator._prompt([])
+    assert len(prompt) <= consolidator._total_prompt_budget()
+    for heading in ("现有常驻记忆", "已有技能", "现有 wiki 条目", "待复核条目"):
+        assert heading in prompt
+    # 常驻与待复核条目在默认预算下应完整展示，不能被静默截掉
+    for item in expected:
+        assert item in prompt
+    assert "常驻记忆共" not in prompt and "待复核条目共" not in prompt
+    assert "wiki 知识 0" in prompt and "flow-0" in prompt
+    assert "本轮省略" not in prompt
+
+    truncated = consolidator._prompt([], blocks=["甲" * 20_000])
+    assert len(truncated) <= consolidator._total_prompt_budget()
+    assert "会话摘录超出本次提示词预算，已截断" in truncated
 
 
 def test_restore_snapshot_previews_before_writing(tmp_path):

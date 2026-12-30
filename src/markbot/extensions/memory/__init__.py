@@ -43,7 +43,10 @@ class RememberIn(BaseModel):
         description="memory=常驻记忆；wiki=按需知识页；skill=可复用流程（需 steps）",
     )
     topic: str = Field(default="", description="wiki 页名或技能名（target!=memory 时必填）")
-    replaces: str = Field(default="", description="要替换掉的旧表述；留空表示新增")
+    replaces: str | list[str] = Field(
+        default="",
+        description="要替换掉的旧表述（可传数组一次合并多条旧条目）；留空表示新增",
+    )
     key: str = Field(
         default="",
         description="冲突键（如 pref.reply_language）；同键旧条目会被自动替换",
@@ -193,9 +196,14 @@ def setup(api: ExtensionAPI) -> None:
             )
         )
         if replace_existing and not _unrestricted(ctx):
+            target_desc = (
+                "、".join(args.replaces)
+                if isinstance(args.replaces, list)
+                else (args.replaces or args.topic)
+            )
             approved = await ctx.confirm(
                 "更新长期记忆",
-                f"将替换包含「{args.replaces or args.topic}」的旧内容为：\n{args.text[:200]}",
+                f"将替换包含「{target_desc}」的旧内容为：\n{args.text[:200]}",
             )
             if not approved:
                 _audit(ctx, "INFO", "记忆替换被取消", path=args.target)

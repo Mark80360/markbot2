@@ -205,6 +205,24 @@ def _normalize(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def _normalize_replaces(replaces: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """把 ``replaces`` 规范成去重后的旧内容片段列表；兼容单字符串与数组。"""
+    if isinstance(replaces, str):
+        raw = [replaces]
+    elif isinstance(replaces, (list, tuple)):
+        raw = [str(item) for item in replaces if item is not None]
+    elif replaces is None:
+        raw = []
+    else:
+        raw = [str(replaces)]
+    out: list[str] = []
+    for item in raw:
+        needle = _normalize(item)
+        if needle and needle not in out:
+            out.append(needle)
+    return out
+
+
 def _is_bullet(line: str) -> bool:
     return line.lstrip().startswith(("- ", "* ", "+ "))
 
@@ -276,7 +294,7 @@ def _atomic_write(path: Path, text: str) -> None:
     atomic_write_text(path, text)
 
 
-_PUNCT = re.compile(r"[\s，。；：、,.;:!?！？（）()\[\]【】\"'“”‘’·-]+")
+_PUNCT = re.compile(r"[\s，。；：、,.;:!?！？（）()\[\]【】\"'“”‘’·…-]+")
 # 包含关系去重的最短长度：太短的片段（「中文」）容易误判
 DEDUP_MIN_CHARS = 8
 # replaces 模糊匹配：最短比较长度与相似度阈值。太短的条目（「用户偏好：回复用中文」）
@@ -403,7 +421,7 @@ def _find_conflicts(lines: list[str], fact: str) -> list[tuple[int, str]]:
 def _merge_lines(
     lines: list[str],
     fact: str,
-    replaces: str,
+    replaces: str | list[str] | tuple[str, ...],
     lifespan: str = "durable",
     *,
     key: str = "",
@@ -411,39 +429,61 @@ def _merge_lines(
     sources: tuple[str, ...] | list[str] = (),
     project_rev: str = "",
     strict_replace: bool = True,
-) -> tuple[list[str], list[str], str, str, list[str]]:
+) -> tuple[list[str], list[str], str | list[str], str, list[str]]:
     """把一条事实并入行列表。
 
     返回 ``(新行, 被替换的旧行, needle, state, conflicts)``，state 为
     ``appended`` / ``replaced`` / ``same`` / ``missing`` / ``ambiguous``。
-    ``replaces`` 按正文片段定位（容忍标点差异与重述）；``key`` 按元数据冲突键定位。
-    ``strict_replace=False`` 时 ``replaces`` 未命中不再报错，按普通追加处理，
-    避免离线整理因为一条对不上就整批回滚。
+    ``replaces`` 可以是单个字符串或字符串数组（数组用于把多条旧条目合并成一条，
+    每条都必须唯一命中，任一条缺失或模糊即拒绝，避免只删一半）；``key`` 按元数据
+    冲突键定位。``strict_replace=False`` 时 ``replaces`` 未命中不再报错，按普通
+    追加处理，避免离线整理因为一条对不上就整批回滚。
     """
-    needle = _normalize(replaces)
+    needles = _normalize_replaces(replaces)
     entry = f"- {annotate(fact, lifespan, key=key, verified_by=verified_by,
                           sources=sources, project_rev=project_rev)}"
-    hits, needle, locate_state = _locate_replace(lines, needle)
-    if locate_state == "ambiguous":
-        return lines, [], needle, "ambiguous", []
-    if not hits and key:
+    hit_indices: list[int] = []
+    verify: list[str] = []
+    missing = False
+    for needle in needles:
+        hits, matched, locate_state = _locate_replace(lines, needle)
+        if locate_state == "ambiguous":
+            return lines, [], matched or needle, "ambiguous", []
+        if not hits:
+            missing = True
+            continue
+        for index in hits:
+            if index not in hit_indices:
+                hit_indices.append(index)
+        if matched and matched not in verify:
+            verify.append(matched)
+    needle_check: str | list[str] = (
+        verify[0] if len(verify) == 1 else verify
+    )
+    if missing:
+        if strict_replace:
+            return lines, [], needle_check, "missing", []
+        # 宽松模式不做部分替换，退回普通追加；避免只删掉数组里命中的那部分
+        hit_indices = []
+        verify = []
+        needle_check = ""
+    if not hit_indices and key:
         key_hits = [
             index
             for index, line in enumerate(lines)
             if _is_bullet(line) and split_meta(line.strip())[1].get("key") == key
         ]
         if len(key_hits) > 1:
-            return lines, [], needle, "ambiguous", []
+            return lines, [], needle_check, "ambiguous", []
         if key_hits:
-            hits, needle = key_hits, ""
-    if not hits and needle and strict_replace:
-        return lines, [], needle, "missing", []
-    if hits:
-        removed = [_clean_line(lines[index]) for index in hits]
-        dropped = set(hits)
+            hit_indices, needle_check = key_hits, ""
+    if hit_indices:
+        unique_hits = sorted(set(hit_indices))
+        removed = [_clean_line(lines[index]) for index in unique_hits]
+        dropped = set(unique_hits)
         kept = [line for index, line in enumerate(lines) if index not in dropped]
-        kept.insert(min(hits[0], len(kept)), entry)
-        return kept, removed, needle, "replaced", []
+        kept.insert(min(unique_hits[0], len(kept)), entry)
+        return kept, removed, needle_check, "replaced", []
     if any(_clean_line(line) == fact for line in lines):
         return lines, [], "", "same", []
     # 内容去重（ADR 0009）：规范化后相同、或新旧一方完整包含另一方时不重复追加。
@@ -1063,7 +1103,7 @@ class MemoryStore:
         *,
         target: str = "memory",
         topic: str = "",
-        replaces: str = "",
+        replaces: str | list[str] | tuple[str, ...] = "",
         lifespan: str = "durable",
         key: str = "",
         verified_by: str = "agent",
@@ -1117,7 +1157,11 @@ class MemoryStore:
         return self._remember_resident(fact, replaces, origin, session_id)
 
     def _remember_resident(
-        self, fact: str, replaces: str, origin: dict, session_id: str
+        self,
+        fact: str,
+        replaces: str | list[str] | tuple[str, ...],
+        origin: dict,
+        session_id: str,
     ) -> Receipt:
         path = self.resident_path
         if not allowed_path(RESIDENT_REL):
@@ -1167,8 +1211,14 @@ class MemoryStore:
             )
 
     def _remember_wiki(
-        self, fact: str, topic: str, replaces: str, origin: dict, session_id: str,
-        *, summary: str = "",
+        self,
+        fact: str,
+        topic: str,
+        replaces: str | list[str] | tuple[str, ...],
+        origin: dict,
+        session_id: str,
+        *,
+        summary: str = "",
     ) -> Receipt:
         lifespan = origin["lifespan"]
         group, entity, slug = parse_entity_topic(topic)
@@ -1319,7 +1369,7 @@ class MemoryStore:
         new_text: str,
         *,
         fact: str,
-        needle: str,
+        needle: str | list[str],
         key: str = "",
         limit: int,
         removed: list[str],
@@ -2462,7 +2512,12 @@ class MemoryStore:
         _logger.info("记忆归档 path=%s removed=%d", rel, len(bodies))
 
     @staticmethod
-    def _page_ok(path: Path, fact: str, needle: str = "", key: str = "") -> bool:
+    def _page_ok(
+        path: Path,
+        fact: str,
+        needle: str | list[str] | tuple[str, ...] = "",
+        key: str = "",
+    ) -> bool:
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -2470,8 +2525,13 @@ class MemoryStore:
         bodies = [_clean_line(line) for line in lines if _is_bullet(line)]
         if fact not in bodies:
             return False
-        if needle:
-            return all(body == fact for body in bodies if needle in body)
+        needles = _normalize_replaces(needle)
+        if needles:
+            return all(
+                body == fact
+                for body in bodies
+                if any(item in body for item in needles)
+            )
         if key:
             keyed = [
                 body

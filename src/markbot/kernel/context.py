@@ -11,7 +11,6 @@ import logging
 import platform
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -24,6 +23,7 @@ from markbot.kernel.runtime_view import (
     MINIMAL_SYSTEM_PROMPT,
     RuntimeView,
 )
+from markbot.schema.sections import Section, compose_sections
 
 _logger = logging.getLogger("markbot.context")
 
@@ -57,16 +57,6 @@ def providers_from_runtime(runtime: Any) -> list[ContextProvider]:
         if provider is not None:
             out.append(provider)
     return out
-
-
-@dataclass
-class Section:
-    name: str
-    text: str
-    priority: int
-    hard: bool = False
-    cap: int | None = None
-    allow_partial: bool = False
 
 
 _SHELL_NOTES = {
@@ -358,35 +348,6 @@ def dedupe_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def compose_sections(sections: list[Section], budget: int) -> str:
-    fixed = [section for section in sections if section.hard]
-    rest = sorted(
-        (section for section in sections if not section.hard),
-        key=lambda section: section.priority,
-        reverse=True,
-    )
-    kept = [section.text.strip() for section in fixed if section.text.strip()]
-    remaining = budget - sum(len(text) for text in kept)
-    dropped: list[str] = []
-    for section in rest:
-        text = section.text.strip()
-        if not text:
-            continue
-        if section.cap is not None:
-            text = text[: section.cap]
-        if len(text) <= remaining:
-            kept.append(text)
-            remaining -= len(text)
-        elif section.allow_partial and remaining >= 50:
-            kept.append(text[:remaining] + f"\n[… 已省略，完整内容见 {section.name}]")
-            remaining = 0
-        else:
-            dropped.append(section.name)
-    if dropped:
-        kept.append(f"[本轮省略：{'、'.join(dropped)}]")
-    return "\n\n".join(kept)
-
-
 class ContextBuilder:
     def __init__(
         self,
@@ -655,7 +616,9 @@ __all__ = [
     "ContextBuilder",
     "ContextProvider",
     "ContextProviderFactory",
+    "Section",
     "artifacts_dir",
+    "compose_sections",
     "dedupe_reads",
     "dedupe_tool_results",
     "environment_block",

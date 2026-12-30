@@ -12,11 +12,13 @@ from markbot.kernel.providers.base import ModelReply
 from markbot.memory import provider as provider_module
 from markbot.memory.consolidator import (
     Consolidator,
+    _is_capacity_refusal,
+    _is_invalid_refusal,
     list_memory_snapshots,
     restore_memory_snapshot,
 )
 from markbot.memory.consolidator import restore_snapshot as restore_memory_alias
-from markbot.memory.journal import Journal
+from markbot.memory.journal import Journal, load_cursor
 from markbot.memory.provider import MemoryProvider
 from markbot.memory.store import MemoryStore
 from markbot.optimizer.evals import Check, EvalCase, EvalSuite, Score, load_cases, score_case
@@ -214,20 +216,129 @@ def test_consolidator_over_limit_or_all_invalid_keeps_cursor(tmp_path, reply):
     assert not (home / "memory" / "cursor.json").exists()
 
 
-def test_consolidator_capacity_failure_keeps_cursor_and_rolls_back(tmp_path):
+def _full_resident(store: MemoryStore) -> tuple[str, str]:
+    """写入接近 6000 上限的两条可合并旧条目 + 一条填充，返回两条旧条目原文。"""
+    old_a = "旧条目甲：" + "甲" * 1000
+    old_b = "旧条目乙：" + "乙" * 1000
+    filler = "填充条目：" + "填" * 3600
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    store.resident_path.write_text(
+        f"- {old_a}\n- {old_b}\n- {filler}\n", encoding="utf-8"
+    )
+    return old_a, old_b
+
+
+def test_consolidator_capacity_failure_retries_without_advancing_cursor(tmp_path):
     home = tmp_path / "home"
     learned = home / "learned"
     store = MemoryStore(learned)
-    # 种子直写文件：5803 字单条事实会被 remember 的单条上限（1000）拒绝，
-    # 这里要的是「常驻记忆已接近 6000 容量上限」的既有状态
-    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
-    store.resident_path.write_text("- 旧事实" + "长" * 5800 + "\n", encoding="utf-8")
+    _full_resident(store)
+    before = store.resident_path.read_text(encoding="utf-8")
     _session(home, "s1", ["新事实"])
     provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
     report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
-    assert report.failed == 0 and report.skipped_capacity == 1
-    assert report.cursor_advanced
-    assert "新" * 500 not in store.resident_path.read_text(encoding="utf-8")
+    assert report.failed == 1 and report.skipped_capacity == 1
+    assert report.failed_units == 1 and not report.cursor_advanced
+    assert "容量" in report.incomplete and "下轮" in report.incomplete
+    assert store.resident_path.read_text(encoding="utf-8") == before
+    assert "常驻记忆已用" in provider.prompts[0]
+    assert "合并" in provider.prompts[0] and "replaces" in provider.prompts[0]
+    assert "s1" not in load_cursor(home).consumed
+
+
+def test_consolidator_capacity_retry_merges_entries_and_recovers(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    old_a, old_b = _full_resident(store)
+    _session(home, "s1", ["新事实"])
+    replies = [
+        json.dumps([{"text": "新" * 500, "target": "memory"}]),
+        json.dumps([
+            {
+                "text": "合并后的短事实：只保留一条偏好",
+                "target": "memory",
+                "replaces": [old_a, old_b],
+            }
+        ]),
+    ]
+
+    class _SequenceProvider:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def complete(self, payload):
+            self.prompts.append(payload["messages"][0]["content"])
+            return ModelReply(text=replies[len(self.prompts) - 1])
+
+    provider = _SequenceProvider()
+    consolidator = Consolidator(learned, home=home, provider=provider)
+    first = asyncio.run(consolidator.run())
+    assert first.failed == 1 and first.skipped_capacity == 1
+    assert not first.cursor_advanced and not first.poisoned
+
+    second = asyncio.run(consolidator.run())
+    assert second.written == 1 and second.failed == 0 and not second.incomplete
+    assert second.cursor_advanced and not second.poisoned
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "合并后的短事实" in text
+    assert old_a not in text and old_b not in text
+    archived = list((learned / "memory" / "wiki" / "archive").glob("superseded-*.md"))
+    assert len(archived) == 1
+    archive_text = archived[0].read_text(encoding="utf-8")
+    assert "旧条目甲" in archive_text and "旧条目乙" in archive_text
+    assert "s1" in load_cursor(home).consumed
+    # 重试提示里必须能看到两条旧条目与容量警告，模型才有机会给出合并 replaces
+    assert old_a in provider.prompts[1] and old_b in provider.prompts[1]
+    assert "常驻记忆已用" in provider.prompts[1]
+
+
+def test_consolidator_capacity_poison_stages_after_max_attempts(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    _full_resident(store)
+    _session(home, "s1", ["新事实"])
+    provider = _Provider(json.dumps([{"text": "新" * 500, "target": "memory"}]))
+    consolidator = Consolidator(
+        learned, home=home, provider=provider, max_write_attempts=2
+    )
+    first = asyncio.run(consolidator.run())
+    assert first.failed == 1 and not first.cursor_advanced and not first.poisoned
+    second = asyncio.run(consolidator.run())
+    assert second.poisoned and second.cursor_advanced and second.incomplete
+    assert "staging" in second.incomplete
+    assert "s1" in load_cursor(home).consumed
+    poison = list((home / "memory" / "staging").glob("poison-*.json"))
+    assert len(poison) == 1
+    payload = json.loads(poison[0].read_text(encoding="utf-8"))
+    assert payload["kind"] == "write"
+    assert any("新" * 500 in candidate.get("text", "") for candidate in payload["candidates"])
+    assert asyncio.run(consolidator.run()).no_input
+
+
+def test_capacity_classification_separates_single_fact_and_skill_refusals():
+    single = "单条超出容量上限（1200/1000 字符）：请拆成多条一句话事实"
+    skill = "技能超出容量（9000/8000）"
+    resident = "超出容量（6374/6000 字符）。请先用 replaces 合并"
+    wiki = "页面超出容量（9000/8000 字符）"
+    index = "记忆索引已满（注入 2100/2000 字符，4 页）"
+    assert not _is_capacity_refusal(single) and _is_invalid_refusal(single)
+    assert not _is_capacity_refusal(skill) and _is_invalid_refusal(skill)
+    assert _is_capacity_refusal(resident) and not _is_invalid_refusal(resident)
+    assert _is_capacity_refusal(wiki) and not _is_invalid_refusal(wiki)
+    assert _is_capacity_refusal(index) and not _is_invalid_refusal(index)
+
+
+def test_consolidator_single_fact_over_limit_is_invalid_not_capacity_retry(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    _session(home, "s1", ["超长事实"])
+    provider = _Provider(json.dumps([{"text": "长" * 1200, "target": "memory"}]))
+    report = asyncio.run(Consolidator(learned, home=home, provider=provider).run())
+    assert report.rejected_invalid == 1 and report.skipped == 1
+    assert report.failed == 0 and report.skipped_capacity == 0
+    assert report.cursor_advanced and not report.poisoned and not report.incomplete
 
 
 def test_remember_skill_refuses_secret_in_description_or_steps(tmp_path):

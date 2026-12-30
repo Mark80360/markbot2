@@ -189,6 +189,27 @@ def test_run_call_budget_persists_partial_progress(tmp_path):
     assert asyncio.run(consolidator.run()).no_input
 
 
+def test_parse_candidates_accepts_replaces_list():
+    single = _parse_candidates(
+        '[{"text": "单条替换", "target": "memory", "replaces": " 旧 条目 "}]'
+    )
+    assert single and single[0]["replaces"] == "旧 条目"
+    merged = _parse_candidates(
+        json.dumps([
+            {
+                "text": "合并后的事实",
+                "target": "memory",
+                "replaces": ["旧条目  一", "旧条目二", "  ", ""],
+            }
+        ], ensure_ascii=False)
+    )
+    assert merged and merged[0]["replaces"] == ["旧条目 一", "旧条目二"]
+    empty = _parse_candidates(
+        '[{"text": "无替换", "target": "memory", "replaces": ["", " "]}]'
+    )
+    assert empty and empty[0]["replaces"] == ""
+
+
 def test_truncated_json_salvage_and_repair_call_once(tmp_path):
     salvaged = _parse_candidates(
         '[{"text": "Salvaged fact", "target": "memory"}, {"text": "trunc'

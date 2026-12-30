@@ -14,7 +14,7 @@ optimizer -> schema          channels -> HTTP（+ kernel.gateway_log / local_aut
 ```
 
 - `src/markbot/schema/`：纯数据模型与纯规则（白名单、哈希、学习层写锁、会话日志
-  `SessionLog`），不 import 任何其他层。
+  `SessionLog`、上下文分节预算 `sections`），不 import 任何其他层。
 - `src/markbot/api/`：冻结契约（工具、执行环境、媒体等），只能依赖 `schema`；
   新增字段要兼容旧值。
 - `src/markbot/kernel/`：极薄 Kernel——模型调用、工具执行、会话持久化、权限策略
@@ -169,13 +169,18 @@ CI 的 `package` job 验证：构建 wheel/sdist、检查 `_bundled` 与 sdist
   systemd unit 字段引号化且缺 `systemctl` 时 `--dry-run` 仍成功；`config` 支持
   `--flag=value` 并把 `--home` 传给重启；Windows 停机先优雅关闭再兜底 `/F`；
   kernel 未知工具默认串行、摘要按段安全截断且失败记日志、redact delete 后重建内存投影。
-- Dream/记忆整理优化（2026-12-29）：摘录只取 `SessionLog.trajectory()`（旧归档无
-  trajectory 时才回退 compacted），裁剪工具回显与工具参数并按行去重；游标 v2 在
-  `memory/cursor.json` 按分片内容摘要记录 `done_units`，只有失败/未处理分片重试；
-  失败计数按分片维护（不再用全局 streak），达上限只毒丸该分片；容量拒绝与重复/无效
-  候选按 skipped 分类不阻断游标；单轮有调用次数/时长预算（`consolidator_max_calls_per_run`
-  默认 24、`consolidator_max_run_seconds` 默认 300），到期保留已完成分片；技能提案
-  每轮最多 3 条且 pending 按技能 slug 单文件去重。
+- Dream/记忆整理优化（2026-12-29，2026-12-30 修正容量与可见性）：摘录只取
+  `SessionLog.trajectory()`（旧归档无 trajectory 时才回退 compacted），裁剪工具回显与
+  工具参数并按行去重；游标 v2 在 `memory/cursor.json` 按分片内容摘要记录 `done_units`，
+  只有失败/未处理分片重试；失败计数按分片维护（不再用全局 streak），达上限只毒丸该分片；
+  重复/无效候选（含「单条超出容量上限」）按 skipped 结算并推进游标，容量拒绝（常驻/页面/
+  索引满）计入写入失败、不推进对应分片，下轮提示词带当前容量占用警告，模型可用
+  `replaces` 数组一次合并多条旧条目（`MemoryStore` 原子替换并归档被替换条目）重试自愈，
+  重试达上限才落 staging 毒丸并推进。整理提示词的常驻/技能/wiki/待复核附加块复用
+  `schema.sections` 的 `Section`/`compose_sections`，按预算公平分配、按完整条目裁剪，
+  任何省略都带「另有 N 条未展示」标记，不允许区块或旧条目静默消失；单轮有调用次数/
+  时长预算（`consolidator_max_calls_per_run` 默认 24、`consolidator_max_run_seconds`
+  默认 300），到期保留已完成分片；技能提案每轮最多 3 条且 pending 按技能 slug 单文件去重。
 - Commitments（`cron/commitments.py`）：承诺/待办 SQLite 表
   （标题/到期/状态/来源/优先级），`commitments` 工具
   add/list/complete/cancel（声明 `ui` 能力）；到期检查复用 cron

@@ -283,6 +283,26 @@ def test_unrestricted_profile_skips_memory_confirmation(tmp_path):
     assert "已从" in removed.content
 
 
+def test_memory_remember_merges_multiple_entries_with_replaces_list(tmp_path):
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    tools = _tools()
+    ctx = _ctx(tmp_path, learned=learned, profile="unrestricted")
+    _call(tools["memory_remember"], ctx, text="偏好甲：喜欢红茶")
+    _call(tools["memory_remember"], ctx, text="偏好乙：每天喝咖啡")
+    merged = _call(
+        tools["memory_remember"],
+        ctx,
+        text="偏好：只喝无咖啡因茶",
+        replaces=["喜欢红茶", "每天喝咖啡"],
+    )
+    assert not merged.is_error, merged.content
+    assert "替换 2 条旧内容" in merged.content
+    text = (learned / "strategy" / "memory.md").read_text(encoding="utf-8")
+    assert "只喝无咖啡因茶" in text
+    assert "喜欢红茶" not in text and "每天喝咖啡" not in text
+
+
 def test_unrestricted_cron_session_skips_memory_confirmation(tmp_path):
     learned = tmp_path / "learned"
     learned.mkdir()
