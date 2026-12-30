@@ -17,13 +17,13 @@ import io
 import json
 import os
 import sqlite3
-import sys
 import tarfile
 import tempfile
 import time
 from pathlib import Path
 
 from markbot import __version__
+from markbot.cli.ui import CliUI
 from markbot.kernel.config import markbot_home
 from markbot.schema.version import SCHEMA_VERSION
 
@@ -268,6 +268,7 @@ def restore_backup(
 
 # ---------------------------------------------------------------------- CLI
 def backup_command(argv: list[str]) -> int:
+    ui = CliUI()
     include_secrets = "--include-secrets" in argv
     rest = [a for a in argv if a != "--include-secrets"]
     home = markbot_home()
@@ -281,9 +282,11 @@ def backup_command(argv: list[str]) -> int:
             home = Path(rest[index + 1]).expanduser()
             index += 2
         else:
-            print(f"未知参数: {rest[index]}", file=sys.stderr)
-            print("用法: markbot backup [--out FILE] [--home DIR] [--include-secrets]",
-                  file=sys.stderr)
+            ui.line(f"未知参数: {rest[index]}", tone="error", err=True)
+            ui.line(
+                "用法: markbot backup [--out FILE] [--home DIR] [--include-secrets]",
+                err=True,
+            )
             return 2
     if out is None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -291,17 +294,21 @@ def backup_command(argv: list[str]) -> int:
     try:
         manifest = create_backup(home, out, include_secrets=include_secrets)
     except (OSError, ValueError) as exc:
-        print(f"error: 备份失败: {exc}", file=sys.stderr)
+        ui.error(f"备份失败: {exc}")
         return 1
-    print(f"已备份 {len(manifest['files'])} 个文件 -> {out}")
+    ui.ok(f"已备份 {len(manifest['files'])} 个文件 -> {out}")
     if include_secrets:
-        print("警告: 备份含 secrets.toml/auth.token，请按密钥文件保管（已设 0600）")
+        ui.line(
+            "警告: 备份含 secrets.toml/auth.token，请按密钥文件保管（已设 0600）",
+            tone="warn",
+        )
     else:
-        print("未包含 secrets.toml/auth.token（需要时加 --include-secrets）")
+        ui.line("未包含 secrets.toml/auth.token（需要时加 --include-secrets）", tone="muted")
     return 0
 
 
 def restore_command(argv: list[str]) -> int:
+    ui = CliUI()
     force = "--force" in argv
     rest = [a for a in argv if a != "--force"]
     home = markbot_home()
@@ -315,32 +322,34 @@ def restore_command(argv: list[str]) -> int:
             archive = Path(rest[index]).expanduser()
             index += 1
         else:
-            print(f"未知参数: {rest[index]}", file=sys.stderr)
+            ui.line(f"未知参数: {rest[index]}", tone="error", err=True)
             return 2
     if archive is None:
-        print("用法: markbot restore <备份文件> [--home DIR] [--force]", file=sys.stderr)
+        ui.line("用法: markbot restore <备份文件> [--home DIR] [--force]", err=True)
         return 2
     if not force:
         from markbot.server.lock import serve_lock_held
 
         if serve_lock_held(home):
-            print(
-                f"error: {home} 正被 markbot serve 使用，先停止服务再恢复"
-                "（或 --force 强行恢复，风险自担）",
-                file=sys.stderr,
+            ui.error(
+                f"{home} 正被 markbot serve 使用，先停止服务再恢复"
+                "（或 --force 强行恢复，风险自担）"
             )
             return 1
     try:
         manifest = restore_backup(archive, home, force=force)
     except (OSError, ValueError) as exc:
-        print(f"error: 恢复失败: {exc}", file=sys.stderr)
+        ui.error(f"恢复失败: {exc}")
         return 1
-    print(
+    ui.ok(
         f"已恢复 {len(manifest.get('files') or {})} 个文件 -> {home}"
         f"（备份版本 markbot={manifest.get('markbot')} schema={manifest.get('schema')}）"
     )
     if not manifest.get("include_secrets"):
-        print("提示: 备份未含密钥，恢复后需重新配置 secrets.toml 或用环境变量注入")
+        ui.line(
+            "提示: 备份未含密钥，恢复后需重新配置 secrets.toml 或用环境变量注入",
+            tone="muted",
+        )
     return 0
 
 

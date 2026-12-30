@@ -37,6 +37,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from markbot import __version__
+from markbot.cli import ui as cli_ui
 from markbot.kernel.config import (
     Config,
     is_plain_secret,
@@ -44,18 +45,19 @@ from markbot.kernel.config import (
     resolve_provider_kind,
 )
 
+_UI_ACCENT = cli_ui.ACCENT
+_UI_BORDER = cli_ui.BORDER
+_UI_TEXT = cli_ui.TEXT
+_UI_MUTED = cli_ui.MUTED
+_UI_SUCCESS = cli_ui.SUCCESS
+_UI_WARN = cli_ui.WARN
+_UI_ERROR = cli_ui.ERROR
+
 PROVIDERS = ("openai_compat", "anthropic", "echo")
 PROFILES = ("strict", "standard", "trusted", "unrestricted")
 PROMPT_STYLES = ("auto", "guided", "minimal")
 DEFAULT_MARKBOT_URL = "http://127.0.0.1:8787"
 
-_UI_ACCENT = "#6B9BFA"
-_UI_BORDER = "#4E5254"
-_UI_TEXT = "#A9B7C6"
-_UI_MUTED = "#80868B"
-_UI_SUCCESS = "#6AAB73"
-_UI_WARN = "#E5C07B"
-_UI_ERROR = "#E06C75"
 _PROMPT_ESCAPE_TIMEOUT_SECONDS = 0.05
 
 console = Console()

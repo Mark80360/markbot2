@@ -34,6 +34,7 @@ from markbot._channels import (
     channel_script,
     discover_channels,
 )
+from markbot.cli.ui import CliUI
 from markbot.kernel import gateway_log
 from markbot.kernel.config import (
     PlaintextSecretsError,
@@ -288,7 +289,7 @@ def _home_or_error(argv: list[str]) -> tuple[Path, list[str]] | None:
     try:
         return _parse_home(argv)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        CliUI().error(str(exc))
         return None
 
 
@@ -494,12 +495,9 @@ def _wait_health(proc: subprocess.Popen) -> dict[str, Any] | None:
 
 
 def _fail(home: Path, message: str) -> int:
-    print(f"error: {message}", file=sys.stderr)
-    tail = _tail(home)
-    if tail:
-        print("--- 日志末尾 ---", file=sys.stderr)
-        for line in tail:
-            print(line, file=sys.stderr)
+    ui = CliUI()
+    ui.error(message)
+    ui.log_tail(_tail(home))
     return 1
 
 
@@ -535,18 +533,23 @@ def start(argv: list[str]) -> int:
         with _start_lock(home):
             return _start_locked(rest, home)
     except TimeoutError:
-        print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
+        CliUI().error("另一个 gateway start/run 正在进行。")
         return 1
 
 
 def _start_locked(argv: list[str], home: Path) -> int:
+    ui = CliUI()
     blocked = _secret_policy_error(home)
     if blocked:
-        print(f"error: {blocked}", file=sys.stderr)
+        ui.error(blocked)
         return 2
     state = _read_state(home)
     if _alive_pids(state):
-        print("gateway 已在运行，可用 `markbot gateway status` 查看或 `markbot gateway restart` 重启。")
+        ui.line(
+            "gateway 已在运行，可用 `markbot gateway status` 查看或 "
+            "`markbot gateway restart` 重启。",
+            tone="warn",
+        )
         return 1
 
     scripts: dict[str, Path] = {}
@@ -554,7 +557,7 @@ def _start_locked(argv: list[str], home: Path) -> int:
         script = _channel_script(name, home)
         if script is None:
             label = _channel_label(name, home)
-            print(f"error: 未找到 channels/{name}/channel.py，无法启动{label}。", file=sys.stderr)
+            ui.error(f"未找到 channels/{name}/channel.py，无法启动{label}。")
             return 1
         scripts[name] = script
 
@@ -611,14 +614,23 @@ def _start_locked(argv: list[str], home: Path) -> int:
     }
     _write_state(home, state)
 
-    print("gateway 已启动")
-    print(f"  markbot serve: pid {server.pid}  http://{DEFAULT_HOST}:{DEFAULT_PORT}")
+    rows: list[tuple[str, Any]] = [
+        (
+            "markbot serve",
+            f"pid {server.pid}  http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+        )
+    ]
     for name, channel in channels.items():
         label = _channel_label(name, home)
-        print(f"  {label}: pid {channel.pid}  {scripts[name]}")
+        rows.append((label, f"pid {channel.pid}  {scripts[name]}"))
     if not channels:
-        print("  渠道: 未配置（仅启动 HTTP 入口）")
-    print(f"  日志: {log_file}")
+        rows.append(("渠道", "未配置（仅启动 HTTP 入口）"))
+    rows.append(("日志", str(log_file)))
+    ui.panel(
+        "gateway 已启动",
+        rows,
+        footer="查看状态: markbot gateway status · 停止: markbot gateway stop",
+    )
     log_line(
         home,
         f"started server={server.pid} "
@@ -684,18 +696,23 @@ def run(argv: list[str]) -> int:
         with _start_lock(home):
             return _run_locked(rest, home)
     except TimeoutError:
-        print("error: 另一个 gateway start/run 正在进行。", file=sys.stderr)
+        CliUI().error("另一个 gateway start/run 正在进行。")
         return 1
 
 
 def _run_locked(argv: list[str], home: Path) -> int:
+    ui = CliUI()
     blocked = _secret_policy_error(home)
     if blocked:
-        print(f"error: {blocked}", file=sys.stderr)
+        ui.error(blocked)
         return 2
     state = _read_state(home)
     if _alive_pids(state) or _entry_alive(state.get("supervisor") or {}):
-        print("gateway 已在运行（可能由 `gateway start` 或其它守护进程启动）。", file=sys.stderr)
+        ui.line(
+            "gateway 已在运行（可能由 `gateway start` 或其它守护进程启动）。",
+            tone="error",
+            err=True,
+        )
         return 1
     gateway_dir(home).mkdir(parents=True, exist_ok=True)
     log_file = log_path(home)
@@ -816,12 +833,17 @@ def stop(argv: list[str]) -> int:
     if parsed is None:
         return 2
     home, _rest = parsed
+    ui = CliUI()
     state = _read_state(home)
     if not state:
-        print("gateway 未运行。")
+        ui.line("gateway 未运行。", tone="muted")
         return 1
     if state.get("managed_by") == "systemd":
-        print("gateway 由 systemd 管理，请运行：systemctl --user stop markbot", file=sys.stderr)
+        ui.line(
+            "gateway 由 systemd 管理，请运行：systemctl --user stop markbot",
+            tone="warn",
+            err=True,
+        )
         return 1
     supervisor = int((state.get("supervisor") or {}).get("pid") or 0)
     if supervisor and _entry_alive(state.get("supervisor") or {}):
@@ -839,7 +861,7 @@ def stop(argv: list[str]) -> int:
                     break
                 time.sleep(0.25)
         _clear_state(home)
-        print("gateway 已停止。")
+        ui.ok("gateway 已停止。")
         return 0
 
     log_line(home, "=== gateway stop ===")
@@ -862,9 +884,9 @@ def stop(argv: list[str]) -> int:
         pid = int(entry.get("pid") or 0)
         if _entry_alive(entry):
             _kill_tree(pid, timeout_s=timeout_s)
-            print(f"已停止 {label} (pid {pid})")
+            ui.ok(f"已停止 {label} (pid {pid})")
     _clear_state(home)
-    print("gateway 已停止。")
+    ui.ok("gateway 已停止。")
     log_line(home, "stopped")
     return 0
 
@@ -880,27 +902,52 @@ def restart(argv: list[str]) -> int:
     return start(["--home", str(home), *rest])
 
 
+def _health_overview(health: dict[str, Any]) -> str:
+    """把 /health 的关键字段压成一行摘要，完整 JSON 仍留给 API/日志。"""
+    parts: list[str] = []
+    if "tools" in health:
+        parts.append(f"{health['tools']} 工具")
+    if "skills" in health:
+        parts.append(f"{health['skills']} 技能")
+    cron = health.get("cron")
+    if isinstance(cron, dict):
+        parts.append(f"定时任务 {cron.get('jobs', 0)} 个（{cron.get('state', '?')}）")
+    tasks = health.get("tasks")
+    if isinstance(tasks, dict) and tasks.get("active"):
+        parts.append(f"活跃任务 {tasks['active']} 个")
+    if health.get("tokens_today"):
+        parts.append(f"今日 token {health['tokens_today']}")
+    required = health.get("restart_required")
+    if required:
+        parts.append("需要重启: " + ", ".join(str(item) for item in required))
+    return " · ".join(parts)
+
+
 def status(argv: list[str]) -> int:
     parsed = _home_or_error(argv)
     if parsed is None:
         return 2
     home, _rest = parsed
+    ui = CliUI()
     state = _read_state(home)
     if not state:
-        print("gateway 未运行。")
-        print(f"日志目录: {gateway_dir(home)}")
+        if ui.rich:
+            ui.panel(
+                "MarkBot Gateway",
+                [
+                    ("状态", ui.badge("未运行", tone="muted", symbol="bullet")),
+                    ("日志目录", str(gateway_dir(home))),
+                ],
+            )
+        else:
+            print("gateway 未运行。")
+            print(f"日志目录: {gateway_dir(home)}")
         return 1
-
-    print(f"启动时间: {state.get('started_at')}")
-    print(f"日志: {state.get('log')}")
 
     server = state.get("server") or {}
     server_pid = int(server.get("pid") or 0)
     server_alive = _entry_alive(server)
-    print(
-        f"markbot serve: {'运行中' if server_alive else '已停止'}  pid={server_pid}  "
-        f"http://{server.get('host')}:{server.get('port')}"
-    )
+    server_url = f"http://{server.get('host')}:{server.get('port')}"
 
     entries: list[tuple[str, dict[str, Any]]] = []
     channels = state.get("channels")
@@ -913,19 +960,92 @@ def status(argv: list[str]) -> int:
     legacy = state.get("channel")
     if isinstance(legacy, dict):
         entries.append((_channel_label("feishu", home), legacy))
-    all_alive = True
-    for label, entry in entries:
-        channel_pid = int(entry.get("pid") or 0)
-        channel_alive = _entry_alive(entry)
-        all_alive = all_alive and channel_alive
-        print(f"{label}: {'运行中' if channel_alive else '已停止'}  pid={channel_pid}")
-    if not entries:
-        print("渠道: 未配置（仅 HTTP 入口）")
-
-    health = _health()
-    print(f"健康检查: {'ok' if health else '不可用'}  {health or ''}")
-
+    channel_states = [
+        (label, entry, int(entry.get("pid") or 0), _entry_alive(entry))
+        for label, entry in entries
+    ]
+    all_alive = all(alive for _, _, _, alive in channel_states)
     ok = server_alive and all_alive
+    health = _health()
+
+    if not ui.rich:
+        print(f"启动时间: {state.get('started_at')}")
+        print(f"日志: {state.get('log')}")
+        print(
+            f"markbot serve: {'运行中' if server_alive else '已停止'}  pid={server_pid}  "
+            f"{server_url}"
+        )
+        for label, _, channel_pid, channel_alive in channel_states:
+            print(
+                f"{label}: {'运行中' if channel_alive else '已停止'}  pid={channel_pid}"
+            )
+        if not entries:
+            print("渠道: 未配置（仅 HTTP 入口）")
+        print(f"健康检查: {'ok' if health else '不可用'}  {health or ''}")
+        return 0 if ok else 1
+
+    any_alive = server_alive or any(alive for _, _, _, alive in channel_states)
+    if ok:
+        overall = ui.badge("运行中", tone="success", symbol="ok")
+    elif any_alive:
+        overall = ui.badge("部分异常", tone="warn", symbol="warn")
+    else:
+        overall = ui.badge("已停止", tone="error", symbol="fail")
+    if health:
+        health_status = str(health.get("status") or "ok")
+        health_tone = {
+            "ok": "success",
+            "degraded": "warn",
+        }.get(health_status, "error")
+        health_symbol = {
+            "success": "ok",
+            "warn": "warn",
+        }.get(health_tone, "fail")
+        health_badge: Any = ui.badge(
+            health_status, tone=health_tone, symbol=health_symbol
+        )
+    else:
+        health_badge = ui.badge("不可用", tone="warn", symbol="warn")
+
+    rows: list[tuple[str, Any]] = [
+        ("状态", overall),
+        ("启动时间", state.get("started_at") or "-"),
+        ("日志", state.get("log") or "-"),
+        ("健康检查", health_badge),
+    ]
+    overview = _health_overview(health) if health else ""
+    if overview:
+        rows.append(("健康概况", overview))
+    ui.panel("MarkBot Gateway", rows)
+
+    component_rows: list[tuple[Any, ...]] = [
+        (
+            "markbot serve",
+            ui.badge(
+                "运行中" if server_alive else "已停止",
+                tone="success" if server_alive else "error",
+                symbol="ok" if server_alive else "fail",
+            ),
+            str(server_pid),
+            server_url,
+        )
+    ]
+    for label, entry, channel_pid, channel_alive in channel_states:
+        component_rows.append(
+            (
+                label,
+                ui.badge(
+                    "运行中" if channel_alive else "已停止",
+                    tone="success" if channel_alive else "error",
+                    symbol="ok" if channel_alive else "fail",
+                ),
+                str(channel_pid),
+                str(entry.get("script") or "-"),
+            )
+        )
+    ui.table("组件", ["组件", "状态", "PID", "地址 / 脚本"], component_rows)
+    if not entries:
+        ui.line("渠道: 未配置（仅 HTTP 入口）", tone="muted")
     return 0 if ok else 1
 
 

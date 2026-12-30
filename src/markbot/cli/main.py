@@ -12,6 +12,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path
+from typing import Any
 
 from markbot import __version__
 from markbot.api import style
@@ -23,6 +24,7 @@ from markbot.cli.ops import backup_command, ensure_version_stamp, restore_comman
 from markbot.cli.secrets_cmd import _atomic_write_private, dump_secrets, secrets_command
 from markbot.cli.service import service_command
 from markbot.cli.sessions_cmd import sessions_command
+from markbot.cli.ui import CliUI
 from markbot.cron.cli import cron_command
 from markbot.kernel import gateway_log, local_auth
 from markbot.kernel.app import Kernel
@@ -904,17 +906,18 @@ def _dependency_errors(root: Path) -> list[str]:
 def cmd_selftest(argv: list[str]) -> int:
     root = Path.cwd()
     failures: list[str] = []
+    ui = CliUI()
     try:
         inject, argv = _take_option(argv, "--inject-failure")
     except _UsageError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        ui.error(str(exc))
         return 2
 
     deps = _dependency_errors(root)
     if deps:
         failures.extend(f"依赖方向违规: {item}" for item in deps)
     else:
-        print("PASS 依赖方向")
+        ui.pass_line("依赖方向")
 
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
@@ -927,12 +930,12 @@ def cmd_selftest(argv: list[str]) -> int:
             if "echo" not in kernel.runtime.tools:
                 failures.append("内置 echo 工具未注册")
             else:
-                print(f"PASS 运行时视图（tools={len(kernel.runtime.tools)}）")
+                ui.pass_line(f"运行时视图（tools={len(kernel.runtime.tools)}）")
             result = asyncio.run(kernel.run("selftest:echo hello"))
             if result.stopped_reason != "completed" or "tool result" not in result.text:
                 failures.append(f"循环自检失败: {result.stopped_reason} / {result.error} / {result.text!r}")
             else:
-                print(f"PASS Agent Loop（工具调用 {result.tool_calls} 次）")
+                ui.pass_line(f"Agent Loop（工具调用 {result.tool_calls} 次）")
         except Exception as exc:  # noqa: BLE001
             failures.append(f"自检异常: {exc}")
 
@@ -949,16 +952,92 @@ def cmd_selftest(argv: list[str]) -> int:
             )
             loaded = [pkg for pkg in kernel.runtime.packages if pkg.get("loaded")]
             if "echo" in kernel.runtime.tools:
-                print(f"PASS 故障注入隔离（{name} 失败，Kernel 仍可启动，已加载包 {len(loaded)}）")
+                ui.pass_line(
+                    f"故障注入隔离（{name} 失败，Kernel 仍可启动，已加载包 {len(loaded)}）"
+                )
             else:
                 failures.append("故障注入后 Kernel 不可用")
 
     if failures:
         for item in failures:
-            print(f"FAIL {item}", file=sys.stderr)
+            ui.fail_line(item)
         return 1
-    print("selftest 全部通过")
+    ui.ok("selftest 全部通过")
     return 0
+
+
+def _print_doctor_rich(ui: CliUI, kernel: Kernel) -> None:
+    cfg = kernel.config
+    summary = kernel.summary()
+    rows: list[tuple[str, Any]] = [
+        ("home", str(cfg.home)),
+        ("project", str(cfg.project_root)),
+        ("config", ", ".join(cfg.loaded) or "（默认值）"),
+        ("profile", cfg.permissions.profile),
+        ("provider", type(kernel.provider).__name__),
+        ("model", cfg.agent.model or "（未配置）"),
+        (
+            "能力",
+            f"{summary.get('tools', 0)} 工具 / {summary.get('skills', 0)} 技能 / "
+            f"{summary.get('commands', 0)} 命令 / {summary.get('packages', 0)} 包",
+        ),
+    ]
+    ui.panel(f"MarkBot Doctor · v{__version__}", rows)
+    for warning in kernel.warnings:
+        ui.warning(warning)
+
+    if kernel.runtime.packages:
+        package_rows: list[tuple[Any, ...]] = []
+        for pkg in kernel.runtime.packages:
+            loaded = bool(pkg.get("loaded"))
+            error = pkg.get("error")
+            if loaded:
+                state = ui.badge("loaded", tone="success", symbol="ok")
+            elif error:
+                state = ui.badge("error", tone="error", symbol="fail")
+            else:
+                state = ui.badge("skipped", tone="warn", symbol="warn")
+            trust = "trusted" if pkg.get("trusted") else "untrusted"
+            if pkg.get("trust_source"):
+                trust += f" ({pkg['trust_source']})"
+            package_rows.append(
+                (
+                    str(pkg["id"]),
+                    f"v{pkg.get('version') or '?'}",
+                    f"[{pkg['scope']}]",
+                    trust,
+                    state,
+                    str(error or ""),
+                )
+            )
+        ui.table(
+            "Packages",
+            ["包", "版本", "范围", "信任", "状态", "说明"],
+            package_rows,
+        )
+    skipped = [
+        pkg for pkg in kernel.runtime.packages if not pkg.get("loaded") and not pkg.get("error")
+    ]
+    if skipped:
+        skipped_rows = [
+            (
+                str(pkg["id"]),
+                f"[{pkg['scope']}]",
+                f"markbot trust {pkg['id']}",
+            )
+            for pkg in skipped
+        ]
+        ui.table(
+            "Skipped packages（未信任，未加载）",
+            ["包", "范围", "启用方式"],
+            skipped_rows,
+        )
+    if kernel.runtime.conflicts:
+        conflict_rows = [
+            (str(conflict.tool), conflict.winner, conflict.loser)
+            for conflict in kernel.runtime.conflicts
+        ]
+        ui.table("Conflicts", ["工具", "生效", "被覆盖"], conflict_rows)
 
 
 def cmd_doctor(argv: list[str]) -> int:
@@ -966,35 +1045,43 @@ def cmd_doctor(argv: list[str]) -> int:
     if kernel is None:
         return 2
     cfg = kernel.config
-    print(f"home: {cfg.home}")
-    print(f"project: {cfg.project_root}")
-    print(f"config: {', '.join(cfg.loaded) or '（默认值）'}")
-    print(f"profile: {cfg.permissions.profile}")
-    print(f"provider: {type(kernel.provider).__name__} / model={cfg.agent.model}")
-    _print_summary(kernel)
+    ui = CliUI()
+    if ui.rich:
+        _print_doctor_rich(ui, kernel)
+    else:
+        print(f"home: {cfg.home}")
+        print(f"project: {cfg.project_root}")
+        print(f"config: {', '.join(cfg.loaded) or '（默认值）'}")
+        print(f"profile: {cfg.permissions.profile}")
+        print(f"provider: {type(kernel.provider).__name__} / model={cfg.agent.model}")
+        _print_summary(kernel)
 
-    if kernel.runtime.packages:
-        print("\npackages:")
-        for pkg in kernel.runtime.packages:
-            state = "loaded" if pkg.get("loaded") else "skipped"
-            print(
-                f"- {pkg['id']} v{pkg.get('version') or '?'} [{pkg['scope']}] "
-                f"trusted={pkg.get('trusted')}"
-                + (f"({pkg['trust_source']})" if pkg.get("trust_source") else "")
-                + f" {state}"
-                + (f" error={pkg['error']}" if pkg.get("error") else "")
-            )
-    skipped = [
-        pkg for pkg in kernel.runtime.packages if not pkg.get("loaded") and not pkg.get("error")
-    ]
-    if skipped:
-        print("\nskipped packages（未信任，未加载）:")
-        for pkg in skipped:
-            print(f"- {pkg['id']} [{pkg['scope']}] -> 运行 `markbot trust {pkg['id']}` 启用")
-    if kernel.runtime.conflicts:
-        print("\nconflicts:")
-        for conflict in kernel.runtime.conflicts:
-            print(f"- {conflict.tool}: {conflict.winner} > {conflict.loser}")
+        if kernel.runtime.packages:
+            print("\npackages:")
+            for pkg in kernel.runtime.packages:
+                state = "loaded" if pkg.get("loaded") else "skipped"
+                print(
+                    f"- {pkg['id']} v{pkg.get('version') or '?'} [{pkg['scope']}] "
+                    f"trusted={pkg.get('trusted')}"
+                    + (f"({pkg['trust_source']})" if pkg.get("trust_source") else "")
+                    + f" {state}"
+                    + (f" error={pkg['error']}" if pkg.get("error") else "")
+                )
+        skipped = [
+            pkg
+            for pkg in kernel.runtime.packages
+            if not pkg.get("loaded") and not pkg.get("error")
+        ]
+        if skipped:
+            print("\nskipped packages（未信任，未加载）:")
+            for pkg in skipped:
+                print(
+                    f"- {pkg['id']} [{pkg['scope']}] -> 运行 `markbot trust {pkg['id']}` 启用"
+                )
+        if kernel.runtime.conflicts:
+            print("\nconflicts:")
+            for conflict in kernel.runtime.conflicts:
+                print(f"- {conflict.tool}: {conflict.winner} > {conflict.loser}")
 
     exit_code = 0
     if "--validate" in argv:
@@ -1002,17 +1089,19 @@ def cmd_doctor(argv: list[str]) -> int:
         if errors:
             exit_code = 1
             for item in errors:
-                print(f"FAIL {item}", file=sys.stderr)
+                ui.fail_line(item)
         else:
-            print("\nPASS manifest 与能力声明")
+            if not ui.rich:
+                print()
+            ui.pass_line("manifest 与能力声明")
     if "--learned-paths" in argv:
         bad = illegal_paths(cfg.home / "learned")
         if bad:
             exit_code = 1
             for item in bad:
-                print(f"FAIL 学习层越界: {item}", file=sys.stderr)
+                ui.fail_line(f"学习层越界: {item}")
         else:
-            print("PASS 学习层路径")
+            ui.pass_line("学习层路径")
     return exit_code
 
 
@@ -1239,6 +1328,26 @@ def cmd_packages(argv: list[str]) -> int:
     if not kernel.runtime.packages:
         print("（无分发包）")
         return 0
+    ui = CliUI()
+    if ui.rich:
+        rows = []
+        for pkg in kernel.runtime.packages:
+            loaded = bool(pkg.get("loaded"))
+            state = (
+                ui.badge("loaded", tone="success", symbol="ok")
+                if loaded
+                else ui.badge("skipped", tone="warn", symbol="warn")
+            )
+            rows.append(
+                (
+                    str(pkg["id"]),
+                    f"v{pkg.get('version') or '?'}",
+                    f"[{pkg['scope']}]",
+                    state,
+                )
+            )
+        ui.table("Packages", ["包", "版本", "范围", "状态"], rows)
+        return 0
     for pkg in kernel.runtime.packages:
         loaded = bool(pkg.get("loaded"))
         state = style.paint("loaded", "green") if loaded else style.paint("skipped", "yellow")
@@ -1253,9 +1362,10 @@ def cmd_reload(argv: list[str]) -> int:
     if kernel is None:
         return 2
     view = kernel.reload()
-    print(f"已重新合成运行时视图: tools={len(view.tools)} skills={len(view.skills)}")
+    ui = CliUI()
+    ui.ok(f"已重新合成运行时视图: tools={len(view.tools)} skills={len(view.skills)}")
     for warning in kernel.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+        ui.warning(warning)
     return 0
 
 

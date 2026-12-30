@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from markbot.cli.ui import CliUI
 from markbot.kernel.config import markbot_home
 
 SERVICE_NAME = "markbot"
@@ -147,13 +148,14 @@ def windows_task_xml(*, pythonw: str, launcher: Path, workdir: Path, user: str) 
 
 
 def _run(cmd: list[str], *, dry_run: bool) -> int:
-    print("$ " + " ".join(cmd))
+    ui = CliUI()
+    ui.line("$ " + " ".join(cmd), tone="muted")
     if dry_run:
         return 0
     try:
         return subprocess.run(cmd, check=False).returncode
     except OSError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        ui.error(str(exc))
         return 1
 
 
@@ -164,27 +166,28 @@ def _pythonw() -> str:
 
 
 def install(argv: list[str]) -> int:
+    ui = CliUI()
     dry_run = "--dry-run" in argv
     home = markbot_home()
     workdir = _repo_root()
     if sys.platform.startswith("linux"):
         unit = systemd_unit(python=sys.executable, home=home, workdir=workdir)
         path = _unit_path()
-        print(f"写入 {path}")
+        ui.ok(f"写入 {path}")
         if dry_run:
             print(unit)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(unit, encoding="utf-8")
         if shutil.which("systemctl") is None:
-            print("未找到 systemctl：请手动启用上面的服务文件。", file=sys.stderr)
+            ui.warning("未找到 systemctl：请手动启用上面的服务文件。")
             return 0 if dry_run else 1
         code = _run(["systemctl", "--user", "daemon-reload"], dry_run=dry_run)
         code = code or _run(
             ["systemctl", "--user", "enable", "--now", f"{SERVICE_NAME}.service"],
             dry_run=dry_run,
         )
-        print(
+        ui.info(
             "提示：要在未登录时也保持运行，执行一次 `loginctl enable-linger $USER`；"
             "查看日志：`journalctl --user -u markbot -f` 或 ~/.markbot/gateway/。"
         )
@@ -197,7 +200,8 @@ def install(argv: list[str]) -> int:
         xml = windows_task_xml(
             pythonw=_pythonw(), launcher=launcher, workdir=workdir, user=user.strip("\\")
         )
-        print(f"写入 {launcher}\n写入 {xml_path}")
+        ui.ok(f"写入 {launcher}")
+        ui.ok(f"写入 {xml_path}")
         if dry_run:
             print(xml)
         else:
@@ -209,17 +213,19 @@ def install(argv: list[str]) -> int:
             dry_run=dry_run,
         )
         code = code or _run(["schtasks", "/Run", "/TN", TASK_NAME], dry_run=dry_run)
-        print("计划任务「MarkBot」：登录时启动，每 5 分钟检查一次（已在运行则忽略）。")
+        ui.info("计划任务「MarkBot」：登录时启动，每 5 分钟检查一次（已在运行则忽略）。")
         return code
-    print(
+    ui.line(
         "当前平台没有自动安装支持。请用系统的服务管理器托管：\n"
         f"  工作目录: {workdir}\n  环境变量: MARKBOT_HOME={home}\n"
-        f"  命令: {sys.executable} -m markbot gateway run\n  退出后自动重启"
+        f"  命令: {sys.executable} -m markbot gateway run\n  退出后自动重启",
+        tone="warn",
     )
     return 1
 
 
 def uninstall(argv: list[str]) -> int:
+    ui = CliUI()
     dry_run = "--dry-run" in argv
     if sys.platform.startswith("linux"):
         code = _run(
@@ -229,13 +235,13 @@ def uninstall(argv: list[str]) -> int:
         path = _unit_path()
         if path.exists() and not dry_run:
             path.unlink()
-            print(f"已删除 {path}")
+            ui.ok(f"已删除 {path}")
         _run(["systemctl", "--user", "daemon-reload"], dry_run=dry_run)
         return code
     if os.name == "nt":
         _run(["schtasks", "/End", "/TN", TASK_NAME], dry_run=dry_run)
         return _run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], dry_run=dry_run)
-    print("当前平台没有自动安装支持。", file=sys.stderr)
+    ui.line("当前平台没有自动安装支持。", tone="warn", err=True)
     return 1
 
 
@@ -247,7 +253,7 @@ def status(argv: list[str]) -> int:
         )
     if os.name == "nt":
         return _run(["schtasks", "/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"], dry_run=False)
-    print("当前平台没有自动安装支持。", file=sys.stderr)
+    CliUI().line("当前平台没有自动安装支持。", tone="warn", err=True)
     return 1
 
 
