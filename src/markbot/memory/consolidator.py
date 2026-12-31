@@ -63,8 +63,8 @@ PROMPT_AUX_BUDGET_RATIO = 0.65
 # 常驻记忆压缩轮：占用达到总容量的 80% 时自动整篇压缩，目标压到 75% 以内
 RESIDENT_COMPACT_TRIGGER_RATIO = 0.80
 RESIDENT_COMPACT_TARGET_RATIO = 0.75
-# 压缩输出不合格/超预算时最多再让模型重写一次，之后显式中止本轮
-COMPACT_MODEL_ATTEMPTS = 2
+# 压缩输出不合格/未变短时最多重写两次（共 3 次调用），之后显式中止本轮
+COMPACT_MODEL_ATTEMPTS = 3
 PROMPT_MIN_BODY_CHARS = 120
 # 每个非空附加区块至少要能放下标题、一条内容和省略标记
 PROMPT_MIN_SECTION_CHARS = 300
@@ -494,11 +494,13 @@ class Consolidator:
         if not items:
             return ""
         target = int(RESIDENT_LIMIT * RESIDENT_COMPACT_TARGET_RATIO)
-        # 提示词按更紧的目标要求模型，但落盘最多接受到触发阈值以下即可：
-        # 单条事实上限 1000 字符，若本轮仍有容量拒绝则占用必高于 5000，
-        # 下一轮仍会再次触发压缩；接受略高于目标的结果可避免因元数据估算偏差卡死。
-        accept_limit = max(target, trigger - 1)
-        prompt = self._compact_prompt(items, used, target)
+        # 提示词按更紧的目标要求模型，但落盘只要严格变短且不超过总量硬上限就接受。
+        # 旧实现把落盘上限卡在触发阈值以下（trigger-1），模型稍微超出一点
+        # （例如 4800/4799）就会被整体拒绝，导致常驻记忆永远卡在阈值上方、
+        # 每轮整理都在压缩轮中止；接受部分压缩结果可让占用逐轮收敛到目标。
+        accept_limit = min(RESIDENT_LIMIT, max(1, used - 1))
+        base_prompt = self._compact_prompt(items, used, target)
+        prompt = base_prompt
         last_error = ""
         for attempt in range(1, COMPACT_MODEL_ATTEMPTS + 1):
             budget_reason = self._budget_reason(report.calls, started)
@@ -526,7 +528,10 @@ class Consolidator:
             raw = getattr(reply, "text", "") or ""
             entries = _parse_compaction_entries(raw)
             if entries is None:
-                last_error = "压缩输出不是合法 JSON 对象或包含无效条目"
+                if getattr(reply, "finish_reason", "") == "length":
+                    last_error = "压缩输出被输出上限截断（finish_reason=length）"
+                else:
+                    last_error = "压缩输出不是合法 JSON 对象或包含无效条目"
             else:
                 permanent_error = _permanent_entries_error(items, entries)
                 if permanent_error:
@@ -562,7 +567,7 @@ class Consolidator:
                             exc,
                         )
                         return f"压缩异常: {exc}"
-                    if receipt.ok:
+                    if receipt.ok and receipt.changed:
                         report.compacted = True
                         report.compacted_before = used
                         report.compacted_after = receipt.chars
@@ -577,7 +582,13 @@ class Consolidator:
                             attempt,
                         )
                         return ""
-                    last_error = receipt.message or "压缩被拒绝"
+                    if receipt.ok:
+                        last_error = (
+                            f"压缩后内容没有变化（{used} 字符），"
+                            "请合并重复条目并继续缩短"
+                        )
+                    else:
+                        last_error = receipt.message or "压缩被拒绝"
             _logger.warning(
                 "记忆整理压缩未通过校验 attempt=%d used=%d reason=%s",
                 attempt,
@@ -585,7 +596,13 @@ class Consolidator:
                 last_error,
             )
             if attempt < COMPACT_MODEL_ATTEMPTS:
-                prompt = self._compact_retry_prompt(prompt, raw, last_error)
+                prompt = self._compact_retry_prompt(
+                    base_prompt,
+                    raw,
+                    last_error,
+                    accept_limit=accept_limit,
+                    target=target,
+                )
         return last_error or "压缩失败"
 
     def _write_candidates(
@@ -1404,22 +1421,41 @@ class Consolidator:
         return (
             f"当前常驻记忆共 {len(items)} 条、{used}/{RESIDENT_LIMIT} 字符。"
             f'请把全部条目压缩重写为 JSON 对象 {{"entries": [...]}}，写入常驻记忆后的最终总长度必须不超过 '
-            f"{target} 字符（系统会为每条额外附加约 60-80 字符元数据，请按"
-            f"「正文总长 + 70×条数 ≤ {target}」控制；必要时合并相近条目并把细节浓缩成一句）。\n"
+            f"{target} 字符，并且必须严格短于当前 {used} 字符。"
+            "系统会为每条额外附加元数据：durable 条目约 63 字符、permanent 条目约 52 字符，"
+            "带 key 的条目还会再加 key 长度 + 3（不需要消歧就留空）；"
+            f"请按「正文总长 + 65×条数 + key 总长度 ≤ {target}」控制，"
+            "必要时合并相近条目并把细节浓缩成一句。\n"
             "要求：保留所有仍然有效的偏好、事实、约束、路径、命令和注意事项；"
             "不得删除有效信息或编造新事实；合并重复/近义条目；"
+            "单条正文不超过 1000 字符（超过会被拒绝，请拆成多条或把细节写到 wiki）；"
             "lifespan=permanent 的条目必须逐字保留 text 与 lifespan。\n\n"
             "当前条目：\n" + "\n".join(lines)
         )
 
     @staticmethod
-    def _compact_retry_prompt(prompt: str, raw: str, reason: str) -> str:
+    def _compact_retry_prompt(
+        prompt: str,
+        raw: str,
+        reason: str,
+        *,
+        accept_limit: int = 0,
+        target: int = 0,
+    ) -> str:
         snippet = raw[:MAX_REPAIR_OUTPUT_CHARS].replace("</previous_output>", "")
+        budget = ""
+        if accept_limit:
+            budget = (
+                f"\n本次落盘后的总长度硬上限为 {accept_limit} 字符"
+                + (f"（目标 ≤ {target} 字符）" if target else "")
+                + "；系统会为每条附加元数据，请按「正文总长 + 65×条数 + key 总长度」"
+                "估算并继续合并/缩短；单条正文仍不得超过 1000 字符。"
+            )
         return (
             prompt
             + f"\n\n上次压缩输出未通过校验（{reason}）。请重新输出严格符合要求的 JSON 对象"
             ' {"entries":[...]}：保留全部仍然有效的事实与 permanent 条目，并继续压缩得更短'
-            f"（合并条目或缩短措辞）。\n<previous_output>\n{snippet}\n</previous_output>"
+            f"（合并条目或缩短措辞）。{budget}\n<previous_output>\n{snippet}\n</previous_output>"
         )
 
     def _stale_block(self, budget: int) -> str:
@@ -1968,12 +2004,17 @@ def _parse_candidates(text: str) -> list[dict] | None:
 
 
 def _parse_compaction_entries(text: str) -> list[dict] | None:
-    """严格解析压缩轮输出：整组无效就拒绝，绝不逐条跳过导致静默丢条目。"""
+    """严格解析压缩轮输出：整组无效就拒绝，绝不逐条跳过导致静默丢条目。
+
+    只接受带 ``entries`` 数组的 JSON 对象（裸数组可能是整理候选数组，不能当压缩结果，
+    否则会误删全部旧条目）；允许对象被说明文字或 Markdown 代码块包住。
+    """
     raw = str(text or "").strip().lstrip("\ufeff")
     if not raw:
         return None
     blocks = [raw, *(match.group(1).strip() for match in _FENCED_BLOCK.finditer(raw))]
     data: Any = None
+    decoder = json.JSONDecoder()
     for block in blocks:
         if not block:
             continue
@@ -1987,6 +2028,25 @@ def _parse_compaction_entries(text: str) -> list[dict] | None:
                 break
         if data is not None:
             break
+    if data is None:
+        # 模型在 JSON 前后夹了说明文字：扫描每个 '{' 尝试完整解码，只认带 entries 的对象。
+        for source in (raw, _strip_trailing_commas(raw)):
+            pos = 0
+            while True:
+                start = source.find("{", pos)
+                if start < 0:
+                    break
+                try:
+                    parsed, end = decoder.raw_decode(source, start)
+                except ValueError:
+                    pos = start + 1
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("entries"), list):
+                    data = parsed["entries"]
+                    break
+                pos = max(end, start + 1)
+            if data is not None:
+                break
     if not isinstance(data, list) or not data:
         return None
     entries: list[dict] = []

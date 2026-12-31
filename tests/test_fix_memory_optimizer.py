@@ -15,6 +15,7 @@ from markbot.memory.consolidator import (
     Consolidator,
     _is_capacity_refusal,
     _is_invalid_refusal,
+    _parse_compaction_entries,
     list_memory_snapshots,
     restore_memory_snapshot,
 )
@@ -290,7 +291,7 @@ def test_consolidator_compaction_failure_does_not_advance_or_poison(tmp_path):
         learned, home=home, provider=provider, max_write_attempts=2
     )
     first = asyncio.run(consolidator.run())
-    assert not first.compacted and first.failed == 0 and first.calls == 2
+    assert not first.compacted and first.failed == 0 and first.calls == 3
     assert first.incomplete and "压缩" in first.incomplete
     assert not first.cursor_advanced and not first.poisoned
     assert store.resident_path.read_text(encoding="utf-8") == before
@@ -402,6 +403,123 @@ def test_consolidator_compaction_retries_invalid_output_once(tmp_path):
     assert report.cursor_advanced and not report.incomplete
     assert "未通过校验" in provider.prompts[1]
     assert "压缩后的短事实" in store.resident_path.read_text(encoding="utf-8")
+
+
+def test_consolidator_compaction_accepts_partial_reduction_above_target(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    store.resident_path.parent.mkdir(parents=True, exist_ok=True)
+    old_lines = [f"- 旧事实{index} " + "旧" * 220 for index in range(25)]
+    before = "\n".join(old_lines) + "\n"
+    store.resident_path.write_text(before, encoding="utf-8")
+    assert 4800 < len(before) < 6000
+    _session(home, "s1", ["新事实"])
+    # 压缩结果只降到触发阈值上方（>4800）但确实变短；旧实现会拒绝并中止整轮。
+    desired = len(before) - 300
+    assert desired > 4800
+    # 单条事实有 1000 字符上限，拆成 6 条；每条元数据加换行按 63 字符估算。
+    count = 6
+    body_total = desired - 63 * count
+    entries = []
+    for index in range(count):
+        length = body_total // count + (1 if index < body_total % count else 0)
+        prefix = f"压缩保留{index}："
+        entries.append(
+            {
+                "text": prefix + "压" * (length - len(prefix)),
+                "lifespan": "durable",
+            }
+        )
+    compaction = json.dumps(
+        {"entries": entries},
+        ensure_ascii=False,
+    )
+    candidate = json.dumps(
+        [{"text": "新事实", "target": "memory", "lifespan": "durable"}],
+        ensure_ascii=False,
+    )
+
+    class _SequenceProvider:
+        def __init__(self) -> None:
+            self.replies = [compaction, candidate]
+            self.prompts: list[str] = []
+
+        async def complete(self, payload):
+            self.prompts.append(payload["messages"][0]["content"])
+            return ModelReply(text=self.replies[len(self.prompts) - 1])
+
+    provider = _SequenceProvider()
+    report = asyncio.run(
+        Consolidator(learned, home=home, provider=provider).run()
+    )
+    assert report.compacted
+    assert report.compacted_after < len(before)
+    assert report.compacted_after > 4800
+    assert report.written == 1 and not report.incomplete
+    assert report.cursor_advanced
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "压缩保留0：" in text and "新事实" in text
+    assert not text.startswith("- 旧事实0")
+
+
+def test_consolidator_compaction_rejects_non_shrinking_output_and_retries(tmp_path):
+    home = tmp_path / "home"
+    learned = home / "learned"
+    store = MemoryStore(learned)
+    old_a, old_b = _full_resident(store)
+    before = store.resident_path.read_text(encoding="utf-8")
+    _session(home, "s1", ["新事实"])
+    no_shrink = json.dumps(
+        {
+            "entries": [
+                {"text": old_a, "lifespan": "durable"},
+                {"text": old_b, "lifespan": "durable"},
+                {"text": "填充条目：" + "填" * 3600, "lifespan": "durable"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    shorter = json.dumps(
+        {"entries": [{"text": "压缩后的短事实", "lifespan": "durable"}]},
+        ensure_ascii=False,
+    )
+
+    class _SequenceProvider:
+        def __init__(self) -> None:
+            self.replies = [no_shrink, shorter, "[]"]
+            self.prompts: list[str] = []
+
+        async def complete(self, payload):
+            self.prompts.append(payload["messages"][0]["content"])
+            return ModelReply(text=self.replies[len(self.prompts) - 1])
+
+    provider = _SequenceProvider()
+    report = asyncio.run(
+        Consolidator(learned, home=home, provider=provider).run()
+    )
+    assert report.compacted and report.compacted_after < len(before)
+    assert report.calls == 3 and not report.incomplete
+    assert report.cursor_advanced
+    assert "硬上限" in provider.prompts[1]
+    text = store.resident_path.read_text(encoding="utf-8")
+    assert "压缩后的短事实" in text
+    assert old_a not in text and old_b not in text
+
+
+def test_parse_compaction_entries_requires_entries_object():
+    wrapped = (
+        "说明文字\n```json\n"
+        '{"entries":[{"text":"事实甲","lifespan":"durable","key":"k1"}]}\n'
+        "```\n完"
+    )
+    entries = _parse_compaction_entries(wrapped)
+    assert entries == [{"text": "事实甲", "lifespan": "durable", "key": "k1"}]
+    prose = '好的：{"entries":[{"text":"事实乙","lifespan":"permanent"}]}'
+    entries = _parse_compaction_entries(prose)
+    assert entries == [{"text": "事实乙", "lifespan": "permanent", "key": ""}]
+    # 裸候选数组可能是整理候选数组，不能当压缩结果（否则会误删全部旧条目）
+    assert _parse_compaction_entries('[{"text":"事实","target":"memory"}]') is None
 
 
 def test_consolidator_compaction_aborts_if_resident_changes_during_call(tmp_path):
