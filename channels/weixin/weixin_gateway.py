@@ -342,23 +342,28 @@ class Gateway:
         while True:
             msg = source.get()
             key = str(msg.get("_inbox") or "")
-            with self._queued_lock:
-                self._queued_inbox.discard(key)
             self._local.inbox_key = key
-            if key:
-                self._store.inbox_mark(key, "processing")
             try:
-                self.process(msg)
-                if key:
-                    self._store.inbox_mark(key, "done")
-            except Exception as exc:  # noqa: BLE001 - 单条消息失败不退出
-                log(
-                    f"处理消息失败 user={msg.get('from_user_id') or '-'}:\n"
-                    f"{traceback.format_exc()}"
-                )
-                if key:
-                    self._store.inbox_mark(key, "failed", f"{type(exc).__name__}: {exc}"[:300])
+                # 原子领取：重复塞进队列的同一收件箱条目只允许处理一次
+                if key and not self._store.inbox_claim(key):
+                    log(f"跳过重复收件箱条目 {key}")
+                    continue
+                try:
+                    self.process(msg)
+                    if key:
+                        self._store.inbox_mark(key, "done")
+                except Exception as exc:  # noqa: BLE001 - 单条消息失败不退出
+                    log(
+                        f"处理消息失败 user={msg.get('from_user_id') or '-'}:\n"
+                        f"{traceback.format_exc()}"
+                    )
+                    if key:
+                        self._store.inbox_mark(key, "failed", f"{type(exc).__name__}: {exc}"[:300])
             finally:
+                # 整个处理期间保留 queued 占位，避免 outbox 重试线程误判为滞留项
+                if key:
+                    with self._queued_lock:
+                        self._queued_inbox.discard(key)
                 self._local.inbox_key = ""
                 source.task_done()
 
@@ -387,16 +392,19 @@ class Gateway:
                 continue
             msg["_inbox"] = key
             msg["_replay"] = True
+            if row.get("state") != "received":
+                # 上次崩溃停在 processing：退回 received，交由工作线程原子 claim
+                self._store.inbox_mark(key, "received", "中断后恢复重放")
+            with self._queued_lock:
+                self._queued_inbox.add(key)
             try:
                 self.queues[self._shard_of(msg)].put_nowait(msg)
             except queue.Full:
                 # 不标 failed：保持 received，outbox_worker 会周期重试入队
-                if row.get("state") != "received":
-                    self._store.inbox_mark(key, "received", "queue full, retrying")
+                with self._queued_lock:
+                    self._queued_inbox.discard(key)
                 counts["deferred"] = counts.get("deferred", 0) + 1
                 continue
-            with self._queued_lock:
-                self._queued_inbox.add(key)
             counts["replayed"] += 1
         if any(counts.values()):
             log(f"收件箱恢复完成 {counts}")

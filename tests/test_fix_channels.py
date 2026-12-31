@@ -417,6 +417,25 @@ def test_queue_full_keeps_received_and_retries(tmp_path, monkeypatch):
     assert gateway.queues[0].get_nowait()["_inbox"] == "msg:m-full"
 
 
+def test_weixin_duplicate_queue_entry_processed_once(tmp_path, monkeypatch):
+    gateway, _client = _weixin_gateway(tmp_path, monkeypatch)
+    calls: list = []
+    monkeypatch.setattr(gateway, "process", lambda msg: calls.append(msg.get("_inbox")))
+    msg = {
+        "message_id": "m-dup", "from_user_id": "u1", "message_type": 1,
+        "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+    }
+    assert gateway.enqueue(msg) is True
+    gateway.queues[0].put_nowait({**msg, "_inbox": "msg:m-dup", "_replay": True})
+    import threading
+
+    threading.Thread(target=gateway.worker, args=(0,), daemon=True).start()
+    gateway.queues[0].join()
+    assert calls == ["msg:m-dup"]
+    row = gateway._store.inbox_get("msg:m-dup")
+    assert row["state"] == "done" and row["attempts"] == 1
+
+
 def test_notify_distinguishes_stored_and_delivered(tmp_path, monkeypatch):
     gateway, client = _weixin_gateway(tmp_path, monkeypatch)
     client.fail = True

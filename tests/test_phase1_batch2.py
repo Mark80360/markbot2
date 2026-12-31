@@ -430,6 +430,64 @@ def test_recover_inbox(feishu, monkeypatch):
     assert sent and sent[0][0] == "oc_c"
 
 
+def test_inbox_claim_is_atomic(feishu):
+    _, store, _ = feishu
+    store.inbox_add("event:k", json.dumps(_event("k")))
+    assert store.inbox_claim("event:k") is True
+    row = store.inbox_get("event:k")
+    assert row["state"] == "processing" and row["attempts"] == 1
+    assert store.inbox_claim("event:k") is False
+    assert store.inbox_get("event:k")["attempts"] == 1
+    store.inbox_mark("event:k", "done")
+    assert store.inbox_claim("event:k") is False
+
+
+def test_worker_skips_duplicate_queue_entry(feishu, monkeypatch):
+    """retry_received 重复入队的同一条目只能处理一次（2026-12-31 重复回复回归）。"""
+    gateway, store, _ = feishu
+    calls: list = []
+    guarded: list = []
+
+    def process(data):
+        calls.append(data.get("_inbox"))
+        guarded.append("event:dup" in gateway._queued_inbox)
+
+    monkeypatch.setattr(gateway, "process", process)
+    data = _event("dup", "om_dup")
+    assert gateway.enqueue(data) is True
+    # 模拟 outbox 重试线程在 worker 领取窗口里又把同一条目塞进队列
+    gateway.queues[0].put_nowait({**data, "_inbox": "event:dup", "_replay": True})
+
+    import threading
+
+    threading.Thread(target=gateway.worker, args=(0,), daemon=True).start()
+    gateway.queues[0].join()
+    assert calls == ["event:dup"]
+    assert guarded == [True]  # 处理期间保留 in-memory 占位
+    row = store.inbox_get("event:dup")
+    assert row["state"] == "done" and row["attempts"] == 1
+    assert "event:dup" not in gateway._queued_inbox
+
+
+def test_worker_claims_recovered_processing_row(feishu, monkeypatch):
+    gateway, store, _ = feishu
+    calls: list = []
+    monkeypatch.setattr(gateway, "process", lambda data: calls.append(data.get("_inbox")))
+    store.inbox_add("event:crash", json.dumps(_event("crash", "om_crash")))
+    store.inbox_mark("event:crash", "processing")  # 模拟上次崩溃停在 processing
+    counts = gateway.recover_inbox()
+    assert counts["replayed"] == 1
+    assert store.inbox_get("event:crash")["state"] == "received"
+
+    import threading
+
+    threading.Thread(target=gateway.worker, args=(0,), daemon=True).start()
+    gateway.queues[0].join()
+    assert calls == ["event:crash"]
+    row = store.inbox_get("event:crash")
+    assert row["state"] == "done" and row["attempts"] == 2
+
+
 def test_worker_marks_done_and_failed(feishu, monkeypatch):
     gateway, store, _ = feishu
     calls: list = []

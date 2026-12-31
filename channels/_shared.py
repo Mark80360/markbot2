@@ -631,21 +631,30 @@ def enqueue_inbox(
     """先落库再入队；返回 queued / deferred（队列满，保持 received）/ duplicate。
 
     重复投递时若旧记录仍是 received 且不在内存队列里，重新尝试入队。
+    ``queued`` 在落库前先占位，避免 outbox 重试线程把刚落库的行当成滞留项重复入队。
     """
-    if not store.inbox_add(key, json.dumps(item, ensure_ascii=False)):
-        existing = store.inbox_get(key) if hasattr(store, "inbox_get") else None
-        if not existing or existing.get("state") != "received":
-            return "duplicate"
-        with queued_lock:
-            if key in queued:
-                return "duplicate"
-    item = {**item, "_inbox": key}
-    try:
-        queues[shard].put_nowait(item)
-    except queue.Full:
-        return "deferred"
     with queued_lock:
+        if key in queued:
+            return "duplicate"
         queued.add(key)
+    try:
+        if not store.inbox_add(key, json.dumps(item, ensure_ascii=False)):
+            existing = store.inbox_get(key) if hasattr(store, "inbox_get") else None
+            if not existing or existing.get("state") != "received":
+                with queued_lock:
+                    queued.discard(key)
+                return "duplicate"
+        item = {**item, "_inbox": key}
+        try:
+            queues[shard].put_nowait(item)
+        except queue.Full:
+            with queued_lock:
+                queued.discard(key)
+            return "deferred"
+    except BaseException:
+        with queued_lock:
+            queued.discard(key)
+        raise
     return "queued"
 
 
@@ -665,12 +674,17 @@ def retry_received(
         with queued_lock:
             if key in queued:
                 continue
+            queued.add(key)
         try:
             item = json.loads(row["payload"])
         except ValueError:
+            with queued_lock:
+                queued.discard(key)
             store.inbox_mark(key, "failed", "payload 不可解析")
             continue
         if not isinstance(item, dict):
+            with queued_lock:
+                queued.discard(key)
             store.inbox_mark(key, "failed", "payload 不是对象")
             continue
         item["_inbox"] = key
@@ -678,9 +692,9 @@ def retry_received(
         try:
             queues[shard_of(item)].put_nowait(item)
         except queue.Full:
+            with queued_lock:
+                queued.discard(key)
             break
-        with queued_lock:
-            queued.add(key)
         moved += 1
     return moved
 
@@ -853,6 +867,21 @@ class ChannelStore:
                 (state, error, bump, time.time(), key),
             )
             self._conn.commit()
+
+    def inbox_claim(self, key: str) -> bool:
+        """原子领取一条 received 消息（received -> processing 并计数）。
+
+        同一条目即使被重复塞进内存队列，也只有一个工作线程能领取成功；
+        已处理完（done/failed/handed_off）或仍由别的线程处理时返回 False。
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE inbox SET state = 'processing', attempts = attempts + 1, updated_at = ? "
+                "WHERE key = ? AND state = 'received'",
+                (time.time(), key),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
 
     def inbox_set_task(self, key: str, task_id: str) -> None:
         with self._lock:

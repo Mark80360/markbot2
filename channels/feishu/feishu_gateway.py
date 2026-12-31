@@ -759,27 +759,33 @@ class Gateway:
         while True:
             data = source.get()
             key = str(data.get("_inbox") or "")
-            with self._queued_lock:
-                self._queued_inbox.discard(key)
             self._local.inbox_key = key
             self._local.handed_off = False
-            if key:
-                self._store.inbox_mark(key, "processing")
             try:
-                self.process(data)
-                if key:
-                    handed = bool(getattr(self._local, "handed_off", False))
-                    self._store.inbox_mark(key, "handed_off" if handed else "done")
-            except Exception as exc:  # noqa: BLE001 - 单个事件失败不退出
-                header = data.get("header") or {}
-                message = (data.get("event") or {}).get("message") or {}
-                log(
-                    f"处理事件失败 event_id={header.get('event_id') or '-'} "
-                    f"chat={message.get('chat_id') or '-'}:\n{traceback.format_exc()}"
-                )
-                if key:
-                    self._store.inbox_mark(key, "failed", f"{type(exc).__name__}: {exc}"[:300])
+                # 原子领取：retry_received 可能把仍在 processing 窗口里的同一条目
+                # 再塞一次队列，只有领取成功的那份才能进入 process，避免重复回复。
+                if key and not self._store.inbox_claim(key):
+                    log(f"跳过重复收件箱条目 {key}")
+                    continue
+                try:
+                    self.process(data)
+                    if key:
+                        handed = bool(getattr(self._local, "handed_off", False))
+                        self._store.inbox_mark(key, "handed_off" if handed else "done")
+                except Exception as exc:  # noqa: BLE001 - 单个事件失败不退出
+                    header = data.get("header") or {}
+                    message = (data.get("event") or {}).get("message") or {}
+                    log(
+                        f"处理事件失败 event_id={header.get('event_id') or '-'} "
+                        f"chat={message.get('chat_id') or '-'}:\n{traceback.format_exc()}"
+                    )
+                    if key:
+                        self._store.inbox_mark(key, "failed", f"{type(exc).__name__}: {exc}"[:300])
             finally:
+                # 在整个处理期间保留 queued 占位，防止 outbox 重试线程误判为滞留项
+                if key:
+                    with self._queued_lock:
+                        self._queued_inbox.discard(key)
                 self._local.inbox_key = ""
                 self._local.handed_off = False
                 source.task_done()
@@ -811,15 +817,20 @@ class Gateway:
                 continue
             data["_inbox"] = key
             data["_replay"] = True
+            if row.get("state") != "received":
+                # 上次崩溃停在 processing：退回 received，交由工作线程原子 claim
+                self._store.inbox_mark(key, "received", "中断后恢复重放")
+            with self._queued_lock:
+                self._queued_inbox.add(key)
             try:
                 self.queues[self._shard_of(data)].put_nowait(data)
             except queue.Full:
+                with self._queued_lock:
+                    self._queued_inbox.discard(key)
                 if row.get("state") != "received":
                     self._store.inbox_mark(key, "received", "queue full, retrying")
                 counts["deferred"] = counts.get("deferred", 0) + 1
                 continue
-            with self._queued_lock:
-                self._queued_inbox.add(key)
             counts["replayed"] += 1
         if any(counts.values()):
             log(f"收件箱恢复完成 {counts}")
